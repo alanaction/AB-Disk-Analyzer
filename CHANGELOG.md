@@ -99,6 +99,14 @@ behavior; Read-Only Mode (default ON) blocks all deletion until the user turns i
 - Release\ artifacts regenerated: ABDiskAnalyzer-1.1.0-win-x64.zip + SHA-256 (local
   only — nothing uploaded). The 1.0.0 ZIP/checksum were superseded.
 
+### Documentation
+- README.md: new "Logical size vs. allocated size" section — explains the two size
+  measurements (including sparse files, NTFS-compressed files and thin-provisioned
+  virtual disk images), with the example of a 512 GiB logical disk image consuming
+  only ~2.9 GiB of allocated space, and guidance that allocated size is the measurement
+  to prioritize when identifying reclaimable disk space. Documentation-only change; no
+  application behaviour modified.
+
 ### Security / scope notes
 - Deletion is opt-in per session-by-default via Read-Only Mode ON; only files the user
   explicitly selects and confirms are removed. Cleanup, compression, moving, registry,

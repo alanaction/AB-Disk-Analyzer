@@ -35,6 +35,50 @@ re-protects anything on your own.
   next to the executable (with in-memory fallback + notification when the directory is
   read-only).
 
+## Logical size vs. allocated size
+
+Every file in a scan carries two size measurements, and they are not the same
+thing:
+
+- **Logical size** is the file size the filesystem reports for the file — the
+  number Windows Explorer shows. For an ordinary file it is the file's actual
+  length; for special files it is the *apparent* size, i.e. the size the file
+  presents to applications.
+- **Allocated size** is how many bytes the file actually occupies on the
+  volume. AB Disk Analyzer queries this from the filesystem
+  (`GetCompressedFileSizeW`) for files flagged compressed, sparse, reparse or
+  offline. For ordinary files the two measurements are identical.
+
+The two diverge whenever the filesystem stores less data on disk than the file's
+apparent length:
+
+- **Sparse files** — regions of zeros are never allocated. A sparse file can be
+  dramatically smaller on disk than its logical size, because the "holes" consume
+  no clusters at all.
+- **Compressed files** — NTFS-compressed files occupy fewer clusters than their
+  logical size (typically around half; the actual ratio depends on content).
+- **Virtual disk images** — thin-provisioned VHD/VHDX images (and other
+  dynamically growing disk images) are sparse by design: the guest operating
+  system sees a large virtual disk, while the host only allocates the blocks that
+  have actually been written to.
+
+**Example.** A 512 GiB virtual disk image that is mostly empty — a typical
+thin-provisioned VHD for a virtual machine — reports a *logical* size of 512 GiB
+but consumes only about **2.9 GiB** of *allocated* disk space. Nothing is missing:
+the remaining ~509 GiB of zeros were never written to the volume in the first
+place, so they never occupied any clusters.
+
+**Which measurement should you prioritize when reclaiming disk space?** Use
+**allocated size**. Deleting a file only frees the bytes that file actually
+occupies on the volume, so allocated size is the honest "space you get back"
+number. Sorting by logical size overstates what is reclaimable for sparse and
+compressed files: removing a 512 GiB sparse disk image frees only its ~2.9 GiB
+of allocated space. Logical size is still useful for understanding what an
+application believes it is storing — and for spotting files whose apparent size
+hides how little real data they contain — but the question that matters when
+planning cleanup ("how much space is in use, and how much can I get back?") is
+answered by allocated size.
+
 ## Safety guarantees (v1.1.0 scope)
 
 - Analysis never modifies anything. Deletion (v1.1.0) happens only when you explicitly

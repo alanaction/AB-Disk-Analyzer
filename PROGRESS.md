@@ -26,7 +26,10 @@ labels): Controls.xaml now carries an implicit CheckBox style themed with Brush.
 every checkbox in both themes (including Settings); the label spelling was corrected to
 "Recognize hard links". Also, per user request, the three location-picker toolbar buttons
 (Select Drive / Select Folder / UNC Path…) were nested into a single "Select ▾" drop-down
-menu (same commands; toolbar-only change). Also fixed the user-reported treemap geometry bug
+menu (same commands; toolbar-only change). Also, per user request 2026-12-16, README.md
+gained a "Logical size vs. allocated size" section (sparse/compressed files, virtual
+disk images, the 512 GiB-logical / 2.9 GiB-allocated example, and which measurement to
+prioritize for reclaiming space — docs-only change). Also fixed the user-reported treemap geometry bug
 (blocks outside the boundary, not scaling with window size): `SquarifiedTreemap` transposed
 each strip's advancing axis, so the cell union was never the source rectangle; cells now
 advance along their strip's own axis and the union tiles the control exactly at any size
@@ -80,6 +83,10 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
 - [x] Version single-source fix: AppInfo (reflection over InformationalVersion) replaces
       hardcoded "1.0.0" strings in CLI output, exports and snapshots; app.manifest
       identity bumped to 1.1.0.0 (root cause #17 in TEST-RESULTS.md)
+- [x] README documentation (user request 2026-12-16): "Logical size vs. allocated size"
+      section — sparse files, NTFS-compressed files, thin-provisioned virtual disk images,
+      512 GiB logical / ~2.9 GiB allocated example, allocated size recommended for
+      reclaimable-space analysis. Docs-only; no source changes. Suite re-verified 37/37
 - [x] Git/GitHub integration (2026-12-16, user instruction): permanent development-only
       workflow + branch-protection approval rules recorded in CLAUDE.md; project-local Stop
       hook (.claude/settings.local.json, git-ignored) runs tools\Push-ClaudeChanges.ps1,
