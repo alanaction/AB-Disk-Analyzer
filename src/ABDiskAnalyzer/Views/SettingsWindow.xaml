@@ -1,0 +1,176 @@
+﻿<Window x:Class="ABDiskAnalyzer.Views.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Settings — AB Disk Analyzer"
+        Width="680" Height="640"
+        WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False"
+        Background="{DynamicResource Brush.AppBackground}">
+    <Grid Margin="14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto">
+            <StackPanel>
+
+                <!-- Appearance -->
+                <Border Style="{StaticResource Panel}" Padding="12" Margin="0,0,0,10">
+                    <StackPanel>
+                        <TextBlock Text="Appearance" Style="{StaticResource HeadingText}" Margin="0,0,0,8"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="170"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+
+                            <TextBlock Grid.Row="0" Grid.Column="0" Text="Theme" Style="{StaticResource LabelSecondary}" VerticalAlignment="Center"/>
+                            <ComboBox x:Name="ThemeCombo" Grid.Row="0" Grid.Column="1" Margin="0,3"
+                                      SelectionChanged="ThemeCombo_SelectionChanged"/>
+
+                            <TextBlock Grid.Row="1" Grid.Column="0" Text="Language" Style="{StaticResource LabelSecondary}" VerticalAlignment="Center"/>
+                            <ComboBox Grid.Row="1" Grid.Column="1" Margin="0,3" SelectedValue="en" IsEnabled="False"
+                                      ToolTip="Only English is available in v1.0"/>
+
+                            <CheckBox Grid.Row="2" Grid.Column="1" Content="Alternating row colours in grids"
+                                      IsChecked="{Binding AlternatingRowColors, Mode=TwoWay}" Margin="0,4"/>
+                            <CheckBox Grid.Row="3" Grid.Column="1" Content="Show percentage bars in grids"
+                                      IsChecked="{Binding ShowPercentageBars, Mode=TwoWay}" Margin="0,4"/>
+
+                            <TextBlock Grid.Row="4" Grid.Column="0" Text="Treemap color mode" Style="{StaticResource LabelSecondary}" VerticalAlignment="Center"/>
+                            <ComboBox x:Name="TreemapModeCombo" Grid.Row="4" Grid.Column="1" Margin="0,3"
+                                      SelectionChanged="TreemapModeCombo_SelectionChanged"/>
+
+                            <TextBlock Grid.Row="5" Grid.Column="0" Text="Date format" Style="{StaticResource LabelSecondary}" VerticalAlignment="Center"/>
+                            <TextBox Grid.Row="5" Grid.Column="1" Style="{StaticResource InputBox}" Margin="0,3"
+                                     Text="{Binding DateTimeFormat, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                     ToolTip="auto = short date pattern, or a .NET custom date format string"/>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- Scanning -->
+                <Border Style="{StaticResource Panel}" Padding="12" Margin="0,0,0,10">
+                    <StackPanel>
+                        <TextBlock Text="Scanning" Style="{StaticResource HeadingText}" Margin="0,0,0,8"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="170"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+
+                            <TextBlock Grid.Row="0" Grid.Column="0" Text="Max parallelism" Style="{StaticResource LabelSecondary}" VerticalAlignment="Center"/>
+                            <TextBox Grid.Row="0" Grid.Column="1" Style="{StaticResource InputBox}" Margin="0,3"
+                                     Text="{Binding MaxConcurrency, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                     ToolTip="Worker threads used for local scans (default: processor count)"/>
+
+                            <TextBlock Grid.Row="1" Grid.Column="0" Text="Network concurrency" Style="{StaticResource LabelSecondary}" VerticalAlignment="Center"/>
+                            <TextBox Grid.Row="1" Grid.Column="1" Style="{StaticResource InputBox}" Margin="0,3"
+                                     Text="{Binding NetworkConcurrency, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                     ToolTip="Worker threads used when scanning UNC paths"/>
+
+                            <CheckBox Grid.Row="2" Grid.Column="1" Content="Follow reparse points / junctions (off by default; may loop on cyclic links)"
+                                      IsChecked="{Binding FollowReparsePoints, Mode=TwoWay}" Margin="0,4"/>
+                            <CheckBox Grid.Row="3" Grid.Column="1" Content="Include hidden files"
+                                      IsChecked="{Binding IncludeHidden, Mode=TwoWay}" Margin="0,4"/>
+                            <CheckBox Grid.Row="4" Grid.Column="1" Content="Include system files"
+                                      IsChecked="{Binding IncludeSystem, Mode=TwoWay}" Margin="0,4"/>
+
+                            <TextBlock Grid.Row="5" Grid.Column="0" Text="Hard-link handling" Style="{StaticResource LabelSecondary}" VerticalAlignment="Center"/>
+                            <ComboBox x:Name="HardLinkCombo" Grid.Row="5" Grid.Column="1" Margin="0,3"
+                                      SelectionChanged="HardLinkCombo_SelectionChanged"/>
+
+                            <TextBlock Grid.Row="6" Grid.Column="0" Text="Excluded directories" Style="{StaticResource LabelSecondary}" VerticalAlignment="Top" Margin="0,6,0,0"/>
+                            <TextBox x:Name="ExcludedDirsBox" Grid.Row="6" Grid.Column="1" Style="{StaticResource InputBox}" Margin="0,3"
+                                     AcceptsReturn="True" TextWrapping="Wrap" MinHeight="52"
+                                     ToolTip="One path or name per line; names match any directory with that name"/>
+
+                            <TextBlock Grid.Row="7" Grid.Column="0" Text="Excluded extensions" Style="{StaticResource LabelSecondary}" VerticalAlignment="Top" Margin="0,6,0,0"/>
+                            <TextBox x:Name="ExcludedExtsBox" Grid.Row="7" Grid.Column="1" Style="{StaticResource InputBox}" Margin="0,3"
+                                     AcceptsReturn="True" TextWrapping="Wrap" MinHeight="52"
+                                     ToolTip="One extension per line, with or without leading dot"/>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- File management -->
+                <Border Style="{StaticResource Panel}" Padding="12" Margin="0,0,0,10">
+                    <StackPanel>
+                        <TextBlock Text="File management" Style="{StaticResource HeadingText}" Margin="0,0,0,8"/>
+                        <CheckBox Content="Read-Only Mode — disable all file deletion actions"
+                                  IsChecked="{Binding ReadOnlyMode, Mode=TwoWay}" Margin="0,4"/>
+                        <TextBlock Style="{StaticResource LabelSecondary}" TextWrapping="Wrap" Margin="2,4,0,0"
+                                   Text="When enabled, the Delete / Permanently Delete context-menu entries and the Del / Shift+Del shortcuts are disabled and deletion is refused at the service layer. Files deleted with Read-Only Mode off are moved to the Recycle Bin where the volume supports it; permanent deletion always requires explicit confirmation."/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Display & sizes -->
+                <Border Style="{StaticResource Panel}" Padding="12" Margin="0,0,0,10">
+                    <StackPanel>
+                        <TextBlock Text="Sizes &amp; units" Style="{StaticResource HeadingText}" Margin="0,0,0,8"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="170"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+
+                            <TextBlock Grid.Row="0" Grid.Column="0" Text="Size unit" Style="{StaticResource LabelSecondary}" VerticalAlignment="Center"/>
+                            <ComboBox x:Name="SizeUnitCombo" Grid.Row="0" Grid.Column="1" Margin="0,3"
+                                      SelectionChanged="SizeUnitCombo_SelectionChanged"/>
+
+                            <TextBlock Grid.Row="1" Grid.Column="0" Text="Decimal precision" Style="{StaticResource LabelSecondary}" VerticalAlignment="Center"/>
+                            <TextBox Grid.Row="1" Grid.Column="1" Style="{StaticResource InputBox}" Margin="0,3"
+                                     Text="{Binding DecimalPrecision, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                     ToolTip="Digits after the decimal point in formatted sizes (0–6)"/>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- Privacy & portability -->
+                <Border Style="{StaticResource Panel}" Padding="12">
+                    <StackPanel>
+                        <TextBlock Text="Privacy &amp; portability" Style="{StaticResource HeadingText}" Margin="0,0,0,8"/>
+                        <CheckBox Content="Remember window position and size" IsChecked="{Binding RememberWindowPosition, Mode=TwoWay}" Margin="0,4"/>
+                        <CheckBox Content="Remember grid column widths" IsChecked="{Binding RememberColumnLayout, Mode=TwoWay}" Margin="0,4"/>
+                        <CheckBox Content="Remember recent locations" IsChecked="{Binding RememberRecentLocations, Mode=TwoWay}" Margin="0,4"/>
+                        <CheckBox Content="Diagnostic logging (writes a rolling log file next to the executable)"
+                                  IsChecked="{Binding DiagnosticLogging, Mode=TwoWay}" Margin="0,4"/>
+                        <TextBlock x:Name="StorageNoticeText" Margin="0,8,0,0" TextWrapping="Wrap"
+                                   Foreground="{DynamicResource Brush.Warning}"
+                                   Visibility="Collapsed"/>
+                    </StackPanel>
+                </Border>
+
+            </StackPanel>
+        </ScrollViewer>
+
+        <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+            <Button Content="Restore defaults" Style="{StaticResource ToolButton}" MinWidth="120" Margin="0,0,8,0" Click="RestoreDefaults_Click"/>
+            <Button Content="Save" Style="{StaticResource PrimaryButton}" MinWidth="96" Margin="0,0,8,0" IsDefault="True" Click="Ok_Click"/>
+            <Button Content="Cancel" Style="{StaticResource ToolButton}" MinWidth="88" IsCancel="True"/>
+        </StackPanel>
+    </Grid>
+</Window>

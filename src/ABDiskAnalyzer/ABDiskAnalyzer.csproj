@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <AssemblyName>ABDiskAnalyzer</AssemblyName>
+    <RootNamespace>ABDiskAnalyzer</RootNamespace>
+    <Version>1.1.0</Version>
+    <FileVersion>1.1.0.0</FileVersion>
+    <AssemblyVersion>1.1.0.0</AssemblyVersion>
+    <Company>ABServers</Company>
+    <Product>AB Disk Analyzer</Product>
+    <Description>Portable disk space analysis utility by ABServers.</Description>
+    <Copyright>Copyright © 2026 ABServers</Copyright>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Resources\Icons\ABDiskAnalyzer.ico</ApplicationIcon>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <EnableDefaultNoneItems>true</EnableDefaultNoneItems>
+    <!-- Trimming disabled: WPF compatibility not verified (spec requirement). -->
+    <PublishTrimmed>false</PublishTrimmed>
+    <DebugType>embedded</DebugType>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="Resources\Icons\ABDiskAnalyzer.ico" />
+  </ItemGroup>
+
+</Project>

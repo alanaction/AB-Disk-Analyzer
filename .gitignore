@@ -1,0 +1,86 @@
+# ABServers - .NET Development
+
+# Build directories
+[Bb]in/
+[Oo]bj/
+[Pp]ublish/
+[Rr]elease/
+[Dd]ebug/
+artifacts/
+out/
+
+# Visual Studio
+.vs/
+.vscode/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Compiled binaries
+*.exe
+*.dll
+*.pdb
+*.msi
+*.nupkg
+
+# Distribution packages
+*.zip
+*.7z
+*.rar
+*.tar
+*.gz
+
+# Temporary files
+*.tmp
+*.bak
+*.old
+*.log
+*.cache
+
+# Testing outputs
+TestResults/
+coverage/
+*.coverage
+*.trx
+
+# Disk Analyzer generated data
+*.abscan
+*.snapshot
+/Reports/
+/Snapshots/
+/Exports/
+
+# Sensitive information
+.env
+.env.*
+*.pfx
+*.p12
+*.pem
+*.key
+*.cer
+*.crt
+credentials.json
+secrets.json
+appsettings.Local.json
+
+# Claude Code local settings
+.claude/settings.local.json
+.claude/worktrees/
+
+# Windows
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# macOS
+.DS_Store
+
+# AB Disk Analyzer verification outputs
+/verify/*-run/
+/verify/run/
+/verify/*.csv
+/verify/*.txt
+/verify/**/*.png
+/tests/PortableFixture/verify-report.csv
+ABDiskAnalyzer.settings.json

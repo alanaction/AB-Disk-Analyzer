@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ABDiskAnalyzer/ABDiskAnalyzer.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/ABDiskAnalyzer.Tests/ABDiskAnalyzer.Tests.csproj" />
+  </Folder>
+</Solution>

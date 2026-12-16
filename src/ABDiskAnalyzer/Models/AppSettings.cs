@@ -1,0 +1,65 @@
+using System.Text.Json.Serialization;
+
+namespace ABDiskAnalyzer.Models;
+
+public enum SizeUnitMode { Auto, Bytes, KiB, MiB, GiB, TiB, PiB }
+public enum ThemeMode { Dark, Light, System }
+public enum HardLinkMode { CountAll, Deduplicate }
+
+/// <summary>
+/// Application settings. Serialized as JSON next to the executable (portable).
+/// If the directory is read-only the app runs with in-memory settings and notifies.
+/// </summary>
+public sealed class AppSettings
+{
+    // ---- General ----
+    public ThemeMode Theme { get; set; } = ThemeMode.System;
+    public string Language { get; set; } = "en";           // language-ready architecture; only "en" in v1
+    public bool RememberWindowPosition { get; set; } = true;
+    public bool RememberColumnLayout { get; set; } = true;
+
+    // ---- File management (v1.1.0) ----
+    /// <summary>
+    /// Read-Only Mode: when true (default) all file deletion is disabled — context
+    /// menu options, keyboard shortcuts and the deletion service itself refuse to
+    /// operate. Enforced at the service layer, not just the UI.
+    /// </summary>
+    public bool ReadOnlyMode { get; set; } = true;
+
+    // ---- Scanning ----
+    public int MaxConcurrency { get; set; } = Environment.ProcessorCount;
+    public int NetworkConcurrency { get; set; } = 4;
+    public bool FollowReparsePoints { get; set; }           // disabled by default
+    public HardLinkMode HardLinkHandling { get; set; } = HardLinkMode.CountAll;
+    public List<string> ExcludedDirectories { get; set; } = new();
+    public List<string> ExcludedExtensions { get; set; } = new();
+    public bool IncludeHidden { get; set; } = true;
+    public bool IncludeSystem { get; set; } = true;
+
+    // ---- Display ----
+    public SizeUnitMode SizeUnit { get; set; } = SizeUnitMode.Auto;
+    public int DecimalPrecision { get; set; } = 1;
+    public string DateTimeFormat { get; set; } = "auto";    // "auto" = short date pattern
+    public bool ShowPercentageBars { get; set; } = true;
+    public bool AlternatingRowColors { get; set; } = true;
+    public TreemapColorMode TreemapColorMode { get; set; } = TreemapColorMode.ByFileType;
+
+    // ---- Portability & privacy ----
+    public bool RememberRecentLocations { get; set; } = true;
+    public bool DiagnosticLogging { get; set; }
+    public List<string> RecentLocations { get; set; } = new();
+
+    // Window position (persisted when RememberWindowPosition)
+    public double WindowLeft { get; set; } = double.NaN;
+    public double WindowTop { get; set; } = double.NaN;
+    public double WindowWidth { get; set; } = 1280;
+    public double WindowHeight { get; set; } = 800;
+
+    // Column widths for the directory grid (keyed by column name)
+    public Dictionary<string, double> ColumnWidths { get; set; } = new();
+
+    /// <summary>Shallow copy for dialog editing (list properties are replaced, not mutated).</summary>
+    public AppSettings Clone() => (AppSettings)MemberwiseClone();
+}
+
+public enum TreemapColorMode { ByFileType, ByDirectory, ByAge }

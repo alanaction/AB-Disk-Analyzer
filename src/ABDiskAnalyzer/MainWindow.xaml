@@ -1,0 +1,550 @@
+<Window x:Class="ABDiskAnalyzer.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:ABDiskAnalyzer.Controls"
+        xmlns:vm="clr-namespace:ABDiskAnalyzer.ViewModels"
+        Title="AB Disk Analyzer 1.1.0 — ABServers"
+        Width="1280" Height="800"
+        WindowState="Normal"
+        Background="{DynamicResource Brush.AppBackground}"
+        FontFamily="{StaticResource Font.Default}"
+        FontSize="{StaticResource Font.SizeBase}"
+        Foreground="{DynamicResource Brush.TextPrimary}">
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- ================= Toolbar ================= -->
+        <Border Grid.Row="0" Background="{DynamicResource Brush.SecondaryBackground}"
+                BorderBrush="{DynamicResource Brush.Border}" BorderThickness="0,0,0,1" Padding="8,6">
+            <WrapPanel>
+                <!-- The three location pickers (drive / folder / UNC) are nested in a
+                     drop-down to keep the toolbar compact (user request 2026-12-16).
+                     Same commands as the former individual buttons. -->
+                <Button x:Name="SelectButton" Content="Select ▾" Style="{StaticResource ToolButton}"
+                        Click="SelectButton_Click"
+                        ToolTip="Choose a drive, folder or network share (UNC) to scan"/>
+                <Button x:Name="RecentButton" Content="Recent ▾" Style="{StaticResource ToolButton}"
+                        Click="RecentButton_Click"
+                        ToolTip="Recently scanned locations"/>
+                <Border Width="1" Background="{DynamicResource Brush.Border}" Margin="8,4"/>
+
+                <Button Content="Start" Style="{StaticResource PrimaryButton}"
+                        Command="{Binding StartScanCommand}" IsEnabled="{Binding CanStartScan}"
+                        ToolTip="Start scanning the selected location"/>
+                <Button Content="Pause" Style="{StaticResource ToolButton}"
+                        Command="{Binding PauseCommand}" IsEnabled="{Binding CanPause}"
+                        ToolTip="Pause the scan"/>
+                <Button Content="Resume" Style="{StaticResource ToolButton}"
+                        Command="{Binding ResumeCommand}" IsEnabled="{Binding CanResume}"
+                        ToolTip="Resume the paused scan"/>
+                <Button Content="Stop" Style="{StaticResource ToolButton}"
+                        Command="{Binding StopCommand}" IsEnabled="{Binding CanStop}"
+                        ToolTip="Stop the scan (keeps partial results)"/>
+                <Button Content="Refresh" Style="{StaticResource ToolButton}"
+                        Command="{Binding RefreshCommand}" IsEnabled="{Binding CanStartScan}"
+                        ToolTip="Re-scan the current location"/>
+                <Border Width="1" Background="{DynamicResource Brush.Border}" Margin="8,4"/>
+
+                <Button Content="Compare Scans" Style="{StaticResource ToolButton}"
+                        Command="{Binding CompareScansCommand}"
+                        ToolTip="Compare two saved snapshots (.abscan)"/>
+                <Button Content="Save Snapshot" Style="{StaticResource ToolButton}"
+                        Command="{Binding SaveSnapshotCommand}"
+                        ToolTip="Save the current scan as a portable snapshot"/>
+                <Button Content="Export…" Style="{StaticResource ToolButton}"
+                        Command="{Binding ExportCommand}"
+                        ToolTip="Export the current view as HTML, CSV or JSON"/>
+                <Border Width="1" Background="{DynamicResource Brush.Border}" Margin="8,4"/>
+
+                <TextBox x:Name="SearchBox" Style="{StaticResource InputBox}" Width="220" VerticalAlignment="Center"
+                         Text="{Binding SearchText, UpdateSourceTrigger=PropertyChanged}"
+                         ToolTip="Filter the current grid by name/path"/>
+
+                <Border Width="1" Background="{DynamicResource Brush.Border}" Margin="8,4"/>
+                <Border x:Name="ReadOnlyBadge" Style="{StaticResource Panel}" Margin="0,2,8,2" Padding="8,3"
+                        Visibility="{Binding ReadOnlyModeEnabled, Converter={StaticResource BoolToVis}}"
+                        ToolTip="Read-Only Mode is on — file deletion is disabled. Toggle it in Settings.">
+                    <TextBlock>
+                        <Run Text="⚠ " Foreground="{DynamicResource Brush.Warning}"/><Run Text="Read-Only Mode" Foreground="{DynamicResource Brush.Warning}"/>
+                    </TextBlock>
+                </Border>
+                <Button Content="Settings" Style="{StaticResource ToolButton}"
+                        Command="{Binding OpenSettingsCommand}"
+                        ToolTip="Application settings"/>
+                <Button x:Name="ThemeButton" Content="Theme" Style="{StaticResource ToolButton}"
+                        Command="{Binding ToggleThemeCommand}"
+                        ToolTip="Switch between dark, light and system theme"/>
+                <Button Content="About" Style="{StaticResource ToolButton}"
+                        Command="{Binding AboutCommand}"
+                        ToolTip="About AB Disk Analyzer"/>
+            </WrapPanel>
+        </Border>
+
+        <!-- ================= Drive info bar ================= -->
+        <Border Grid.Row="1" Background="{DynamicResource Brush.PanelBackground}"
+                BorderBrush="{DynamicResource Brush.Border}" BorderThickness="0,0,0,1" Padding="10,6">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Column="0" Orientation="Horizontal">
+                    <TextBlock Text="Location: " Style="{StaticResource LabelSecondary}"/>
+                    <TextBlock Text="{Binding SelectedRootDisplay}" Style="{StaticResource LabelValue}"
+                               ToolTip="{Binding SelectedRoot}" TextTrimming="CharacterEllipsis" MaxWidth="420"/>
+                    <TextBlock Text="   Volume: " Style="{StaticResource LabelSecondary}" Margin="16,0,0,0"/>
+                    <TextBlock Text="{Binding VolumeName}" Style="{StaticResource LabelValue}"/>
+                    <TextBlock Text=" (" Style="{StaticResource LabelSecondary}"/>
+                    <TextBlock Text="{Binding FileSystemName}" Style="{StaticResource LabelValue}"/>
+                    <TextBlock Text=")" Style="{StaticResource LabelSecondary}"/>
+                </StackPanel>
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center">
+                    <TextBlock Text="Total: " Style="{StaticResource LabelSecondary}"/>
+                    <TextBlock Text="{Binding VolumeTotalText}" Style="{StaticResource LabelValue}"/>
+                    <TextBlock Text="   Used: " Style="{StaticResource LabelSecondary}" Margin="12,0,0,0"/>
+                    <TextBlock Text="{Binding VolumeUsedText}" Style="{StaticResource LabelValue}"
+                               Foreground="{DynamicResource Brush.Warning}"/>
+                    <TextBlock Text="   Free: " Style="{StaticResource LabelSecondary}" Margin="12,0,0,0"/>
+                    <TextBlock Text="{Binding VolumeFreeText}" Style="{StaticResource LabelValue}"
+                               Foreground="{DynamicResource Brush.Success}"/>
+                </StackPanel>
+
+                <StackPanel Grid.Column="2" Orientation="Horizontal">
+                    <TextBlock Text="{Binding VolumePercentUsedText}" Style="{StaticResource LabelValue}" Margin="0,0,8,0"/>
+                    <controls:PercentBar Width="140" Height="10"
+                                         Value="{Binding VolumePercentUsed, Converter={StaticResource PercentTo01}}"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+        <Border Grid.Row="2" Background="{DynamicResource Brush.AppBackground}" Padding="10,2,10,0">
+            <TextBlock Text="{Binding StorageNotice}" Foreground="{DynamicResource Brush.Warning}"
+                       HorizontalAlignment="Center" FontSize="11" TextWrapping="Wrap"/>
+        </Border>
+
+        <!-- ================= Workspace tabs ================= -->
+        <TabControl Grid.Row="3" Margin="8,8,8,0" SelectedIndex="{Binding SelectedTabIndex}">
+
+            <!-- 0: Directory Explorer -->
+            <TabItem Header="Directory Explorer">
+                <Grid Margin="4">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,6">
+                        <TextBlock Text="Filter:" Style="{StaticResource LabelSecondary}" Margin="0,0,6,0"/>
+                        <TextBox Style="{StaticResource InputBox}" Width="220"
+                                 Text="{Binding Explorer.Filter, UpdateSourceTrigger=PropertyChanged}"
+                                 ToolTip="Filter rows by folder name"/>
+                        <Button Content="Expand to depth 2" Style="{StaticResource ToolButton}" Margin="12,0,0,0"
+                                Click="ExpandToDepth2_Click"/>
+                        <Button Content="Collapse all" Style="{StaticResource ToolButton}" Margin="6,0,0,0"
+                                Click="CollapseAll_Click"/>
+                        <Button Content="Auto-expand largest 10" Style="{StaticResource ToolButton}" Margin="6,0,0,0"
+                                Click="AutoExpandLargest_Click"/>
+                        <TextBlock Style="{StaticResource LabelSecondary}" Margin="16,0,0,0" VerticalAlignment="Center"
+                                   Text="{Binding Explorer.VisibleRowCount, StringFormat={}{0:N0} rows}"/>
+                    </StackPanel>
+                    <DataGrid x:Name="ExplorerGrid" Grid.Row="1"
+                              ItemsSource="{Binding Explorer.Rows}"
+                              AutoGenerateColumns="False" HeadersVisibility="Column"
+                              CanUserAddRows="False" CanUserDeleteRows="False"
+                              CanUserReorderColumns="False" CanUserResizeRows="False"
+                              CanUserSortColumns="True"
+                              GridLinesVisibility="Horizontal"
+                              SelectionMode="Extended"
+                              VirtualizingPanel.IsVirtualizing="True"
+                              VirtualizingPanel.VirtualizationMode="Recycling"
+                              Sorting="ExplorerGrid_Sorting"
+                              MouseDoubleClick="ExplorerGrid_MouseDoubleClick"
+                              ContextMenuOpening="ExplorerGrid_ContextMenuOpening"
+                              PreviewKeyDown="ExplorerGrid_PreviewKeyDown">
+                        <DataGrid.Columns>
+                            <DataGridTemplateColumn Header="Name" Width="2.2*" SortMemberPath="Name">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <StackPanel Orientation="Horizontal" Margin="{Binding IndentThickness}">
+                                            <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis"
+                                                       ToolTip="{Binding FullPath}"/>
+                                            <TextBlock Text=" *" Foreground="{DynamicResource Brush.Warning}"
+                                                       ToolTip="Incomplete or estimated (access denied while scanning)"
+                                                       Visibility="{Binding Incomplete, Converter={StaticResource BoolToVis}}"/>
+                                        </StackPanel>
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+                            <DataGridTextColumn Header="Logical" Binding="{Binding LogicalSize, Converter={StaticResource Size}}" Width="110" SortMemberPath="LogicalSize"/>
+                            <DataGridTextColumn Header="Allocated" Binding="{Binding AllocatedSize, Converter={StaticResource Size}}" Width="110" SortMemberPath="AllocatedSize"/>
+                            <DataGridTemplateColumn Header="% of parent" Width="130" SortMemberPath="PercentOfParent">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <controls:PercentBar Height="10" Value="{Binding PercentOfParent}"/>
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+                            <DataGridTemplateColumn Header="% of total" Width="130" SortMemberPath="PercentOfTotal">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <controls:PercentBar Height="10" Value="{Binding PercentOfTotal}"/>
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+                            <DataGridTextColumn Header="Files" Binding="{Binding FileCount, StringFormat={}{0:N0}}" Width="90" SortMemberPath="FileCount"/>
+                            <DataGridTextColumn Header="Folders" Binding="{Binding FolderCount, StringFormat={}{0:N0}}" Width="90" SortMemberPath="FolderCount"/>
+                            <DataGridTextColumn Header="Last modified" Binding="{Binding LastModifiedUtc, StringFormat={}{0:yyyy-MM-dd HH:mm}}" Width="140" SortMemberPath="LastModifiedUtc"/>
+                            <DataGridTextColumn Header="Created" Binding="{Binding CreatedUtc, StringFormat={}{0:yyyy-MM-dd HH:mm}}" Width="140" SortMemberPath="CreatedUtc"/>
+                            <DataGridTextColumn Header="Full path" Binding="{Binding FullPath}" Width="1.6*"/>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                </Grid>
+            </TabItem>
+
+            <!-- 1: Treemap -->
+            <TabItem Header="Treemap">
+                <Grid Margin="4">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <DockPanel Grid.Row="0" Margin="0,0,0,6">
+                        <Button Content="◀ Back" Style="{StaticResource ToolButton}" DockPanel.Dock="Left"
+                                Click="TreemapBack_Click" ToolTip="Return to the previous treemap view"/>
+                        <Button Content="Top level" Style="{StaticResource ToolButton}" DockPanel.Dock="Left" Margin="6,0,0,0"
+                                Click="TreemapTopLevel_Click" ToolTip="Zoom out to the scanned root"/>
+                        <ItemsControl ItemsSource="{Binding Treemap.Breadcrumbs}" DockPanel.Dock="Left" Margin="12,0,0,0"
+                                      VerticalAlignment="Center">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <StackPanel Orientation="Horizontal"/>
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding}" Margin="0,0,6,0" Foreground="{DynamicResource Brush.TextSecondary}"
+                                               TextTrimming="CharacterEllipsis" MaxWidth="260" ToolTip="{Binding}"/>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </DockPanel>
+                    <controls:TreemapControl x:Name="TreemapView" Grid.Row="1"
+                                             ItemsSource="{Binding Treemap.Items}"
+                                             ItemInvoked="Treemap_ItemInvoked"
+                                             ItemContextMenuRequested="Treemap_ItemContextMenuRequested"/>
+                </Grid>
+            </TabItem>
+
+            <!-- 2: Largest Files -->
+            <TabItem Header="Largest Files">
+                <Grid Margin="4">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,6">
+                        <TextBlock Text="Top" Style="{StaticResource LabelSecondary}"/>
+                        <TextBox Style="{StaticResource InputBox}" Width="70" Margin="6,0,0,0"
+                                 Text="{Binding LargestFiles.TopN, UpdateSourceTrigger=PropertyChanged}"/>
+                        <TextBlock Text="Min bytes:" Style="{StaticResource LabelSecondary}" Margin="12,0,0,0"/>
+                        <TextBox Style="{StaticResource InputBox}" Width="110" Margin="6,0,0,0"
+                                 Text="{Binding LargestFiles.MinSize, UpdateSourceTrigger=PropertyChanged}"
+                                 ToolTip="Hide files smaller than this many bytes"/>
+                        <TextBlock Text="Extension:" Style="{StaticResource LabelSecondary}" Margin="12,0,0,0"/>
+                        <TextBox Style="{StaticResource InputBox}" Width="110" Margin="6,0,0,0"
+                                 Text="{Binding LargestFiles.ExtensionFilter, UpdateSourceTrigger=PropertyChanged}"/>
+                        <TextBlock Text="Search:" Style="{StaticResource LabelSecondary}" Margin="12,0,0,0"/>
+                        <TextBox Style="{StaticResource InputBox}" Width="220" Margin="6,0,0,0"
+                                 Text="{Binding LargestFiles.Search, UpdateSourceTrigger=PropertyChanged}"/>
+                    </StackPanel>
+                    <DataGrid x:Name="LargestFilesGrid" Grid.Row="1" ItemsSource="{Binding LargestFiles.Rows}"
+                              AutoGenerateColumns="False" HeadersVisibility="Column"
+                              CanUserAddRows="False" CanUserDeleteRows="False"
+                              CanUserReorderColumns="False" CanUserResizeRows="False"
+                              GridLinesVisibility="Horizontal" SelectionMode="Extended"
+                              VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling"
+                              ContextMenuOpening="LargestFilesGrid_ContextMenuOpening"
+                              PreviewKeyDown="LargestFilesGrid_PreviewKeyDown">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="1.4*"/>
+                            <DataGridTextColumn Header="Full path" Binding="{Binding FullPath}" Width="2.4*"/>
+                            <DataGridTextColumn Header="Extension" Binding="{Binding Extension}" Width="90"/>
+                            <DataGridTextColumn Header="Logical" Binding="{Binding LogicalSize, Converter={StaticResource Size}}" Width="110"/>
+                            <DataGridTextColumn Header="Allocated" Binding="{Binding AllocatedSize, Converter={StaticResource Size}}" Width="110"/>
+                            <DataGridTextColumn Header="Modified" Binding="{Binding ModifiedUtc, StringFormat={}{0:yyyy-MM-dd HH:mm}}" Width="140"/>
+                            <DataGridTemplateColumn Header="% of scan" Width="130">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <controls:PercentBar Height="10"
+                                                             Value="{Binding PercentOfTotal, Converter={StaticResource PercentTo01}}"/>
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                </Grid>
+            </TabItem>
+
+            <!-- 3: Largest Folders -->
+            <TabItem Header="Largest Folders">
+                <DataGrid Margin="4" ItemsSource="{Binding LargestFolders.Rows}"
+                          AutoGenerateColumns="False" HeadersVisibility="Column"
+                          CanUserAddRows="False" CanUserDeleteRows="False"
+                          CanUserReorderColumns="False" CanUserResizeRows="False"
+                          GridLinesVisibility="Horizontal" SelectionMode="Extended"
+                          VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="Folder" Binding="{Binding Name}" Width="1.2*"/>
+                        <DataGridTextColumn Header="Full path" Binding="{Binding FullPath}" Width="2.6*"/>
+                        <DataGridTextColumn Header="Size" Binding="{Binding LogicalSize, Converter={StaticResource Size}}" Width="110"/>
+                        <DataGridTextColumn Header="Files" Binding="{Binding FileCount, StringFormat={}{0:N0}}" Width="100"/>
+                        <DataGridTextColumn Header="Folders" Binding="{Binding FolderCount, StringFormat={}{0:N0}}" Width="100"/>
+                        <DataGridTemplateColumn Header="% of scan" Width="140">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <controls:PercentBar Height="10"
+                                                         Value="{Binding PercentOfTotal, Converter={StaticResource PercentTo01}}"/>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                    </DataGrid.Columns>
+                </DataGrid>
+            </TabItem>
+
+            <!-- 4: File Types -->
+            <TabItem Header="File Types">
+                <Grid Margin="4">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,6">
+                        <TextBlock Text="Search:" Style="{StaticResource LabelSecondary}"/>
+                        <TextBox Style="{StaticResource InputBox}" Width="220" Margin="6,0,0,0"
+                                 Text="{Binding FileTypes.Search, UpdateSourceTrigger=PropertyChanged}"/>
+                    </StackPanel>
+                    <DataGrid Grid.Row="1" ItemsSource="{Binding FileTypes.Rows}"
+                              AutoGenerateColumns="False" HeadersVisibility="Column"
+                              CanUserAddRows="False" CanUserDeleteRows="False"
+                              CanUserReorderColumns="False" CanUserResizeRows="False"
+                              GridLinesVisibility="Horizontal" SelectionMode="Extended"
+                              VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Extension" Binding="{Binding Extension}" Width="120"/>
+                            <DataGridTextColumn Header="Category" Binding="{Binding Category}" Width="140"/>
+                            <DataGridTextColumn Header="Files" Binding="{Binding FileCount, StringFormat={}{0:N0}}" Width="110"/>
+                            <DataGridTextColumn Header="Total size" Binding="{Binding TotalSize, Converter={StaticResource Size}}" Width="120"/>
+                            <DataGridTextColumn Header="Allocated" Binding="{Binding TotalAllocated, Converter={StaticResource Size}}" Width="120"/>
+                            <DataGridTextColumn Header="Largest file" Binding="{Binding LargestFileSize, Converter={StaticResource Size}}" Width="120"/>
+                            <DataGridTextColumn Header="Largest file path" Binding="{Binding LargestFilePath}" Width="2*"/>
+                            <DataGridTemplateColumn Header="% of scan" Width="140">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <controls:PercentBar Height="10"
+                                                             Value="{Binding PercentOfTotal, Converter={StaticResource PercentTo01}}"/>
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                </Grid>
+            </TabItem>
+
+            <!-- 5: File Age -->
+            <TabItem Header="File Age">
+                <DataGrid Margin="4" ItemsSource="{Binding FileAge.Rows}"
+                          AutoGenerateColumns="False" HeadersVisibility="Column"
+                          CanUserAddRows="False" CanUserDeleteRows="False"
+                          CanUserReorderColumns="False" CanUserResizeRows="False"
+                          GridLinesVisibility="Horizontal" SelectionMode="Single">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="Age bucket (last modified)" Binding="{Binding Label}" Width="*"/>
+                        <DataGridTextColumn Header="Files" Binding="{Binding FileCount, StringFormat={}{0:N0}}" Width="120"/>
+                        <DataGridTextColumn Header="Total size" Binding="{Binding TotalSize, Converter={StaticResource Size}}" Width="140"/>
+                        <DataGridTemplateColumn Header="% of scan" Width="160">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <controls:PercentBar Height="10"
+                                                         Value="{Binding PercentOfTotal, Converter={StaticResource PercentTo01}}"/>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                    </DataGrid.Columns>
+                </DataGrid>
+            </TabItem>
+
+            <!-- 6: Duplicate Files -->
+            <TabItem Header="Duplicate Files">
+                <Grid Margin="4">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,6">
+                        <TextBlock Text="Minimum file size (bytes):" Style="{StaticResource LabelSecondary}"/>
+                        <TextBox Style="{StaticResource InputBox}" Width="110" Margin="6,0,0,0"
+                                 Text="{Binding Duplicates.MinFileSize, UpdateSourceTrigger=PropertyChanged}"/>
+                        <CheckBox Content="Verify candidates byte-by-byte (slower, exact)" Margin="16,0,0,0"
+                                  IsChecked="{Binding Duplicates.VerifyBytes}" VerticalAlignment="Center"/>
+                        <CheckBox Content="Recognize hard links" Margin="16,0,0,0"
+                                  IsChecked="{Binding Duplicates.CheckHardLinks}" VerticalAlignment="Center"/>
+                        <Button Content="Find duplicates" Style="{StaticResource PrimaryButton}" Margin="16,0,0,0"
+                                Command="{Binding RunDuplicateScanCommand}"/>
+                    </StackPanel>
+                    <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,6">
+                        <TextBlock Text="{Binding Duplicates.StageText}" Style="{StaticResource LabelSecondary}" MinWidth="320"/>
+                        <!-- ProgressBar.Value binds TwoWay by default; Duplicates.Progress is
+                             engine-owned (private setter), so the binding must be OneWay. -->
+                        <ProgressBar Width="220" Height="10" Margin="12,0,0,0"
+                                     Value="{Binding Duplicates.Progress, Mode=OneWay, TargetNullValue=0}" Maximum="1"/>
+                        <TextBlock Style="{StaticResource LabelSecondary}" Margin="12,0,0,0" VerticalAlignment="Center"
+                                   Text="{Binding Duplicates.GroupCount, StringFormat={}{0:N0} groups}"/>
+                    </StackPanel>
+                    <DataGrid Grid.Row="2" ItemsSource="{Binding Duplicates.Groups}"
+                              AutoGenerateColumns="False" HeadersVisibility="Column"
+                              CanUserAddRows="False" CanUserDeleteRows="False"
+                              CanUserReorderColumns="False" CanUserResizeRows="False"
+                              GridLinesVisibility="Horizontal" SelectionMode="Extended"
+                              VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="File size" Binding="{Binding FileSize, Converter={StaticResource Size}}" Width="110"/>
+                            <DataGridTextColumn Header="Copies" Binding="{Binding CopyCount}" Width="80"/>
+                            <DataGridTextColumn Header="Recoverable" Binding="{Binding RecoverableBytes, Converter={StaticResource Size}}" Width="110"/>
+                            <DataGridCheckBoxColumn Header="All hard links" Binding="{Binding AllHardLinked}" IsReadOnly="True" Width="100"/>
+                            <DataGridTextColumn Header="Paths" Binding="{Binding PathsText}" Width="*"/>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                </Grid>
+            </TabItem>
+
+            <!-- 7: Scan Comparison -->
+            <TabItem Header="Scan Comparison">
+                <Grid Margin="4">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Grid.Row="0" Text="Compare two saved snapshots (.abscan) to see how folder sizes changed between scans."
+                               Style="{StaticResource LabelSecondary}" Margin="0,0,0,6"/>
+                    <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,6">
+                        <Button Content="Compare snapshots…" Style="{StaticResource PrimaryButton}"
+                                Command="{Binding CompareScansCommand}"/>
+                        <TextBlock Text="{Binding Comparison.PathA, StringFormat=Previous: {0}}" Style="{StaticResource LabelSecondary}"
+                                   Margin="16,0,0,0" TextTrimming="CharacterEllipsis" MaxWidth="380"/>
+                        <TextBlock Text="{Binding Comparison.PathB, StringFormat=Current: {0}}" Style="{StaticResource LabelSecondary}"
+                                   Margin="16,0,0,0" TextTrimming="CharacterEllipsis" MaxWidth="380"/>
+                    </StackPanel>
+                    <Grid Grid.Row="2">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+                        <TextBlock Grid.Row="0" Text="{Binding Comparison.Summary}" Style="{StaticResource LabelValue}" Margin="0,0,0,6"/>
+                        <DataGrid Grid.Row="1" ItemsSource="{Binding Comparison.Rows}"
+                                  AutoGenerateColumns="False" HeadersVisibility="Column"
+                                  CanUserAddRows="False" CanUserDeleteRows="False"
+                                  CanUserReorderColumns="False" CanUserResizeRows="False"
+                                  GridLinesVisibility="Horizontal" SelectionMode="Extended"
+                                  VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling">
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="Path" Binding="{Binding Path}" Width="2.4*"/>
+                                <DataGridTextColumn Header="Previous" Binding="{Binding PreviousSize, Converter={StaticResource Size}}" Width="110"/>
+                                <DataGridTextColumn Header="Current" Binding="{Binding CurrentSize, Converter={StaticResource Size}}" Width="110"/>
+                                <DataGridTextColumn Header="Delta" Binding="{Binding Delta, Converter={StaticResource Size}}" Width="110"/>
+                                <DataGridTextColumn Header="% change" Binding="{Binding PercentChange, StringFormat={}{0:+0.0;-0.0;0}}" Width="90"/>
+                                <DataGridTextColumn Header="State" Binding="{Binding State}" Width="100"/>
+                            </DataGrid.Columns>
+                        </DataGrid>
+                    </Grid>
+                </Grid>
+            </TabItem>
+
+            <!-- 8: Scan Errors -->
+            <TabItem Header="Scan Errors">
+                <Grid Margin="4">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Grid.Row="0" Text="Errors encountered while scanning. Scanning continues past errors; these paths were skipped or partially read."
+                               Style="{StaticResource LabelSecondary}" Margin="0,0,0,6" TextWrapping="Wrap"/>
+                    <ItemsControl Grid.Row="1" ItemsSource="{Binding Errors.CategorySummary}" Margin="0,0,0,6">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <WrapPanel/>
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border Style="{StaticResource Panel}" Margin="0,0,6,6" Padding="8,3">
+                                    <TextBlock>
+                                        <Run Text="{Binding Key, Mode=OneWay}" Foreground="{DynamicResource Brush.Warning}"/>
+                                        <Run Text=": "/>
+                                        <Run Text="{Binding Value, Mode=OneWay}"/>
+                                    </TextBlock>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                    <DataGrid Grid.Row="2" ItemsSource="{Binding Errors.Rows}"
+                              AutoGenerateColumns="False" HeadersVisibility="Column"
+                              CanUserAddRows="False" CanUserDeleteRows="False"
+                              CanUserReorderColumns="False" CanUserResizeRows="False"
+                              GridLinesVisibility="Horizontal" SelectionMode="Extended"
+                              VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Category" Binding="{Binding Category}" Width="160"/>
+                            <DataGridTextColumn Header="Path" Binding="{Binding Path}" Width="2.4*"/>
+                            <DataGridTextColumn Header="Message" Binding="{Binding Message}" Width="*"/>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                </Grid>
+            </TabItem>
+        </TabControl>
+
+        <!-- ================= Status bar ================= -->
+        <Border Grid.Row="4" Background="{DynamicResource Brush.SecondaryBackground}"
+                BorderBrush="{DynamicResource Brush.Border}" BorderThickness="0,1,0,0" Padding="10,4">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0" Text="{Binding StatusText}" Style="{StaticResource LabelSecondary}"
+                           TextTrimming="CharacterEllipsis" ToolTip="{Binding CurrentLocation}"/>
+                <TextBlock Grid.Column="1" Style="{StaticResource LabelSecondary}" Margin="16,0,0,0"
+                           Text="{Binding CurrentLocation, StringFormat=At: {0}}" TextTrimming="CharacterEllipsis" MaxWidth="300"/>
+                <TextBlock Grid.Column="2" Style="{StaticResource LabelSecondary}" Margin="16,0,0,0"
+                           Text="{Binding FilesFoundText, StringFormat=Files: {0}}"/>
+                <TextBlock Grid.Column="3" Style="{StaticResource LabelSecondary}" Margin="16,0,0,0"
+                           Text="{Binding FoldersFoundText, StringFormat=Folders: {0}}"/>
+                <TextBlock Grid.Column="4" Style="{StaticResource LabelSecondary}" Margin="16,0,0,0"
+                           Text="{Binding BytesAnalyzedText, StringFormat=Scanned: {0}}"/>
+                <TextBlock Grid.Column="5" Style="{StaticResource LabelSecondary}" Margin="16,0,0,0"
+                           Text="{Binding ErrorCountText, StringFormat=Errors: {0}}"
+                           Foreground="{DynamicResource Brush.Warning}"/>
+                <TextBlock Grid.Column="6" Style="{StaticResource LabelSecondary}" Margin="16,0,0,0"
+                           Text="{Binding ElapsedText, StringFormat=Elapsed: {0}}"/>
+                <TextBlock Grid.Column="7" Style="{StaticResource LabelSecondary}" Margin="16,0,0,0"
+                           Text="{Binding RateText}"/>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

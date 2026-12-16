@@ -1,0 +1,142 @@
+# CHANGELOG.md — AB Disk Analyzer
+
+## 1.1.0 — 2026-12-16
+
+File deletion — the first intentionally destructive feature, added by explicit user
+authorization (see PROJECT_SPECIFICATION.md addendum). Everything else keeps its v1.0.0
+behavior; Read-Only Mode (default ON) blocks all deletion until the user turns it off.
+
+### Added
+- Right-click "Delete (to Recycle Bin)" and "Permanently Delete" (red accent, vector
+  trash-can icons) plus Del / Shift+Del shortcuts in every view that lists individual
+  files: Directory Explorer, Largest Files, Duplicate Files, File Types, File Age and
+  Treemap file selections. Deletion is never offered for snapshots, comparison results
+  or aggregated categories.
+- **Folder deletion in the Directory Explorer tab** (user authorization 2026-12-16):
+  right-click / Del / Shift+Del on selected folder rows offers the same Recycle Bin and
+  permanent-deletion actions. Guardrails: drive/share roots and reparse points (junctions,
+  symlinks) are refused, folder identity is revalidated via creation time before removal,
+  the scanned root itself can never be deleted from within the scan, and Read-Only Mode
+  blocks folders exactly like files. Permanent folder deletion is recursive; Recycle Bin
+  folder deletion uses the same path-based shell call as files. The live scan updates in
+  place: the removed node is detached and its whole subtree subtracted from every ancestor,
+  with nested folder selections collapsing into the outermost removal.
+- Standard deletion moves files to the Recycle Bin via the Windows shell
+  (SHFileOperationW + FOF_ALLOWUNDO) when the destination volume supports it; it never
+  silently falls back to permanent deletion.
+- Permanent deletion always requires an explicit themed confirmation stating the files
+  cannot be recovered, showing count, combined logical size and the full scrollable path
+  list; Cancel is the default and confirmations cannot be suppressed.
+- Network shares (UNC / mapped drives): network paths are classified as non-recyclable
+  and need separate explicit authorization for permanent deletion; no credentials stored,
+  no permission bypass.
+- Per-file safety enforced at the service layer: existence revalidated, path identity
+  rechecked against the scan-time entry (size + modified time), directories/reparse
+  points rejected, stale selections skipped, duplicate in-flight requests de-duplicated,
+  locked/read-only/permission errors reported per file. The app never takes ownership,
+  changes NTFS permissions or attributes, removes read-only flags, kills locking
+  processes or elevates.
+- In-place results refresh after deletion (grid rows, parent aggregates, percentage
+  bars, counts, disk-capacity bar, treemap and analysis views) — no rescan required;
+  sorting/filtering/scroll preserved.
+- Progress window with current file, completed/remaining counts and a cancel-remaining
+  action; results report with recycled / permanently deleted / failed / skipped counts,
+  logical sizes and per-file errors. Failed and skipped files stay in the interface.
+- Read-Only Mode: settings toggle (default ON at first launch) with a title-bar badge;
+  while ON, deletion menu items and shortcuts are disabled and the service layer throws
+  ReadOnlyModeException — no UI path can bypass it.
+- New tests T25–T34 (service-layer enforcement, permanent/single+multi deletion, Recycle
+  Bin, mixed stale/folder/changed/locked/read-only batches, cancellation, de-dup, network
+  path classification, in-place aggregation updates, folder deletion incl. drive-root /
+  junction / stale-identity refusal, folder updater semantics): suite now 37/37.
+- 42/42 UI Automation checks against the published exe (verify/uiA-verify.ps1).
+
+### Fixed
+- **Intermittent treemap crash — "Width and Height must be non-negative."** User-reported:
+  after scanning and drilling down through the treemap, ~20 error dialogs appeared and the app
+  force-closed. Root cause: the squarified treemap's strip-shrink accumulates double rounding
+  error, so a strip thickness can overshoot the remaining dimension by ~1 ulp, producing a
+  negative width/height that WPF's `Rect` constructor rejects. Because it depends on the exact
+  float values (dataset sizes / viewport / value count), it only fired on some scans — hence
+  "sometimes, hard to reproduce". The layout now clamps every shrunk dimension to ≥ 0 and stops
+  when the rect degenerates, and the algorithm moved to a WPF-free, unit-tested
+  `SquarifiedTreemap` class. The crash no longer occurs; regression test T33 added (suite 35/35).
+- **Treemap blocks rendered outside the panel boundary and did not scale with the window
+  size (user report 2026-12-16).** The squarified layout transposed each strip's advancing
+  axis (horizontal-strip cells advanced along Y instead of X; vertical-strip cells along X
+  instead of Y), so the union of cells was never the source rectangle: blocks clipped at the
+  panel edge with dead space opposite, and the block shape ignored resizes. Cells now advance
+  along their strip's own axis; the union tiles the treemap area exactly at any window size.
+  T33 strengthened with a tiling invariant (union extent == source rect); suite 37/37.
+- **Dark-theme menu legibility.** Right-click and button pop-up menus were hard to read in the dark
+  theme: the framework default ContextMenu template painted an opaque system-color light band over
+  the popup, hiding the first characters of every item. The app's ContextMenu style now supplies its
+  own theme-driven template, so popups follow the active theme in both dark and light; menu
+  shortcut hints ("Del"/"Shift+Del") were also raised from Brush.TextMuted to Brush.TextSecondary
+  (~4.9:1 contrast on the dark popup) and switch to the on-accent colour on hover.
+- **Dark-theme checkbox label legibility + spelling.** On the Duplicate Files tab the labels
+  "Verify candidates byte-by-byte (slower, exact)" and "Recognise hard links" rendered black-on-dark
+  in the dark theme: a CheckBox's content sits directly on the window background, and with no
+  implicit CheckBox style the framework-default black foreground was used. Controls.xaml now carries
+  an implicit CheckBox style themed with Brush.TextPrimary, fixing every checkbox in both themes
+  (Duplicate Files tab and Settings window); the second label was also corrected to
+  "Recognize hard links".
+
+### Changed
+- Spelling (user request 2026-12-16): the Settings label "Treemap colour mode" was
+  corrected to "Treemap color mode" (US spelling) for consistency with the rest of the
+  UI. Display-text only; no behavioural change.
+- Toolbar decluttered (user request): the "Select Drive", "Select Folder" and "UNC Path"
+  toolbar buttons were nested into a single "Select ▾" drop-down menu; the menu items
+  invoke exactly the commands the former buttons used. Toolbar-only change — no behavioural,
+  scanning or deletion-pipeline change.
+- Dark-theme bar legibility and padding (user-reported): `Brush.Track` darkened to #131C2C
+  so the percentage bars' unused groove reads as recessed against every row background; and
+  `PercentBar` now insets track + fill by 4 DIU per side, so the visual bars in the
+  "% of parent" / "% of total" (and all other percentage) columns no longer touch the column
+  boundaries. Both themes benefit; no behavioural change.
+- Version 1.0.0 → 1.1.0 (window title, About, export metadata, release artifacts).
+- Release\ artifacts regenerated: ABDiskAnalyzer-1.1.0-win-x64.zip + SHA-256 (local
+  only — nothing uploaded). The 1.0.0 ZIP/checksum were superseded.
+
+### Security / scope notes
+- Deletion is opt-in per session-by-default via Read-Only Mode ON; only files the user
+  explicitly selects and confirms are removed. Cleanup, compression, moving, registry,
+  permission/ownership changes remain out of scope.
+- Known shell caveat: FOF_ALLOWUNDO defers to the volume — on volumes where the Recycle
+  Bin is disabled or the file exceeds bin capacity, the shell may remove the file
+  permanently even though a "Recycle Bin" deletion was requested. The app verifies the
+  file is gone and reports the outcome, but cannot force bin behavior on the volume.
+
+## 1.0.0 — 2026-12-15
+
+First release. Freeware, portable, Windows x64.
+
+### Features
+- Read-only disk space analysis: Directory Explorer (flattened virtualized grid),
+  Treemap, Largest Files, Largest Folders, File Types, File Age, Duplicate Files,
+  Scan Comparison, Scan Errors.
+- Scanning engine: parallel Win32 enumeration (`\\?\` extended paths), allocated-size
+  queries for compressed/sparse/reparse files, hard-link recognition (volume serial +
+  file index), per-path error classification with graceful continuation, pause/resume/stop,
+  throttled progress (~5 Hz).
+- Snapshots: portable `.abscan` (versioned, GZip-compressed JSON) with save/load/compare.
+- Reports: CSV (BOM, formula-guard, quoting), self-contained HTML, JSON export.
+- Headless CLI: `--scan`, `--export`, `--snapshot`, `--concurrency`, documented exit codes
+  (0/1/2/3/4).
+- Portable settings JSON beside the exe with in-memory fallback + notification when the
+  directory is read-only.
+- Dark and light themes (theme-agnostic `Brush.*` keys), Per-Monitor v2 DPI awareness,
+  asInvoker (no admin required).
+- UNC / network path scanning support; reparse points and junctions not followed by
+  default (opt-in).
+- FSLogix container analysis service (unit-level coverage; no live FSLogix environment
+  tested — see TEST-RESULTS.md).
+
+### Testing
+- 26 functional tests, all passing (see TEST-RESULTS.md for the real run).
+
+### Security / scope notes
+- v1.0 never deletes, cleans up, compresses, moves files, changes ownership/permissions
+  or the registry. Only intentional writes: settings, reports, exports, snapshots, logs.
+- No telemetry, no auto-update, no external NuGet dependencies.

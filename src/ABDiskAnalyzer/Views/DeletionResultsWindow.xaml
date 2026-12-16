@@ -1,0 +1,50 @@
+<Window x:Class="ABDiskAnalyzer.Views.DeletionResultsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Deletion results"
+        Width="780" Height="560"
+        WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False"
+        Background="{DynamicResource Brush.AppBackground}">
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <TextBlock x:Name="SummaryLabel" Grid.Row="0" Margin="0,0,0,6"
+                   TextWrapping="Wrap" Foreground="{DynamicResource Brush.TextPrimary}"/>
+        <TextBlock x:Name="NoteLabel" Grid.Row="1" Margin="0,0,0,10"
+                   TextWrapping="Wrap" Foreground="{DynamicResource Brush.TextSecondary}"/>
+
+        <!-- Failed and skipped files remain listed here AND stay visible in the scan results. -->
+        <ListBox x:Name="ResultsList" Grid.Row="2" Margin="0,0,0,12"
+                 Background="{DynamicResource Brush.SecondaryBackground}"
+                 BorderBrush="{DynamicResource Brush.Border}"
+                 Foreground="{DynamicResource Brush.TextPrimary}"
+                 ScrollViewer.HorizontalScrollBarVisibility="Auto">
+            <ListBox.ItemTemplate>
+                <DataTemplate>
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="{Binding Status}" FontWeight="SemiBold" MinWidth="90"
+                                   Foreground="{Binding StatusBrush}"/>
+                        <TextBlock Text="{Binding Path}" FontFamily="{StaticResource Font.Mono}"
+                                   FontSize="12" TextTrimming="CharacterEllipsis" Margin="0,0,12,0"
+                                   ToolTip="{Binding Path}"/>
+                        <TextBlock Text="{Binding Detail}" TextTrimming="CharacterEllipsis"
+                                   Foreground="{DynamicResource Brush.TextSecondary}" FontSize="12"
+                                   ToolTip="{Binding Detail}"/>
+                    </StackPanel>
+                </DataTemplate>
+            </ListBox.ItemTemplate>
+        </ListBox>
+
+        <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button Content="Close" Style="{StaticResource PrimaryButton}"
+                    MinWidth="100" MinHeight="30" IsCancel="True" IsDefault="True"
+                    Click="Close_Click"/>
+        </StackPanel>
+    </Grid>
+</Window>

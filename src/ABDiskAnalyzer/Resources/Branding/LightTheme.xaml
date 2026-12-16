@@ -1,0 +1,38 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- AB Disk Analyzer — LIGHT theme palette (ABServers slate palette) -->
+    <SolidColorBrush x:Key="Brush.AppBackground"    Color="#F1F5F9"/>
+    <SolidColorBrush x:Key="Brush.SecondaryBackground" Color="#F8FAFC"/>
+    <SolidColorBrush x:Key="Brush.PanelBackground"  Color="#FFFFFF"/>
+    <SolidColorBrush x:Key="Brush.SurfaceElevated"  Color="#F8FAFC"/>
+    <SolidColorBrush x:Key="Brush.SurfaceHover"     Color="#EEF2F7"/>
+    <SolidColorBrush x:Key="Brush.Border"           Color="#CBD5E1"/>
+    <SolidColorBrush x:Key="Brush.BorderSubtle"     Color="#E2E8F0"/>
+    <SolidColorBrush x:Key="Brush.Track"            Color="#E2E8F0"/>
+
+    <SolidColorBrush x:Key="Brush.TextPrimary"      Color="#0F172A"/>
+    <SolidColorBrush x:Key="Brush.TextSecondary"    Color="#475569"/>
+    <SolidColorBrush x:Key="Brush.TextMuted"        Color="#64748B"/>
+
+    <SolidColorBrush x:Key="Brush.Accent"           Color="#2563EB"/>
+    <SolidColorBrush x:Key="Brush.AccentHover"      Color="#3B82F6"/>
+    <SolidColorBrush x:Key="Brush.AccentPressed"    Color="#1D4ED8"/>
+    <SolidColorBrush x:Key="Brush.AccentSoft"       Color="#DBEAFE"/>
+    <SolidColorBrush x:Key="Brush.OnAccent"         Color="#FFFFFF"/>
+
+    <!-- Application-specific accent: purple, used for disk-analysis visuals -->
+    <SolidColorBrush x:Key="Brush.AppAccent"        Color="#8B5CF6"/>
+    <SolidColorBrush x:Key="Brush.AppAccentHover"   Color="#7C3AED"/>
+    <SolidColorBrush x:Key="Brush.AppAccentSoft"    Color="#EDE9FE"/>
+
+    <SolidColorBrush x:Key="Brush.Success"          Color="#16A34A"/>
+    <SolidColorBrush x:Key="Brush.Warning"          Color="#D97706"/>
+    <SolidColorBrush x:Key="Brush.Danger"           Color="#DC2626"/>
+    <SolidColorBrush x:Key="Brush.DangerHover"      Color="#B91C1C"/>
+    <SolidColorBrush x:Key="Brush.DangerSoft"       Color="#FEE2E2"/>
+    <SolidColorBrush x:Key="Brush.GraphGrid"        Color="#E2E8F0"/>
+    <SolidColorBrush x:Key="Brush.GraphLine"        Color="#2563EB"/>
+    <SolidColorBrush x:Key="Brush.GraphFill"        Color="#222563EB"/>
+    <SolidColorBrush x:Key="Brush.Selection"        Color="#2563EB"/>
+    <SolidColorBrush x:Key="Brush.SelectionSoft"    Color="#DBEAFE"/>
+</ResourceDictionary>

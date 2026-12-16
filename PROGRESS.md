@@ -1,0 +1,130 @@
+# PROGRESS.md — AB Disk Analyzer
+
+## Current phase
+**v1.1.0 complete (+ treemap crash hotfix + Directory Explorer folder deletion).** File-deletion
+feature (user-authorized spec amendment) implemented, tested, UI-verified (42/42 UIA checks)
+and released locally in `Release\` (nothing uploaded anywhere). Newest addition (user request
+2026-12-16): the Directory Explorer right-click menu now offers Delete / Permanently Delete
+(for selected FOLDER rows) plus Del / Shift+Del, reusing the D-008 pipeline with folder
+guardrails (drive/share-root and reparse-point refusal, creation-time identity check, scanned
+root excluded, Read-Only Mode blocks identically); suite now 37/37. Also fixed the user-reported
+intermittent treemap
+crash ("Width and Height must be non-negative."): float accumulation in the squarified
+strip-shrink produced a negative Rect dimension; the algorithm now lives in WPF-free
+`Controls\SquarifiedTreemap.cs` with shrunk dims clamped to ≥ 0 (root cause + verification in
+TEST-RESULTS.md). Also fixed the user-reported dark-theme menu legibility problem: the framework
+default ContextMenu template's system-color chrome painted over popups; the app's ContextMenu
+style now supplies its own theme-driven ControlTemplate, and menu gesture hints use Brush.TextSecondary
+(~4.9:1 on dark) with OnAccent on highlight. Also fixed the user-reported dark-theme bar-legibility
+issue: Brush.Track (#26334A) was within 1/255 of the alternating-row colour (#263449); it is now
+#131C2C, a recessed groove darker than every row background (pixel-verified in
+verify\track-run\explorer-dark.png). Also adjusted the user-requested percent-bar column
+padding: PercentBar now insets track+fill by 4 DIU per side so the bars no longer touch the
+column boundaries (pixel A/B verified: fill extent 416..539 → 420..535 between the old and
+new exe). Also fixed the user-reported dark-theme Duplicate Files checkbox legibility (black-on-dark
+labels): Controls.xaml now carries an implicit CheckBox style themed with Brush.TextPrimary, fixing
+every checkbox in both themes (including Settings); the label spelling was corrected to
+"Recognize hard links". Also, per user request, the three location-picker toolbar buttons
+(Select Drive / Select Folder / UNC Path…) were nested into a single "Select ▾" drop-down
+menu (same commands; toolbar-only change). Also fixed the user-reported treemap geometry bug
+(blocks outside the boundary, not scaling with window size): `SquarifiedTreemap` transposed
+each strip's advancing axis, so the cell union was never the source rectangle; cells now
+advance along their strip's own axis and the union tiles the control exactly at any size
+(T33 strengthened with a tiling invariant; visual probe evidence in TEST-RESULTS.md). Also,
+per user request, corrected the Settings label spelling "Treemap colour mode" → "Treemap
+color mode" (display text only). Current Release\ artifacts are the settings-spelling build
+(exe SHA-256 5F603071…, see below). v1.0.0 was a read-only analyzer; v1.1.0 adds explicit,
+guarded user-authorized deletion of files (Recycle Bin / permanent), and — per the
+2026-12-16 user request — folders selected in the Directory Explorer tab. Deletion sits
+behind Read-Only Mode (default ON) and confirmation dialogs. See CLAUDE.md scope rules,
+D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
+
+## Environment
+- Windows 11 Pro (10.0.26300), x64
+- .NET SDK 10.0.405 installed; .NET 8.0.34 runtime + WindowsDesktop 8.0.34 targeting available
+- Reference project E:\Claude\ABSystemMonitor exists (read-only reference; targets net8.0-windows)
+- Solution file is **ABDiskAnalyzer.slnx** (not .sln)
+
+## Completed
+- [x] Phase 1: solution, app + test projects, branding dictionaries (Dark/Light/Controls), icon, publish profile
+- [x] Phase 2: scanning engine (Win32 find enumeration, aggregation, cancellation, error collection)
+- [x] Phase 3: main window, flattened directory grid, drive picker, settings window, dark/light themes
+- [x] Phase 4: treemap control, largest files/folders, file types, file age views
+- [x] Phase 5: duplicate detection (size + content hashing + hard-link identity), UNC/network scanning support, FSLogix analyzer service
+- [x] Phase 6: .abscan snapshots, snapshot comparison, CSV/HTML/JSON export, headless CLI
+- [x] Phase 7: functional test suite — 37 tests (T01–T34 incl. T12a/b/c), 0 failures
+- [x] v1.0.0 release + TwoWay-binding hotfix (root cause #6 in TEST-RESULTS.md)
+- [x] v1.1.0 deletion pipeline (D-008): context-menu Delete / Permanently Delete (vector
+      trash icons, red accent) wherever individual files are shown; Del / Shift+Del keys;
+      Ctrl/Shift multi-selection; never snapshots, comparisons, virtual groupings or
+      aggregated categories
+- [x] Directory Explorer folder deletion (D-009, user authorization 2026-12-16): same
+      context-menu actions + Del / Shift+Del on selected folder rows; guardrails — drive/
+      share-root and reparse-point refusal, creation-time identity check (±2 s), scanned
+      root excluded by the orchestrator, Read-Only Mode blocks identically; permanent =
+      Directory.Delete recursive, Recycle Bin = same path-based SHFileOperationW call;
+      ScanResultUpdater detaches the node, subtracts the subtree from every ancestor and
+      collapses nested selections; tests T28 updated, T33a/T34 added (37/37)
+- [x] v1.1.0 safety model: Read-Only Mode (default ON, enforced at UI *and* service layer),
+      themed confirmations (Cancel = default, Escape cancels, no suppress option),
+      per-file revalidation (existence, identity size+LastWriteUtc±2 s, directory/reparse
+      rejection, in-flight dedupe), no ownership/permission/attribute changes, no
+      elevation, no CLI deletion; every outcome verified by re-checking the filesystem
+- [x] v1.1.0 deletion UX: progress window (current file, completed/remaining, cancel
+      remainder), results window (deleted/recycled/failed/skipped + logical size +
+      per-file errors), in-place scan aggregation update (no rescan; T32)
+- [x] v1.1.0 verification: 37/37 unit tests (incl. T33a/T34 folder deletion); 42/42 UIA
+      checks against the published exe (verify\uiA-verify.ps1, reproducible, re-run against
+      the folder-deletion build); headless CLI of the published exe exit 0 with csv +
+      .abscan output
+- [x] Version single-source fix: AppInfo (reflection over InformationalVersion) replaces
+      hardcoded "1.0.0" strings in CLI output, exports and snapshots; app.manifest
+      identity bumped to 1.1.0.0 (root cause #17 in TEST-RESULTS.md)
+
+## Outstanding (ordered)
+- [x] Phase 8 (v1.0.0): WPF UI smoke test, single-file publish, portable execution verification, SHA-256 + zip
+- [x] v1.1.0: deletion feature + tests + UIA verification + release artifacts (below)
+- [x] Directory Explorer folder deletion (user request 2026-12-16) — implemented as
+      D-009 (see Completed above); PROJECT_SPECIFICATION.md Addendum 2 records the scope
+      amendment
+- [ ] Post-1.1 roadmap candidates (ROADMAP.md) — none committed
+
+## Release artifacts (Release\, 2026-12-16 — v1.1.0 + treemap crash hotfix + dark-menu legibility fix + Directory Explorer folder deletion + dark-theme bar-track fix + percent-bar column padding + dark-theme checkbox legibility + toolbar location-picker drop-down + treemap geometry fix + settings label spelling fix, local only)
+- ABDiskAnalyzer.exe — 66,062,134 bytes, SHA-256 5F603071B73563AAF93D8E081EA72C07F4B8D4962E028BFEF684C2131632E8FB
+- ABDiskAnalyzer-1.1.0-win-x64.zip — 60,485,354 bytes, SHA-256 6FCF7147768E5F3C3E828CCABE070509C8D75DD834FC1BE8B9910254366EDEED (contains ABDiskAnalyzer.exe, 66,062,134; round-trip verified)
+- ABDiskAnalyzer-1.1.0-win-x64.exe.sha256
+- (superseded 1.1.0 builds: exe SHA-256 B3A9FB6E… / zip 413D517F… — treemap-geometry build; exe SHA-256 22E04B7C… / zip 6AC0E419… — location-picker drop-down build; exe SHA-256 E5134338… / zip 7F5E208E… — checkbox-legibility build; exe SHA-256 0D156E3F… / zip 82EE29FE… — padding build; exe SHA-256 8DF56325… / zip 06547247… — bar-track-fix build; exe SHA-256 4897E1ED… / zip F0B49FA8… — folder-deletion build, 42/42 UIA; exe SHA-256 E026671F… / zip BAD0C2C2… — menu-legibility build; exe SHA-256 88D68F16… / zip 3C4D4EE8… — treemap-fix build; exe SHA-256 B0FDD15E… — first 1.1.0 build; v1.0.0 artifacts deleted — all hashes remain recorded in TEST-RESULTS.md history)
+
+## Last successful build
+- 2026-12-16 — `dotnet build ABDiskAnalyzer.slnx -c Release` — 0 warnings, 0 errors (app + tests)
+- Published with `-p:PublishProfile=win-x64` (mandatory — see CLAUDE.md; the uncompressed
+  manual single-file build crashes at startup)
+
+## Next action
+v1.1.0 is complete. Any further work is post-1.1 roadmap territory (see ROADMAP.md —
+all candidates, nothing committed). Do not publish or upload the release anywhere.
+
+## Decision log
+See CLAUDE.md "Key architectural decisions" (D-001..D-009).
+Lesson (2026-12-16): WPF's built-in `ProgressBar.Value` is registered TwoWay-by-default —
+bindings to engine-owned read-only VM properties must declare `Mode=OneWay` explicitly
+(root cause #6 in TEST-RESULTS.md).
+Lesson (2026-12-16): product version strings must have ONE source of truth. Hardcoded
+"1.0.0" literals in CLI/export/snapshot code silently survived the version bump and were
+caught only by T20's assertion. `Utilities\AppInfo.cs` now reads the csproj `<Version>`
+via InformationalVersionAttribute (root cause #17 in TEST-RESULTS.md).
+Lesson (2026-12-16): an implicit WPF style with only property setters still renders through the
+framework's default control template — for popups (ContextMenu) that template paints system-color
+chrome (an opaque light band) over the themed content, which read as illegible menu items in the
+dark theme. Supply an explicit ControlTemplate for ContextMenu (Controls.xaml) so the popup is
+fully Brush.*-driven.
+Lesson (2026-12-16): the squarified treemap strip-shrink accumulates double rounding error —
+a strip thickness can overshoot the remaining dimension by ~1 ulp, yielding a negative Rect
+dimension that throws "Width and Height must be non-negative." Clamp shrunk dims to ≥ 0 and
+stop when the rect degenerates; keep layout arithmetic WPF-free and unit-testable
+(`Controls\SquarifiedTreemap.cs`, T33; see TEST-RESULTS.md).
+Lesson (2026-12-16): area conservation and non-negativity invariants are blind to a
+transposed layout (swap preserves both). Geometry tests must also assert the union extent
+equals the source rect on both axes (T33 now does). The treemap "blocks outside the
+boundary / not scaling" report was exactly such a transposition: strip cells advanced along
+the wrong axis, so the union was never the control rect.
