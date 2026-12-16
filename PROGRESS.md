@@ -80,6 +80,12 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
 - [x] Version single-source fix: AppInfo (reflection over InformationalVersion) replaces
       hardcoded "1.0.0" strings in CLI output, exports and snapshots; app.manifest
       identity bumped to 1.1.0.0 (root cause #17 in TEST-RESULTS.md)
+- [x] Git/GitHub integration (2026-12-16, user instruction): permanent development-only
+      workflow + branch-protection approval rules recorded in CLAUDE.md; project-local Stop
+      hook (.claude/settings.local.json, git-ignored) runs tools\Push-ClaudeChanges.ps1,
+      which auto-pushes ONLY development to origin when unpushed commits exist, after
+      verifying the remote URL and PRIVATE visibility via gh (fail closed; never stages,
+      commits, force-pushes or touches main; outcomes logged to tools\sync.log)
 
 ## Outstanding (ordered)
 - [x] Phase 8 (v1.0.0): WPF UI smoke test, single-file publish, portable execution verification, SHA-256 + zip

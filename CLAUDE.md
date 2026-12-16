@@ -78,3 +78,59 @@
 ## Documentation duty
 After every completed component update PROGRESS.md. Update TEST-RESULTS.md with real
 results only — never claim untested compatibility or benchmarks.
+
+## Git & GitHub workflow (permanent instructions — added 2026-12-16 by user request)
+Repository: https://github.com/alanaction/AB-Disk-Analyzer.git (PRIVATE).
+Remote: origin. Stable branch: main. Development branch: development.
+Never recreate the repository. Never change global Git configuration.
+
+### Mandatory workflow for every future development task
+1. Verify the active Git branch (`git status`) before modifying files; be on development.
+2. Perform development exclusively on the development branch.
+3. Review existing uncommitted changes first (`git status`, `git diff`).
+4. Preserve unrelated user modifications — never revert, reformat or "clean up" work
+   this task did not author.
+5. Implement the requested changes.
+6. Build the application: `dotnet build ABDiskAnalyzer.slnx -c Release` (0 warnings, 0 errors).
+7. Run applicable regression tests: `dotnet run --project tests/ABDiskAnalyzer.Tests -c Release`.
+8. Update PROGRESS.md.
+9. Update CHANGELOG.md when applicable.
+10. Review all modifications (`git diff` for everything staged and unstaged).
+11. Stage only files related to the completed task (explicit `git add <paths>`).
+12. Check staged changes for sensitive information (credentials, tokens, live settings,
+    personal data) before committing.
+13. Automatically commit successfully completed work with a descriptive conventional-commit
+    message (feat / fix / chore / docs / test / refactor: …).
+14. Report the resulting commit hash to the user.
+Never automatically commit failed or incomplete work — leave it uncommitted and report status.
+
+### Automatic GitHub synchronization (Stop hook)
+- `.claude/settings.local.json` registers a project-local Claude Code Stop hook that runs
+  `tools\Push-ClaudeChanges.ps1` when Claude finishes responding. The hook file is
+  git-ignored (see .gitignore) and machine-local; Claude Code reads hook configuration at
+  session start — after changing hook configuration, restart the Claude Code session.
+- The script pushes ONLY the development branch, and ONLY when unpushed commits exist.
+  Before pushing it verifies (a) the origin remote URL is exactly
+  https://github.com/alanaction/AB-Disk-Analyzer.git and (b) `gh repo view` reports the
+  repository PRIVATE (fail closed: if verification cannot run, nothing is pushed).
+- The script never stages, never commits, never force-pushes, never pushes to main, never
+  deletes branches, never rewrites history, never stores credentials (authentication is
+  Git Credential Manager / gh keyring) and never modifies Git configuration.
+- Outcomes are appended to `tools\sync.log` (git-ignored via *.log). A single-instance
+  named mutex prevents duplicate concurrent pushes. Failures exit non-zero so Claude Code
+  surfaces them; local commits are always preserved on failure. If a push is rejected
+  (non-fast-forward), fetch and report — never resolve by force or history rewrite.
+
+### Branch protection — explicit user approval required (never do these unprompted)
+- Merging development into main.
+- Creating official release tags (git tag / pushing tags).
+- Publishing GitHub Releases.
+- Deleting any branch (local or remote).
+- Changing repository visibility.
+- Changing repository permissions or settings (including GitHub branch-protection rules).
+- Any hard reset (`git reset --hard`), history rewrite, or other destructive Git operation.
+The main branch represents the stable application; it changes only by explicit approval.
+
+### Scope note
+Git integration must never change application functionality or increment the application
+version.
