@@ -5,6 +5,8 @@
 - **Command:** `dotnet run --project tests/ABDiskAnalyzer.Tests -c Release`
 - **Result (after the production trust key was installed and T45 was corrected):**
   **Passed: 48 — Failed: 0 — Skipped: 0 — Elapsed: 7.3 s**
+- **Result (2026-12-17, after the release-automation hardening added T46):**
+  **Passed: 49 — Failed: 0 — Skipped: 0 — Elapsed: 7.8 s** (build: 0 warnings, 0 errors)
 - **T45 correction (2026-12-17):** the user generated, cryptographically verified and
   installed the permanent production trust key (PUBLIC key only, `keyOrigin="prod"`,
   RSA-3072 — see `src\ABDiskAnalyzer\Resources\UpdateTrust\update-trust-key.xml`, header
@@ -45,6 +47,42 @@
 | T43 | Update configuration trust rules, helper-mode detection and defaults | PASS |
 | T44 | Helper mode fails closed when launched by a foreign parent (real process, exit code 2, state never consumed, guard logged) | PASS |
 | T45 | E2E update channel gate is fail-closed on production builds (argument parsing; embedded production key verified as valid RSA-3072 keyOrigin="prod"; gate shut for production/empty/invalid/unknown-origin keys, open only for embedded disposable TEST keys) | PASS |
+| T46 | E2E channel gate requires structurally valid, sufficiently strong TEST key material (weak/malformed test-origin material rejected) | PASS |
+
+## Release-automation toolchain self-test (2026-12-17, CURRENT)
+
+- **Command:** `powershell -NoProfile -ExecutionPolicy Bypass -File tools\Test-ReleaseAutomation.ps1`
+- **Result: 20 tests — PASS 20 / FAIL 0 / UNKNOWN 0 — harness exit 0** (production
+  baseline reachable and authenticated as 1.1.0 during the run, so no UNKNOWN rows were
+  needed).
+- Coverage: V1–V5 semantic versioning (no auto-downgrade, no duplicate increment, MAJOR
+  gate, VerifyOnly no-op), C1–C5 changelog management (pending section, duplicate/
+  credential/path refusals, release finalisation), P1–P2 prepare gate refusals, SG1–SG2
+  signing guards, S1–S4 staging (unsigned refusal, mocked-sftp rehearsal staging with
+  DEPLOY-DRYRUN and no DEPLOY trigger, failed-upload atomicity, -WhatIf zero transfers),
+  G1–G2 honest status reporting (PENDING never counted as success; tampered manifest
+  FAIL with non-zero exit). All tests run against fixture repos and a MOCKED sftp stub;
+  no production signing, no uploads, no triggers on any real server.
+- Bugs found and fixed by the harness during development (all now covered by passing
+  tests): Stage-Release.ps1 stringified a pscustomobject when reading local artifact
+  sizes (DriveNotFoundException); Stage-Release.ps1 renamed to bare final names instead
+  of remote-directory-qualified names (would have landed finals in the SSH user's home
+  directory on a real server); Get-FileHash / Get-AuthenticatedProductionManifest were
+  WhatIf-sensitive under -WhatIf (null-valued expression / false "baseline unavailable").
+
+## Prepare-Release end-to-end verification (2026-12-17, CURRENT)
+
+- **Command:** `powershell -NoProfile -ExecutionPolicy Bypass -File tools\Prepare-Release.ps1 -Version 1.2.0`
+- **Result: exit 0.** Full C# test suite gate passed (49/0/0 at the time of the run;
+  see the unit-suite section above), win-x64 publish profile enforced, 7 artifacts
+  produced under `E:\ABServers\Deployment\DiskAnalyzer\1.2.0\` (exe, latest.json,
+  latest.json.sig unsigned, ZIP, SHA-256 files), ZIP byte-identity round-trip verified,
+  candidate state READY but UNSIGNED (correct: signing is the human step).
+- `Get-ReleaseStatus.ps1` against the same workspace: 11 status rows, signature row
+  honestly reported PENDING (unsigned candidate), exit 0 (no FAIL rows). Unknown was
+  never reported as success.
+- Nothing was uploaded, signed, staged or published. The production web server, the
+  production private key and any production trigger were not touched.
 
 ## End-to-end update suite — isolated, disposable keys (2026-12-16, CURRENT)
 

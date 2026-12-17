@@ -79,6 +79,7 @@ $RECYCLE.BIN/
 # AB Disk Analyzer verification outputs
 /verify/*-run/
 /verify/run/
+/verify/prod-baseline/
 /verify/*.csv
 /verify/*.txt
 /verify/**/*.png

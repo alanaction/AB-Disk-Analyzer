@@ -27,13 +27,22 @@ public static class UpdateE2EChannel
         args.Length == 2 && args[0] == Argument && !string.IsNullOrWhiteSpace(args[1]);
 
     /// <summary>
-    /// The channel is enabled only for builds embedding a NON-EMPTY disposable TEST key
-    /// (keyOrigin="test"). Production builds embed the production key (keyOrigin="prod"),
-    /// so the gate stays closed there; a test key must be deliberately generated and
-    /// embedded to open the channel.
+    /// The channel is enabled only for builds embedding a NON-EMPTY, STRUCTURALLY VALID
+    /// disposable TEST key (keyOrigin="test" AND a genuine RSA SubjectPublicKeyInfo of at
+    /// least UpdateVerificationService.MinimumRequiredTrustKeySizeBits). Every gate
+    /// condition is checked independently and all must hold:
+    ///   - an explicitly recognized TEST origin (prod/unknown/injected origins never open it);
+    ///   - non-empty key material;
+    ///   - a valid RSA SPKI structure that imports successfully;
+    ///   - the required RSA key strength (>= 3072 bits).
+    /// Production builds embed the production key (keyOrigin="prod"), so the gate stays
+    /// closed there; a malformed or undersized test-origin key ALSO leaves it closed —
+    /// non-empty test-origin material alone is never sufficient.
     /// </summary>
     public static bool IsEnabled(UpdateVerificationService verification) =>
-        verification.EmbeddedTrustKeyIsTestKey && verification.HasEmbeddedTrustKey;
+        verification.EmbeddedTrustKeyIsTestKey
+        && verification.HasEmbeddedTrustKey
+        && verification.EmbeddedTrustKeyStructureIsValid;
 
     /// <summary>
     /// Runs one full check → install cycle against the local feed directory. Returns the

@@ -1,8 +1,13 @@
 # SIGNING-KEY-MANAGEMENT.md — update signing keys
 
 How the update signing keys are created, stored, embedded, rotated and destroyed.
-Read together with RELEASE-PROCEDURE.md (release workflow) and UPDATE-SYSTEM.md §3
-(security model).
+Read together with RELEASE-PROCEDURE.md (release workflow), UPDATE-SYSTEM.md §3
+(security model), RELEASE-AUTOMATION.md (toolchain) and DEPLOYMENT.md (production
+topology). Production signing of a prepared candidate is performed ONLY by a human,
+interactively, via `tools\Sign-PreparedRelease.ps1` (masked password prompt; typed `SIGN`
+confirmation; non-interactive sessions are refused). Automation must never run that tool,
+never request or store production passwords, and never generate or replace production
+keys.
 
 ## 1. Key facts
 

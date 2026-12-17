@@ -156,7 +156,14 @@ which is what makes the ~66 MB bundle work.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — design, threading, scan pipeline
 - [BRANDING.md](BRANDING.md) — palette, typography, icon
 - [TEST-RESULTS.md](TEST-RESULTS.md) — real test results
+- [VERSIONING.md](VERSIONING.md) · [RELEASE-AUTOMATION.md](RELEASE-AUTOMATION.md) ·
+  [DEPLOYMENT.md](DEPLOYMENT.md) · [RELEASE-PROCEDURE.md](RELEASE-PROCEDURE.md) ·
+  [UPDATE-SYSTEM.md](UPDATE-SYSTEM.md) · [SIGNING-KEY-MANAGEMENT.md](SIGNING-KEY-MANAGEMENT.md)
 - [CHANGELOG.md](CHANGELOG.md) · [ROADMAP.md](ROADMAP.md) · [PROGRESS.md](PROGRESS.md)
+
+**Note for 1.1.0 users:** version 1.1.0 predates the update system, so it cannot update
+itself. The first 1.2.0 installation must be downloaded manually; from 1.2.0 onward,
+updates arrive automatically through the signature-verified update check.
 
 ## Copyright
 

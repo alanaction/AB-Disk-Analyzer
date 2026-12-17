@@ -32,6 +32,7 @@ public static partial class Tests
         T43_ConfigTrustAndHelperMode();
         T44_HelperModeRealProcessGuard();
         T45_E2EChannelGate();
+        T46_E2EChannelKeyValidation();
     }
 
     // ---------- shared helpers ----------
@@ -1013,6 +1014,89 @@ public static partial class Tests
             var testKey = new UpdateVerificationService(spki, "test");
             Harness.Assert(testKey.EmbeddedTrustKeyIsTestKey && testKey.HasEmbeddedTrustKey, "test key qualifies");
             Harness.Assert(UpdateE2EChannel.IsEnabled(testKey), "channel enabled only for embedded disposable test keys");
+        });
+    }
+
+    /// <summary>
+    /// T46 — E2E channel gate HARDENING (spec §13): non-empty test-origin key material alone
+    /// must NOT qualify as valid disposable key material. Every gate condition is covered
+    /// independently: a malformed (non-SPKI) test-origin key keeps the gate shut, an
+    /// undersized RSA key (2048 bits) keeps it shut, a valid RSA-3072 (and stronger, 4096)
+    /// test key opens it, and the embedded production key passes the structural check but
+    /// is still rejected on ORIGIN. All keys are disposable, generated in-memory by this
+    /// test; no production key material is touched and no private key is ever accessed.
+    /// </summary>
+    private static void T46_E2EChannelKeyValidation()
+    {
+        Harness.Run("T46", "E2E channel gate requires structurally valid, sufficiently strong TEST key material", () =>
+        {
+            // --- Malformed, NON-EMPTY test-origin material → gate shut (structure check fails) ---
+            var malformedTest = new UpdateVerificationService(
+                new byte[] { 0x30, 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x11, 0x22 }, "test");
+            Harness.Assert(malformedTest.EmbeddedTrustKeyIsTestKey, "malformed test-origin key is still test-origin");
+            Harness.Assert(malformedTest.HasEmbeddedTrustKey, "malformed test-origin key has (invalid) material");
+            Harness.Assert(!malformedTest.EmbeddedTrustKeyStructureIsValid, "malformed SPKI fails the structural check");
+            Harness.Assert(!UpdateE2EChannel.IsEnabled(malformedTest), "malformed test-origin key keeps the gate shut");
+
+            // --- Random garbage bytes as test-origin material → gate shut ---
+            var random = new Random(20261217);
+            var garbage = new byte[512];
+            random.NextBytes(garbage);
+            var garbageTest = new UpdateVerificationService(garbage, "test");
+            Harness.Assert(!garbageTest.EmbeddedTrustKeyStructureIsValid, "random bytes are not a valid SPKI structure");
+            Harness.Assert(!UpdateE2EChannel.IsEnabled(garbageTest), "random test-origin bytes keep the gate shut");
+
+            // --- Undersized RSA key (2048 bits) with test origin → gate shut (strength check fails) ---
+            using (var weakRsa = RSA.Create(2048))
+            {
+                var weakSpki = weakRsa.ExportSubjectPublicKeyInfo();
+                var weakTest = new UpdateVerificationService(weakSpki, "test");
+                Harness.Assert(weakTest.HasEmbeddedTrustKey, "weak test key has material");
+                Harness.Assert(!weakTest.EmbeddedTrustKeyStructureIsValid,
+                    "RSA-2048 test key fails the minimum strength check");
+                Harness.Assert(!UpdateE2EChannel.IsEnabled(weakTest), "undersized test key keeps the gate shut");
+            }
+
+            // --- Valid RSA-3072 test key → gate opens (the intended disposable case) ---
+            using (var rsa3072 = RSA.Create(3072))
+            {
+                var spki = rsa3072.ExportSubjectPublicKeyInfo();
+                var validTest = new UpdateVerificationService(spki, "test");
+                Harness.Assert(validTest.EmbeddedTrustKeyStructureIsValid, "valid RSA-3072 test key passes the structural check");
+                Harness.Assert(UpdateE2EChannel.IsEnabled(validTest), "valid disposable test key opens the gate");
+            }
+
+            // --- Stronger key (RSA-4096) with test origin → gate opens (>= minimum) ---
+            using (var rsa4096 = RSA.Create(4096))
+            {
+                var strongTest = new UpdateVerificationService(rsa4096.ExportSubjectPublicKeyInfo(), "test");
+                Harness.Assert(strongTest.EmbeddedTrustKeyStructureIsValid, "RSA-4096 test key passes the structural check");
+                Harness.Assert(UpdateE2EChannel.IsEnabled(strongTest), "stronger test key opens the gate");
+            }
+
+            // --- Empty test-origin material → gate shut (no material at all) ---
+            var emptyTest = new UpdateVerificationService(Array.Empty<byte>(), "test");
+            Harness.Assert(!emptyTest.EmbeddedTrustKeyStructureIsValid, "empty test-origin material fails the structural check");
+            Harness.Assert(!UpdateE2EChannel.IsEnabled(emptyTest), "empty test-origin material keeps the gate shut");
+
+            // --- Embedded production key: structure IS valid, but ORIGIN keeps the gate shut ---
+            var production = new UpdateVerificationService();
+            Harness.Assert(production.EmbeddedTrustKeyStructureIsValid,
+                "embedded production key is valid RSA material (structure check passes)");
+            Harness.Assert(!production.EmbeddedTrustKeyIsTestKey, "embedded production key is not test-origin");
+            Harness.Assert(!UpdateE2EChannel.IsEnabled(production), "production origin keeps the gate shut even with valid material");
+
+            // --- Non-test origins with VALID material → gate shut (only the recognized TEST origin qualifies) ---
+            using (var rsaOther = RSA.Create(3072))
+            {
+                var validSpki = rsaOther.ExportSubjectPublicKeyInfo();
+                var injectedValid = new UpdateVerificationService(validSpki, "injected");
+                Harness.Assert(injectedValid.EmbeddedTrustKeyStructureIsValid, "injected-origin valid key passes the structural check");
+                Harness.Assert(!UpdateE2EChannel.IsEnabled(injectedValid), "injected origin keeps the gate shut even with valid material");
+
+                var unknownOriginValid = new UpdateVerificationService(validSpki, "unknown");
+                Harness.Assert(!UpdateE2EChannel.IsEnabled(unknownOriginValid), "unknown origin keeps the gate shut even with valid material");
+            }
         });
     }
 }

@@ -1,6 +1,24 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**Release-automation toolchain implemented (2026-12-17).** The full release-management
+workflow is now automated and self-tested: tools\ReleaseConfiguration.ps1 (single source
+of app-specific release configuration), Update-Version.ps1 (semantic versioning: numeric
+per-segment comparison, downgrade refusal, MAJOR gate, csproj/app.manifest/pending-state
+synchronization — pending version stays 1.2.0), Update-Changelog.ps1 (pending/release
+sections, entry validation), Prepare-Release.ps1 (preflight, 49/0/0 test gate, mandatory
+win-x64 publish, artifacts under E:\ABServers\Deployment\DiskAnalyzer\<v>\),
+Sign-PreparedRelease.ps1 (HUMAN-OPERATOR ONLY — never run by automation against
+production), Stage-Release.ps1 (SFTP staging, unique temp names, remote size
+verification, no-clobber rename, DEPLOY-DRYRUN/VALIDATE triggers only),
+Get-ReleaseStatus.ps1 (honest PENDING/UNKNOWN reporting) and
+Test-ReleaseAutomation.ps1 (20/20 PASS — results in TEST-RESULTS.md). The harness found
+and fixed two real Stage-Release bugs plus two PowerShell 5.1 pitfalls (WhatIf-sensitive
+Get-FileHash; ExportParameters($false) excluding the private key). New docs:
+VERSIONING.md, RELEASE-AUTOMATION.md, DEPLOYMENT.md. Nothing was signed, staged,
+published, merged or tagged; production infrastructure untouched; pending version remains
+1.2.0.
+
 **v1.2.0 in progress: application update system (user authorization 2026-12-16 — an
 intentional, spec-amending change to the original "no auto-update" rule).** Implemented:
 Services/Updates engine (UpdateService, UpdateManifest, UpdateVerificationService,
@@ -155,6 +173,15 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
       corrected 2026-12-17 for the real production trust key; see TEST-RESULTS.md). The
       production PUBLIC trust key is installed (keyOrigin="prod", RSA-3072); the matching
       PRIVATE key is held by the user OUTSIDE the repository and outside the web server
+- [x] Release-automation toolchain (2026-12-17): semantic versioning (Update-Version.ps1,
+      pending state tools\pending-release.json committed, stays 1.2.0), changelog automation
+      (Update-Changelog.ps1), candidate preparation (Prepare-Release.ps1 — preflight, test
+      gate, mandatory win-x64 profile, 7 artifacts, ZIP byte-identity verified), human-only
+      signing (Sign-PreparedRelease.ps1), SFTP staging (Stage-Release.ps1 — two real bugs
+      found and fixed by the harness), honest status (Get-ReleaseStatus.ps1), self-test
+      harness Test-ReleaseAutomation.ps1 (20/20 PASS); docs VERSIONING.md,
+      RELEASE-AUTOMATION.md, DEPLOYMENT.md; C# suite 49/0/0 with new T46 (E2E channel
+      gate key-strength hardening)
 - [x] Git/GitHub integration (2026-12-16, user instruction): permanent development-only
       workflow + branch-protection approval rules recorded in CLAUDE.md; project-local Stop
       hook (.claude/settings.local.json, git-ignored) runs tools\Push-ClaudeChanges.ps1,
@@ -186,12 +213,16 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
   manual single-file build crashes at startup)
 
 ## Next action
-**v1.2.0 update system: code, tests and documentation complete on development; the
-production PUBLIC trust key is installed (2026-12-17) and the suite is 48/48.**
-Remaining before a public release (all require explicit user approval): publish the
-signed manifest pair to abservers.com (RELEASE-PROCEDURE.md §4), end-to-end verify with
-a real client, then commit/merge per the normal workflow. Do not publish or upload the
-release anywhere; do not touch the production web server; do not merge to main.
+**v1.2.0 update system + release-automation toolchain: code, tests, documentation and
+the 20/20 automation harness complete on development; C# suite 49/49; production PUBLIC
+trust key installed (2026-12-17); pending version remains 1.2.0.**
+Remaining before a public release (all require explicit user approval): human-operated
+signing of the prepared candidate (Sign-PreparedRelease.ps1), staging (Stage-Release.ps1),
+publishing the signed manifest pair to abservers.com (RELEASE-PROCEDURE.md §4),
+end-to-end verify with a real client, then commit/merge per the normal workflow. Do not
+publish or upload the release anywhere; do not touch the production web server; do not
+merge to main. Note: 1.1.0 predates the update system — the first 1.2.0 installation
+must be obtained manually (DEPLOYMENT.md §4).
 
 ## Decision log
 See CLAUDE.md "Key architectural decisions" (D-001..D-009).
@@ -234,6 +265,18 @@ production trust key broke T45 even though the gate logic was correct. Key-state
 must verify the CURRENT key material (parse the embedded public key, check origin and
 key size) rather than assert a transient placeholder state, and must cover every gate
 condition independently so the gate cannot regress unnoticed.
+Lesson (2026-12-17): Windows PowerShell 5.1's -WhatIf is not limited to write cmdlets —
+Get-FileHash returned $null and New-Item skipped directory creation under
+$WhatIfPreference, so read-only verification helpers crashed or silently failed inside
+-WhatIf runs. Read-only validation code (hashing, baseline fetching) must suppress WhatIf
+locally rather than honour it; only genuine mutations should respect it.
+Lesson (2026-12-17): RSA.ExportParameters($false) EXCLUDES the private key (D is empty),
+so a fixture that must sign has to export with $true — otherwise RSACng.SignData throws
+"Key does not exist" with a misleading message.
+Lesson (2026-12-17): an sftp rename target is resolved against the SSH user's home
+directory, not the directory of the source file — rename targets must always be
+fully qualified remote paths. The mocked-sftp harness caught this immediately because the
+final-name listing then failed; real-server behaviour would have been silently wrong.
 Lesson (2026-12-16): two SecureStrings holding identical plaintext have DIFFERENT
 ConvertFrom-SecureString representations — DPAPI wraps each one in its own envelope with a
 fresh random session key, so envelope comparison is not an equality test and rejected every

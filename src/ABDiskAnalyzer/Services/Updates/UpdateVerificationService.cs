@@ -30,6 +30,9 @@ public sealed class UpdateVerificationService
 {
     private const string TrustKeyResourceName = "ABDiskAnalyzer.Resources.UpdateTrust.update-trust-key.xml";
 
+    /// <summary>Minimum RSA trust-key strength (bits) accepted for any gate or verification path.</summary>
+    public const int MinimumRequiredTrustKeySizeBits = 3072;
+
     private readonly byte[]? _trustedPublicKeySpki;
     private readonly string _keyOrigin;
 
@@ -57,6 +60,33 @@ public sealed class UpdateVerificationService
     /// builds embed the production PUBLIC key; injected/empty keys fail closed until real
     /// key material is present (SIGNING-KEY-MANAGEMENT.md).</summary>
     public bool HasEmbeddedTrustKey => _trustedPublicKeySpki is { Length: > 0 };
+
+    /// <summary>
+    /// True when the embedded trust key material parses as a valid RSA SubjectPublicKeyInfo
+    /// structure of at least the required key strength (3072 bits). Used by the E2E test
+    /// channel gate so that a MALFORMED, nonempty test-origin key cannot qualify as valid
+    /// disposable key material — only a genuinely importable RSA-3072 (or stronger) public
+    /// key does. Non-test origins are irrelevant here; this checks STRUCTURE AND STRENGTH.
+    /// </summary>
+    public bool EmbeddedTrustKeyStructureIsValid
+    {
+        get
+        {
+            if (_trustedPublicKeySpki is null || _trustedPublicKeySpki.Length == 0)
+                return false;
+            try
+            {
+                using var rsa = RSA.Create();
+                rsa.ImportSubjectPublicKeyInfo(_trustedPublicKeySpki, out _);
+                return rsa.KeySize >= MinimumRequiredTrustKeySizeBits;
+            }
+            catch (Exception)
+            {
+                // Malformed SPKI, invalid DER, wrong algorithm, unusable size — fail closed.
+                return false;
+            }
+        }
+    }
 
     /// <summary>
     /// Verifies the detached signature over the EXACT raw bytes of the manifest.

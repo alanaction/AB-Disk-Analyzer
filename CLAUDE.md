@@ -108,6 +108,36 @@
 After every completed component update PROGRESS.md. Update TEST-RESULTS.md with real
 results only — never claim untested compatibility or benchmarks.
 
+## Release automation (permanent instructions — added 2026-12-17 by user request)
+The release-management toolchain lives in tools\ (see RELEASE-AUTOMATION.md for the full
+map, VERSIONING.md for the versioning policy, DEPLOYMENT.md for the production topology):
+- Version changes go through tools\Update-Version.ps1 — never edit versions by hand. It
+  enforces numeric per-segment comparison, refuses downgrades and duplicate increments,
+  gates MAJOR behind -ConfirmMajor, and keeps csproj/app.manifest/tools\pending-release.json
+  consistent. The pending version stays 1.2.0 until a human approves the next increment.
+- CHANGELOG.md changes go through tools\Update-Changelog.ps1 (entry validation refuses
+  drive paths and credential-like strings; never add AI commentary or private paths).
+- Candidate preparation: tools\Prepare-Release.ps1 (preflight + full test-suite gate +
+  mandatory win-x64 publish profile). It refuses to overwrite an existing candidate and
+  refuses any version not strictly newer than the authenticated production baseline.
+- Production signing is HUMAN-OPERATOR ONLY (tools\Sign-PreparedRelease.ps1). Claude must
+  never run it, never request or handle production passwords, and never generate or
+  replace production keys.
+- Staging: tools\Stage-Release.ps1 (SFTP to /staging/disk-analyzer/; -Rehearse creates
+  only DEPLOY-DRYRUN; it hard-refuses to create VALIDATE or DEPLOY without explicit human
+  invocation). SFTP success proves transfer only — never claim server validation succeeded.
+- Status: tools\Get-ReleaseStatus.ps1 — report rows verbatim; unknown is never success.
+- Self-test: tools\Test-ReleaseAutomation.ps1 (20 tests, fixture repos + mocked sftp).
+  Run it after any change to the release tooling; record real results in TEST-RESULTS.md.
+- Natural-language commands ("Check the release status", "Update the version
+  appropriately", "Prepare the next release", "Prepare release 1.2.0", "Prepare release
+  notes", "Verify the prepared release", "Stage the signed release", "Run a deployment
+  rehearsal", "Publish the release", "Verify the live release", "Generate a GitHub
+  release") map to the tools above — see RELEASE-AUTOMATION.md §4. "Publish the release"
+  and "Generate a GitHub release" are refused without explicit per-step human approval.
+- 1.1.0 predates the update system: the first 1.2.0 installation must be obtained
+  manually; document this wherever update behaviour is described (DEPLOYMENT.md §4).
+
 ## Git & GitHub workflow (permanent instructions — added 2026-12-16 by user request)
 Repository: https://github.com/alanaction/AB-Disk-Analyzer.git (PRIVATE).
 Remote: origin. Stable branch: main. Development branch: development.

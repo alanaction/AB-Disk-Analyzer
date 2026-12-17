@@ -5,6 +5,15 @@ install. It deliberately separates steps the DEVELOPER performs (build, sign) fr
 the PUBLISHER performs (upload to the web server, rotate trust). Nothing here runs
 automatically — publishing to the live site is always a human decision.
 
+> **Automation note (2026-12-17):** the release-management toolchain (VERSIONING.md /
+> RELEASE-AUTOMATION.md / DEPLOYMENT.md) automates the developer-side steps: version
+> management (`tools\Update-Version.ps1`), changelog (`tools\Update-Changelog.ps1`),
+> candidate preparation with a full test gate (`tools\Prepare-Release.ps1`), status
+> reporting (`tools\Get-ReleaseStatus.ps1`) and self-testing (`tools\Test-ReleaseAutomation.ps1`).
+> Production signing (`tools\Sign-PreparedRelease.ps1`) and everything after it (staging,
+> validation, live publication) remain human-controlled. The steps below describe the
+> underlying procedure; the automation tools enforce the same invariants mechanically.
+
 > ⚠️ Until the production signing key exists and its public half is embedded (see
 > SIGNING-KEY-MANAGEMENT.md), every application build REJECTS all updates (fail closed).
 > Do not attempt a public release before completing the production key setup below.

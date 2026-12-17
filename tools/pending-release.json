@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "pendingVersion": "1.2.0",
+  "classification": "minor",
+  "baselineProductionVersion": "1.1.0",
+  "lastUpdatedUtc": "2026-12-17T00:00:00Z",
+  "notes": "Pending release 1.2.0: application update system (new user-facing feature => minor). Baseline is the cryptographically authenticated production manifest (1.1.0, verified 2026-12-17). Managed by tools\\Update-Version.ps1; committed to Git so classification decisions persist across sessions and context compaction."
+}

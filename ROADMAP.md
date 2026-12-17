@@ -12,7 +12,9 @@ Directory Explorer tab (user authorization 2026-12-16), 37/37 harness tests
 (T25–T34 new).
 
 ## 1.2.0 (in development on `development`, 2026-12-16)
-See CHANGELOG.md + PROJECT_SPECIFICATION.md Addendum 3 + UPDATE-SYSTEM.md.
+See CHANGELOG.md + PROJECT_SPECIFICATION.md Addendum 3 + UPDATE-SYSTEM.md +
+VERSIONING.md / RELEASE-AUTOMATION.md / DEPLOYMENT.md (release-management toolchain,
+2026-12-17; pending version stays 1.2.0).
 User-authorized application update system: signed manifest checks (RSA-3072/PSS-SHA256,
 fail closed), portable elevation-free self-update with backup/rollback, anonymous startup
 auto-checks, signing tooling. Tests T35–T45 added (suite 48 passed / 0 failed; T45

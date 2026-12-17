@@ -4,7 +4,13 @@ This document describes the update system added in v1.2.0 (user-authorized amend
 the original "no auto-update" requirement — see PROJECT_SPECIFICATION.md Addendum 3):
 architecture, security model, the manifest format, the download/install/rollback flow,
 and its limitations. Key management is documented separately in
-SIGNING-KEY-MANAGEMENT.md; the release workflow is in RELEASE-PROCEDURE.md.
+SIGNING-KEY-MANAGEMENT.md; the release workflow is in RELEASE-PROCEDURE.md; the
+release-management toolchain is in RELEASE-AUTOMATION.md and the production topology in
+DEPLOYMENT.md.
+
+> **1.1.0 bridge:** version 1.1.0 predates this update system. Machines running 1.1.0
+> contain no updater and cannot update themselves — the first 1.2.0 installation must be
+> obtained manually (download). From 1.2.0 onward, updates arrive through this system.
 
 ## 1. Architecture
 

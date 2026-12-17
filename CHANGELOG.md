@@ -1,5 +1,22 @@
 # CHANGELOG.md — AB Disk Analyzer
 
+## [Unreleased]
+
+### Added
+- Documentation: VERSIONING.md (semantic versioning policy and synchronization), RELEASE-AUTOMATION.md (toolchain, pipeline and natural-language commands), DEPLOYMENT.md (production deployment architecture and the human-only boundary). Documents that 1.1.0 predates the update system, so the first 1.2.0 installation must be obtained manually.
+- Release-management toolchain (tools\): semantic version management (Update-Version.ps1), changelog management (Update-Changelog.ps1), candidate preparation with full test-suite gate and mandatory win-x64 publish (Prepare-Release.ps1), human-operated production signing (Sign-PreparedRelease.ps1), SFTP staging with unique temp names, remote size verification and no-clobber rename (Stage-Release.ps1), read-only status reporting (Get-ReleaseStatus.ps1), self-test harness (Test-ReleaseAutomation.ps1) and shared configuration (ReleaseConfiguration.ps1). Pending version state is tracked in tools\pending-release.json (committed; stays 1.2.0 until a human approves the next increment). See VERSIONING.md, RELEASE-AUTOMATION.md and DEPLOYMENT.md.
+
+### Changed
+- Update E2E channel gate hardened: test T46 added - the gate now also rejects structurally weak or malformed test-origin key material (update-system hardening; production trust key untouched).
+
+### Fixed
+
+### Security
+
+### Performance
+
+### Removed
+
 ## 1.2.0 — 2026-12-16
 
 Application update system — added by explicit user authorization (an intentional,
