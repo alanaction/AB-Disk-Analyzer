@@ -142,6 +142,7 @@ Rotation is NEVER automatic and never fetched from the update endpoint. Procedur
 | Item | Status |
 |------|--------|
 | Signing tools (key gen, manifest, sign, verify) | Implemented in `tools\` (explicit RSACng for PSS on Windows PowerShell 5.1) |
+| Password confirmation (signing tools) | Fixed 2026-12-16: `Read-SecurePasswordOnce` compared two `ConvertFrom-SecureString` envelopes — DPAPI gives identical plaintexts DIFFERENT envelopes, so matching passwords were rejected. Confirmation now compares secret CONTENTS directly (`Test-SecureStringEqual`, constant-time, unmanaged buffers, zero-freed); empty passwords are rejected. Verified with disposable in-memory credentials (15/15 checks, TEST-RESULTS.md) |
 | Private-key container format | ABUPRK2 (AES-256-CBC + HMAC-SHA256 encrypt-then-MAC, constant-time MAC check); legacy ABUPRK1 readable with warning only |
 | Production-publish gate | `tools\Assert-UpdateTrustKey.ps1` wired into the csproj (`BeforeTargets="Publish"`); validated: empty/missing/test-origin/malformed keys all block a production publish |
 | Disposable TEST keys for development | Permitted; unit suite uses in-memory keys; E2E test uses fresh per-run in-memory keys (§2) |

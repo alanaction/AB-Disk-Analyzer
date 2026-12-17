@@ -39,7 +39,14 @@ app.manifest, test banner). Suite: 47 passed / 1 failed (T08 pre-existing elevat
 issue, documented in TEST-RESULTS.md). New docs: UPDATE-SYSTEM.md,
 RELEASE-PROCEDURE.md, SIGNING-KEY-MANAGEMENT.md. Remaining before a public release:
 production signing key (explicit user approval), embed trust key, publish manifest pair to
-abservers.com. Nothing published anywhere; development branch only.
+abservers.com. Nothing published anywhere; development branch only. Follow-up fix
+(2026-12-16): tools\UpdateSigningCommon.ps1 Read-SecurePasswordOnce confirmation compared
+two independently encrypted ConvertFrom-SecureString results — unreliable (DPAPI envelopes
+differ for identical plaintext), so matching passwords were rejected. Now compared by
+secret content via Test-SecureStringEqual (constant-time, unmanaged buffers); empty
+passwords are rejected. Verified with disposable in-memory credentials (15/15 checks) and
+the full isolated E2E suite re-run (see TEST-RESULTS.md). No production keys generated;
+production trust key untouched.
 
 **v1.1.0 complete (+ treemap crash hotfix + Directory Explorer folder deletion).** File-deletion
 feature (user-authorized spec amendment) implemented, tested, UI-verified (42/42 UIA checks)
@@ -210,3 +217,10 @@ portable settings itself — the E2E channel intercept skipped SettingsService.L
 the first update check silently persisted default-constructed AppSettings over the user's
 file. "Never loaded, never trusted": every code path that writes settings must first load
 them.
+Lesson (2026-12-16): two SecureStrings holding identical plaintext have DIFFERENT
+ConvertFrom-SecureString representations — DPAPI wraps each one in its own envelope with a
+fresh random session key, so envelope comparison is not an equality test and rejected every
+correct confirmation. The signing tools now compare secret CONTENTS directly
+(Test-SecureStringEqual, unmanaged buffers, XOR accumulator, zero-freed in finally) and
+reject empty passwords. Verify password-confirmation logic with disposable credentials
+only; never compare encrypted envelopes for equality.

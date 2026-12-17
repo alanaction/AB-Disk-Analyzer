@@ -63,6 +63,43 @@ function Get-DerivedKeyMaterial {
     return @{ EncryptionKey = $encKey; MacKey = $macKey }
 }
 
+function Test-SecureStringEqual {
+    <#
+        Compares the secret CONTENT of two SecureStrings without converting either
+        to a managed plaintext string. The comparison happens in unmanaged memory
+        (SecureStringToGlobalAllocUnicode) char-by-char with an XOR accumulator, and
+        both buffers are zeroed and freed in the finally block.
+
+        NOTE: do NOT compare ConvertFrom-SecureString results for equality. That
+        cmdlet wraps each SecureString in its own DPAPI envelope (random session
+        key per call), so two identical passwords produce DIFFERENT ciphertexts.
+        Comparing envelopes therefore always reports a mismatch and wrongly rejects
+        correct confirmations.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][SecureString]$Left,
+        [Parameter(Mandatory = $true)][SecureString]$Right
+    )
+    $ptr1 = [System.Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($Left)
+    $ptr2 = [System.Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($Right)
+    try {
+        $diff = 0
+        $i = 0
+        while ($true) {
+            $c1 = [System.Runtime.InteropServices.Marshal]::ReadInt16([IntPtr]::Add($ptr1, $i * 2))
+            $c2 = [System.Runtime.InteropServices.Marshal]::ReadInt16([IntPtr]::Add($ptr2, $i * 2))
+            $diff = $diff -bor ($c1 -bxor $c2)
+            if (($c1 -eq 0) -or ($c2 -eq 0)) { break }
+            $i++
+        }
+        return $diff -eq 0
+    }
+    finally {
+        [System.Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($ptr1)
+        [System.Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($ptr2)
+    }
+}
+
 function Read-SecurePasswordOnce {
     param(
         [Parameter(Mandatory = $true)][string]$Prompt,
@@ -71,11 +108,21 @@ function Read-SecurePasswordOnce {
     $sec = Read-Host -Prompt $Prompt -AsSecureString
     if ($Confirm) {
         $sec2 = Read-Host -Prompt 'Confirm password' -AsSecureString
-        if ((ConvertFrom-SecureString -SecureString $sec) -ne (ConvertFrom-SecureString -SecureString $sec2)) {
+        # Compare secret contents directly, NOT ConvertFrom-SecureString envelopes
+        # (DPAPI wraps each SecureString with a fresh random key, so identical
+        # passwords yield different ciphertexts - see Test-SecureStringEqual).
+        if (-not (Test-SecureStringEqual -Left $sec -Right $sec2)) {
+            $sec.Dispose()
+            $sec2.Dispose()
             throw 'Passwords do not match.'
         }
+        $sec2.Dispose()
     }
-    return ConvertTo-PlainText -SecureString $sec
+    $plain = ConvertTo-PlainText -SecureString $sec
+    if ([string]::IsNullOrEmpty($plain)) {
+        throw 'Empty passwords are not accepted.'
+    }
+    return $plain
 }
 
 function ConvertTo-PlainText {

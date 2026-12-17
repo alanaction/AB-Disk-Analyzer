@@ -87,6 +87,16 @@ Publisher ABServers; update endpoint https://abservers.com/updates/disk-analyzer
 - The negative path remains covered by a real process test (T44: foreign parent →
   fail-closed exit code 2) and by the isolated E2E scenarios B/C (invalid signature /
   modified download rejected with no side effects).
+- Fixed (2026-12-16, review finding): the signing tools' password confirmation
+  (tools\UpdateSigningCommon.ps1 Read-SecurePasswordOnce) compared two independently
+  encrypted ConvertFrom-SecureString results. DPAPI wraps each SecureString in its own
+  envelope with a fresh random session key, so identical passwords produced different
+  ciphertexts and every correct confirmation was rejected. Confirmation now compares the
+  secret CONTENTS directly (Test-SecureStringEqual — constant-time XOR comparison in
+  unmanaged memory, buffers zero-freed in finally), and empty passwords are rejected.
+  Verified with disposable in-memory credentials only (15/15 checks; the isolated E2E
+  suite re-run passed — see TEST-RESULTS.md). No production keys generated; the embedded
+  trust key remains the intentional empty placeholder.
 
 ## 1.1.0 — 2026-12-16
 
