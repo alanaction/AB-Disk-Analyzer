@@ -1,6 +1,27 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**v1.2.0 in progress: application update system (user authorization 2026-12-16 — an
+intentional, spec-amending change to the original "no auto-update" rule).** Implemented:
+Services/Updates engine (UpdateService, UpdateManifest, UpdateVerificationService,
+UpdateDownloadService, UpdateInstallationService, UpdateRollbackService, UpdateSettings,
+UpdateVersion, UpdateConfiguration, UpdateState, UpdateResult), UpdateViewModel +
+themed UpdateWindow dialog, Settings Updates panel + About "Check for updates" button,
+startup auto-check (default ON, 24 h, post-render, never blocks startup, no CLI checks),
+RSA-3072/PSS-SHA256 detached-signature verification (fail closed — the embedded trust key
+is the intentional EMPTY placeholder until production keys exist, so current builds accept
+no updates), portable self-update via the same exe relaunched with
+`--ab-update-helper <statePath>` (parent-process guard, exit codes, diagnostic log),
+backup (.abrollback) + startup health audit + rollback loop guard, portable settings for
+update preferences, signing tools in tools\ (New-UpdateSigningKey / New-UpdateManifest /
+Sign-UpdateManifest / Test-UpdateManifest + UpdateSigningCommon), docs UPDATE-SYSTEM.md /
+RELEASE-PROCEDURE.md / SIGNING-KEY-MANAGEMENT.md. Version bumped to 1.2.0 (csproj,
+app.manifest, test banner). Suite: 46 passed / 1 failed (T08 pre-existing elevated-session
+issue, documented in TEST-RESULTS.md). New docs: UPDATE-SYSTEM.md,
+RELEASE-PROCEDURE.md, SIGNING-KEY-MANAGEMENT.md. Remaining before a public release:
+production signing key (explicit user approval), embed trust key, publish manifest pair to
+abservers.com. Nothing published anywhere; development branch only.
+
 **v1.1.0 complete (+ treemap crash hotfix + Directory Explorer folder deletion).** File-deletion
 feature (user-authorized spec amendment) implemented, tested, UI-verified (42/42 UIA checks)
 and released locally in `Release\` (nothing uploaded anywhere). Newest addition (user request
@@ -87,6 +108,16 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
       section — sparse files, NTFS-compressed files, thin-provisioned virtual disk images,
       512 GiB logical / ~2.9 GiB allocated example, allocated size recommended for
       reclaimable-space analysis. Docs-only; no source changes. Suite re-verified 37/37
+- [x] v1.2.0 application update system (user authorization 2026-12-16, D-010): signed
+      manifest checks (RSA-3072/PSS-SHA256, fail closed), portable self-update with
+      parent-process guard + backup/rollback + startup health audit, startup auto-check
+      (default ON, 24 h, post-render, anonymous — no identity/telemetry transmission),
+      Settings Updates panel + About check button + themed UpdateWindow dialog, signing
+      tools in tools\, docs UPDATE-SYSTEM.md / RELEASE-PROCEDURE.md /
+      SIGNING-KEY-MANAGEMENT.md; tests T35–T44 added (suite 46 passed / 1 failed — T08
+      pre-existing elevated-session issue, see TEST-RESULTS.md). Production signing keys
+      NOT generated (require explicit user approval); embedded trust key is the empty
+      placeholder → every build currently rejects all updates (fail closed by design)
 - [x] Git/GitHub integration (2026-12-16, user instruction): permanent development-only
       workflow + branch-protection approval rules recorded in CLAUDE.md; project-local Stop
       hook (.claude/settings.local.json, git-ignored) runs tools\Push-ClaudeChanges.ps1,
@@ -100,6 +131,9 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
 - [x] Directory Explorer folder deletion (user request 2026-12-16) — implemented as
       D-009 (see Completed above); PROJECT_SPECIFICATION.md Addendum 2 records the scope
       amendment
+- [ ] v1.2.0 production prerequisites (all need explicit user approval): production
+      signing key pair → embed trust key → publish signed manifest pair to
+      abservers.com → end-to-end client verification → release artifacts + GitHub Release
 - [ ] Post-1.1 roadmap candidates (ROADMAP.md) — none committed
 
 ## Release artifacts (Release\, 2026-12-16 — v1.1.0 + treemap crash hotfix + dark-menu legibility fix + Directory Explorer folder deletion + dark-theme bar-track fix + percent-bar column padding + dark-theme checkbox legibility + toolbar location-picker drop-down + treemap geometry fix + settings label spelling fix, local only)
@@ -114,8 +148,13 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
   manual single-file build crashes at startup)
 
 ## Next action
-v1.1.0 is complete. Any further work is post-1.1 roadmap territory (see ROADMAP.md —
-all candidates, nothing committed). Do not publish or upload the release anywhere.
+**v1.2.0 update system: code, tests and documentation complete on development.**
+Remaining before a public release (all require explicit user approval): generate + secure
+the production signing key pair (SIGNING-KEY-MANAGEMENT.md §2), embed the production
+trust key (Sign §3), publish the signed manifest pair to abservers.com
+(RELEASE-PROCEDURE.md §4), end-to-end verify with a real client, then commit/merge per
+the normal workflow. Do not publish or upload the release anywhere; do not touch the
+production web server; do not merge to main.
 
 ## Decision log
 See CLAUDE.md "Key architectural decisions" (D-001..D-009).

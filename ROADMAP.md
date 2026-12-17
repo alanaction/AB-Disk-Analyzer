@@ -11,6 +11,15 @@ See CHANGELOG.md + PROJECT_SPECIFICATION.md addendum. User-authorized file delet
 Directory Explorer tab (user authorization 2026-12-16), 37/37 harness tests
 (T25–T34 new).
 
+## 1.2.0 (in development on `development`, 2026-12-16)
+See CHANGELOG.md + PROJECT_SPECIFICATION.md Addendum 3 + UPDATE-SYSTEM.md.
+User-authorized application update system: signed manifest checks (RSA-3072/PSS-SHA256,
+fail closed), portable elevation-free self-update with backup/rollback, anonymous startup
+auto-checks, signing tooling. Tests T35–T44 added (suite 46 passed / 1 failed — T08
+pre-existing elevated-session environment issue). Production signing keys NOT generated
+(requires explicit user approval); the embedded trust key is the intentional empty
+placeholder, so current builds accept no updates.
+
 ## Post-1.1 candidates (uncommitted)
 
 - **Localization** — additional UI languages (currently English only;
@@ -31,4 +40,7 @@ Directory Explorer tab (user authorization 2026-12-16), 37/37 harness tests
 - Cleanup, compression, moving files (file and folder deletion arrived in 1.1.0,
   user-authorized; see above).
 - Registry cleanup, permission or ownership changes.
-- Telemetry, auto-update, AppData persistence by default, admin requirement.
+- Telemetry, AppData persistence by default, admin requirement. (Auto-update arrived in
+  1.2.0 by explicit user authorization — bounded by UPDATE-SYSTEM.md: anonymous checks,
+  signature-verified, portable, no elevation. No telemetry of any kind remains out of
+  scope.)

@@ -21,7 +21,19 @@
 - Only intentional writes: user-requested settings, reports, exports, snapshots, logs,
   and user-requested file deletions.
 - Never modify the sibling project E:\Claude\ABSystemMonitor (read-only reference).
-- No telemetry, no auto-update, no AppData persistence by default, no admin requirement.
+- No telemetry, no AppData persistence by default, no admin requirement.
+- v1.2.0 (user authorization 2026-12-16) AMENDS the original "no auto-update" rule: an
+  application update system is permitted, strictly bounded — HTTPS only from
+  abservers.com; RSA-3072/PSS-SHA256 detached signature verified BEFORE any field is
+  trusted; embedded PUBLIC trust key only (never a private key, never a key fetched from
+  the update endpoint); no insecure fallbacks of any kind; update checks transmit nothing
+  beyond the anonymous GET (no computer name, username, paths, scan results, disk info,
+  hardware IDs, installation identifiers or analytics); no credentials/API tokens in the
+  app; no elevation, registry, scheduled tasks or services; portable state only (settings
+  file + update state + .abrollback backup beside the exe); private signing keys live
+  OUTSIDE the repository and outside the web server and are NEVER committed; production
+  signing keys require explicit user approval; no mandatory-update enforcement in 1.2.0.
+  See UPDATE-SYSTEM.md, RELEASE-PROCEDURE.md, SIGNING-KEY-MANAGEMENT.md and D-010.
 - No external NuGet dependencies without explicit user approval.
 
 ## Coding standards
@@ -74,6 +86,22 @@
   targets non-recyclable as always. The orchestrator refuses to delete the scanned root.
   ScanResultUpdater detaches the removed node and subtracts the whole subtree from every
   ancestor; nested folder selections collapse into the outermost removal (no double count).
+- D-010: Application update system (v1.2.0, user authorization 2026-12-16). Engine in
+  Services/Updates (UI-independent; app-specific config isolated in UpdateConfiguration
+  so the engine is reusable by other ABServers utilities). Flow: UpdateService check
+  (manifest + .sig fetched over HTTPS, size-capped; RSA-PSS signature verified BEFORE any
+  field is parsed; manifest field validation; numeric per-segment version compare;
+  suppression rules) → UpdateDownloadService (staging dir, free-space check, manual
+  redirect loop with per-hop trust re-validation, announced + streaming size caps,
+  SHA-256/size verification) → UpdateInstallationService (portable self-update: state
+  file, .abrollback backup, File.Replace of the running exe, relaunch of the SAME exe via
+  `--ab-update-helper <statePath>`; helper verifies its parent process is the application
+  and fails closed otherwise) → UpdateRollbackService (startup health audit: process
+  creation is not success — health is confirmed post-render; stale Installed triggers
+  backup restore + relaunch; RollbackCount >= 2 stops loops). Settings facade over the
+  existing portable AppSettings (no second persistence). Tests T35–T44 use injected fake
+  HTTP handlers and in-memory disposable keys; the production trust key is intentionally
+  an EMPTY placeholder, so all current builds fail closed (no updates accepted).
 
 ## Documentation duty
 After every completed component update PROGRESS.md. Update TEST-RESULTS.md with real

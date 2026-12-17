@@ -1,4 +1,4 @@
-# ARCHITECTURE.md — AB Disk Analyzer 1.1.0
+# ARCHITECTURE.md — AB Disk Analyzer 1.2.0
 
 ## Layout
 
@@ -15,13 +15,22 @@ src/ABDiskAnalyzer/
     Snapshots/       SnapshotService — .abscan save/load/compare (D-004)
     Deletion/        FileDeletionService, DeletionModels, DeletionNative,
                      ScanResultUpdater — v1.1.0 file deletion (D-008)
+    Updates/         UpdateService, UpdateManifest, UpdateVerificationService,
+                     UpdateDownloadService, UpdateInstallationService, UpdateRollbackService,
+                     UpdateSettings, UpdateConfiguration, UpdateVersion, UpdateState,
+                     UpdateResult — v1.2.0 update system (D-010)
   ViewModels/        MainViewModel, DirectoryExplorerViewModel, DrivePickerViewModel,
-                     AnalysisViewModels
+                     AnalysisViewModels, UpdateViewModel
   Views/             MainWindow, AboutWindow, SettingsWindow, DrivePickerWindow, PromptWindow,
-                     DeleteConfirmationWindow, DeletionProgressWindow, DeletionResultsWindow
+                     DeleteConfirmationWindow, DeletionProgressWindow, DeletionResultsWindow,
+                     UpdateWindow
   Controls/          TreemapControl (D-003), PercentBar
   Cli/               CliRunner — headless mode, documented exit codes
   Resources/Branding/ DarkTheme.xaml, LightTheme.xaml, Controls.xaml (theme-agnostic Brush.* keys)
+  Resources/UpdateTrust/ update-trust-key.xml — embedded PUBLIC trust key (currently the
+                     intentional EMPTY placeholder; fail closed until production keys exist)
+tools/               New-UpdateSigningKey.ps1, New-UpdateManifest.ps1, Sign-UpdateManifest.ps1,
+                     Test-UpdateManifest.ps1, UpdateSigningCommon.ps1, Push-ClaudeChanges.ps1
 tests/ABDiskAnalyzer.Tests/   dependency-free console harness (D-001)
 ```
 
@@ -96,6 +105,57 @@ or the file exceeds bin capacity, the shell may remove the file permanently even
 "Recycle Bin" request. The app reports the verified outcome but cannot force bin
 behaviour on the volume.
 
+## Update pipeline (v1.2.0, D-010)
+
+Full security model: UPDATE-SYSTEM.md; release workflow: RELEASE-PROCEDURE.md; keys:
+SIGNING-KEY-MANAGEMENT.md. All update code is UI-independent (`Services/Updates/`);
+app-specific configuration is isolated in `UpdateConfiguration` so the engine is reusable
+by other ABServers utilities.
+
+1. **Check (`UpdateService.CheckAsync`).** Triggered post-render (automatic, gated by the
+   user's frequency setting) or manually (Settings / About). Single in-flight guard
+   (`Interlocked`). Fetches `latest.json` + `latest.json.sig` over HTTPS only (manual
+   redirect loop, max 5, every hop re-validated against the trust rules: trusted host
+   abservers.com, download path prefix `/downloads/disk-analyzer/`, size caps). The
+   RSA-PSS signature is verified against the embedded PUBLIC trust key BEFORE any field is
+   parsed; then `UpdateManifest.Validate` enforces field rules; then a numeric per-segment
+   version compare (`UpdateVersion`; 1.10.0 > 1.9.0; never downgrade). Suppression rules:
+   skipped-version suppresses only that version from AUTOMATIC notification (manual checks
+   always show it); remind-later suppresses the automatic notification for 24 h. No
+   identity of any kind is transmitted; failures are silent for automatic checks, explicit
+   for manual ones.
+2. **Download (`UpdateDownloadService`).** URL trust check → unique staging directory →
+   free-space check (2× file size + 64 MiB) → manual redirect loop (per-hop validation) →
+   announced + streaming size caps → SHA-256 and size verification against the
+   authenticated manifest. Live progress (bytes, total, speed, ETA); cancellable;
+   interrupted transfers and insufficient space handled.
+3. **Install (`UpdateInstallationService`).** Portable, elevation-free: state file
+   (`ABDiskAnalyzer.update-state.json`) → revalidate the staged file (size, SHA-256,
+   reparse points, path containment) → recoverable backup (`<exe>.abrollback`) → replace
+   the running exe via `File.Replace` semantics → relaunch the SAME exe path with
+   `--ab-update-helper <statePath>`. The helper mode is intercepted in `App.OnStartup`
+   BEFORE any UI/CLI/settings work: it verifies via a Win32 process snapshot that its
+   parent process IS the application executable and fails closed otherwise (exit code 2 —
+   covered end-to-end by T44), waits for the updating instance to exit (10 min timeout),
+   replaces the image, relaunches and cleans up. The executable filename is preserved even
+   if the user renamed the file. Read-only directory / network share → installation
+   refused, verified manual download offered. Busy guard: installing during an active
+   scan/export/deletion asks first; "No" waits.
+4. **Rollback (`UpdateRollbackService.AuditStartup`).** Runs before the main window is
+   created. Process creation alone is NOT success — startup health is confirmed only after
+   the window renders, settings load and no fatal error occurred (`ConfirmStartupHealth`;
+   the `.abrollback` backup is deleted only then). A stale `Installed` record (never
+   confirmed) triggers backup restore + relaunch of the previous version with a user
+   notice; `RollbackCount >= 2` stops automatic rollback loops; a stale `Pending` record
+   is cleaned. Every audit path never blocks startup.
+5. **Settings (`UpdateSettings`).** Thin facade over the existing portable `AppSettings`
+   (no second persistence mechanism): check-on-startup, frequency (Every launch / 24 h /
+   7 d / 30 d), last successful check (UTC), skipped version, remind-later, latest known
+   version.
+
+Tests T35–T44 exercise every stage with an injected fake HTTP handler and in-memory
+disposable RSA keys (no network, no production keys).
+
 ## Key decisions (see also CLAUDE.md)
 
 - **D-001** No external NuGet packages; tests use a dependency-free console harness.
@@ -118,6 +178,13 @@ behaviour on the volume.
   (±2 s), scanned root excluded by the orchestrator. `ScanResultUpdater` detaches the
   node and subtracts the subtree from every ancestor; nested folder selections collapse
   into the outermost removal.
+- **D-010** Application update system (v1.2.0, user authorization 2026-12-16): signed
+  manifest checks (signature verified before any field is trusted; fail closed), portable
+  elevation-free self-update via the same exe relaunched with `--ab-update-helper`
+  (parent-process guard), `.abrollback` backup + startup health audit + rollback loop
+  guard, anonymous checks (nothing beyond the HTTPS GET is ever transmitted), settings
+  facade over the existing portable settings. See the Update pipeline section above and
+  UPDATE-SYSTEM.md.
 
 ## Threading model
 

@@ -1,12 +1,14 @@
 # AB Disk Analyzer
 
-**Version:** 1.1.0 · **Publisher:** ABServers · <https://abservers.com> · **Platform:** Windows x64 · **License:** Freeware
+**Version:** 1.2.0 · **Publisher:** ABServers · <https://abservers.com> · **Platform:** Windows x64 · **License:** Freeware
 
 AB Disk Analyzer is a portable disk space analysis utility. It shows you where disk space
 is actually going — per folder, per file type, per age — and, since v1.1.0, it can delete
 individual files you explicitly select and confirm (Recycle Bin or permanent deletion,
-guarded by Read-Only Mode, which is ON by default). It never modifies, moves or
-re-protects anything on your own.
+guarded by Read-Only Mode, which is ON by default). Since v1.2.0 it can also keep itself
+up to date: a signature-verified update check (RSA-3072/PSS-SHA256, fail closed) offers
+signed releases from <https://abservers.com>, installed portably and without elevation.
+It never modifies, moves or re-protects anything on your own.
 
 ## What it does
 
@@ -31,6 +33,14 @@ re-protects anything on your own.
   uses the Windows Recycle Bin when the volume supports it; permanent deletion always
   asks for explicit confirmation. Read-Only Mode (ON by default) blocks everything until
   you turn it off in Settings.
+- **Application updates (v1.2.0, opt-in).** Automatic check after startup (default ON,
+  every 24 hours; configurable in Settings → Updates), fully anonymous — the check
+  transmits nothing beyond the HTTPS request itself. An update is offered only when the
+  signed manifest at `abservers.com/updates/disk-analyzer/latest.json` verifies
+  (RSA-3072/PSS-SHA256 signature over the exact manifest bytes, verified before any field
+  is trusted) and carries a strictly newer version. Installation is portable and
+  elevation-free, with a recoverable backup and automatic rollback if the new version
+  fails to start. See UPDATE-SYSTEM.md for the full security model.
 - **Dark and light themes**, per-monitor DPI awareness, portable settings stored as JSON
   next to the executable (with in-memory fallback + notification when the directory is
   read-only).

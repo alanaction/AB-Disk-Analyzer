@@ -1,7 +1,7 @@
 # BRANDING.md — AB Disk Analyzer
 
 Publisher: **ABServers** · <https://abservers.com> · Product: **AB Disk Analyzer** ·
-Version: 1.0.0 · Copyright © 2026 ABServers · Freeware.
+Version: 1.2.0 · Copyright © 2026 ABServers · Freeware.
 
 ## Palette
 
@@ -43,8 +43,10 @@ Source of truth: `src/ABDiskAnalyzer/Resources/Icons/ABDiskAnalyzer.ico`.
 
 ## About dialog
 
-Shows: product name, Version 1.0.0, "Developed by ABServers",
-<https://abservers.com>, "Copyright © 2026 ABServers", and the read-only/freeware notice.
+Shows: product name, the current version (sourced from `AppInfo.Version` — never a
+hardcoded literal), "Developed by ABServers", <https://abservers.com>, "Copyright © 2026
+ABServers", and the read-only/freeware notice. Since v1.2.0 it also carries the
+"Check for updates" action (hidden when no update action is available).
 
 ## Rules
 

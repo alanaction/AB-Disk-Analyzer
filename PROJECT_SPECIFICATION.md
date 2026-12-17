@@ -258,3 +258,71 @@ Addendum 1 items 1 and 6 as follows; every other rule is unchanged.
 5. Testing: T28 updated to the folder-allowed contract; new T33a (folder permanent /
    Recycle Bin / drive-root / junction / stale-identity) and T34 (updater folder
    semantics) added. Suite now 37/37.
+
+## Addendum 3 — v1.2.0 application update system (user authorization, 2026-12-16)
+
+The user requested a complete, production-quality, secure application update system
+(target release 1.2.0, publisher ABServers, https://abservers.com). This amends the
+original "no auto-update" requirement as follows; every other rule is unchanged.
+Full architecture and security model: UPDATE-SYSTEM.md; release workflow:
+RELEASE-PROCEDURE.md; key management: SIGNING-KEY-MANAGEMENT.md.
+
+1. Update source: `https://abservers.com/updates/disk-analyzer/latest.json` plus the
+   detached signature `latest.json.sig` (RSA-3072, SHA-256, RSA-PSS, Base64) over the
+   EXACT raw UTF-8 bytes of the manifest. HTTPS only; the application restricts trusted
+   hosts to abservers.com and downloads to the `/downloads/disk-analyzer/` path prefix;
+   redirects are followed manually (max 5) with every hop re-validated. The signature is
+   verified BEFORE any manifest field is parsed or trusted; unsigned, malformed or
+   invalid manifests are rejected with no insecure fallback of any kind.
+2. Version handling: the installed version comes from AppInfo.Version (the csproj
+   `<Version>` — single source of truth); comparison is numeric per dot-separated segment
+   (1.10.0 > 1.9.0); an update is offered only when the manifest version is strictly
+   newer — downgrades are never applied.
+3. Automatic checks: enabled by default, every 24 hours (options Every launch / 24 h /
+   7 d / 30 d in the Settings Updates panel), run after the main window renders, fully
+   asynchronous, never blocking startup, with a 5-second metadata timeout, a single
+   in-flight guard, silent failure handling and full offline functionality. CLI/headless
+   mode never checks. Update checks are anonymous: the application never transmits
+   computer names, Windows usernames, file paths, scan results, disk information,
+   hardware identifiers, unique installation identifiers or usage analytics, and embeds
+   no credentials or API tokens.
+4. Notification: a custom themed WPF dialog (UpdateWindow) shows current/available
+   version, release date, download size and a scrollable plain-text changelog, with
+   Update Now / Remind Me Later (24 h suppression) / Skip This Version (that version only;
+   manual checks still show it) / Cancel. Nothing is ever installed without explicit
+   approval; there is no mandatory-update enforcement in this release.
+5. Download and install: async download to a unique staging directory with live progress
+   (bytes, total, speed, ETA), cancellation, interrupted-transfer and insufficient-disk
+   handling; post-download verification (size, SHA-256 against the authenticated
+   manifest). Installation is portable and elevation-free: the SAME executable is relaunched
+   with `--ab-update-helper <statePath>`; the helper verifies its parent process is the
+   application (fail closed otherwise — covered end-to-end by T44), waits for the updating
+   instance, backs up the running exe (`.abrollback`), replaces it via File.Replace, relaunches
+   and cleans up. The executable filename is preserved even if the user renamed it. No batch
+   files, scheduled tasks, services or registry entries; no elevation. A read-only directory
+   or network share refuses installation and offers the verified manual download.
+6. Backup and rollback: a recoverable backup is created before replacement; startup health
+   is confirmed only after the main window renders, settings load and no fatal error occurs
+   (process creation alone is not success); a failed update is detected, the backup restored
+   where safe and the previous version relaunched with a user notice; repeated attempts are
+   blocked (RollbackCount >= 2 stops automatic rollback); diagnostics are preserved beside
+   the exe. Limitations are documented in UPDATE-SYSTEM.md §6.
+7. Trust key: the application embeds only the PUBLIC trust key
+   (Resources/UpdateTrust/update-trust-key.xml). It is currently the intentional EMPTY
+   placeholder, so every current build fails closed (no update is ever accepted) until the
+   production key is generated (requires explicit user approval) and embedded. A replacement
+   trust key is never fetched from the update endpoint; rotation is an explicit,
+   out-of-band procedure (SIGNING-KEY-MANAGEMENT.md §4). Private keys live outside the
+   repository and outside the web server and are never committed.
+8. Testing: T35–T44 added (version parsing/comparison, manifest validation, RSA-PSS
+   signature verification with disposable in-memory keys, check flow against a mocked HTTP
+   transport, suppression rules, settings persistence, download verification incl. URL
+   trust/size caps/SHA-256/redirect loops/cancellation, state file + rollback auditing,
+   config trust rules, and the real-process foreign-parent helper guard). All HTTP traffic
+   in tests is served by an injected fake handler; no network access; the active development
+   executable and any production release are never replaced. Suite: 46 passed / 1 failed
+   (T08 pre-existing elevated-session environment issue — see TEST-RESULTS.md).
+9. Positive end-to-end self-update between two separately versioned builds is NOT yet
+   performed — it requires the production signing key and the live update endpoint, neither
+   of which may be created/modified without explicit user approval. This is recorded
+   honestly in TEST-RESULTS.md ("Not performed").

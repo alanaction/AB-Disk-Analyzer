@@ -1,5 +1,66 @@
 # CHANGELOG.md — AB Disk Analyzer
 
+## 1.2.0 — 2026-12-16
+
+Application update system — added by explicit user authorization (an intentional,
+spec-amending change; see PROJECT_SPECIFICATION.md Addendum 3 and UPDATE-SYSTEM.md).
+Publisher ABServers; update endpoint https://abservers.com/updates/disk-analyzer/latest.json
+(+ .sig detached RSA-3072/PSS-SHA256 signature). Version bumped 1.1.0 → 1.2.0.
+
+### Added
+- Signed update checks: the RSA-PSS signature over the exact manifest bytes is verified
+  BEFORE any field is trusted; unsigned/malformed manifests are rejected (fail closed, no
+  insecure fallbacks). The embedded PUBLIC trust key is currently the intentional empty
+  placeholder, so builds reject all updates until production keys exist.
+- Automatic startup check (default ON, every 24 h; options Every launch / 24 h / 7 d /
+  30 d), run after the main window renders, fully async, 5 s metadata timeout, single
+  in-flight guard, silent failure handling, full offline functionality, never runs in
+  CLI/headless mode. Update checks are anonymous — no computer names, usernames, paths,
+  scan results, disk info, hardware IDs, installation identifiers or analytics are ever
+  transmitted; no credentials/API tokens are embedded.
+- Themed update notification dialog (UpdateWindow): current/available version, release
+  date, download size, scrollable plain-text changelog, release-notes link, Update Now /
+  Remind Me Later (24 h) / Skip This Version / Cancel. Nothing installs without explicit
+  approval; no mandatory-update enforcement in this release.
+- Settings: new Updates panel (current version, latest known version, last successful
+  check, startup toggle, frequency dropdown, Check for updates now, Reset skipped
+  versions, View release notes); About window gained a Check for updates button. State
+  persists in the existing portable settings file (no registry, no AppData, no services).
+- Secure download: unique staging directory, free-space check, manual redirect loop with
+  per-hop trust re-validation, announced + streaming size caps, SHA-256 and size
+  verification against the authenticated manifest, live progress (bytes/total/speed/ETA),
+  cancellation.
+- Portable self-update (no elevation, no permanent updater): the same executable is
+  relaunched with `--ab-update-helper <statePath>`; the helper verifies its parent process
+  is the application (fail closed otherwise), waits for the updating instance, creates a
+  recoverable `.abrollback` backup, replaces the exe via File.Replace, relaunches and
+  cleans up. The exe filename is preserved even if renamed. Read-only directories and
+  network shares refuse installation and offer the verified manual download.
+- Backup and rollback: startup health audit (health confirmed only after the window
+  renders, settings load and no fatal error — process creation alone is not success);
+  failed updates restore the backup and relaunch the previous version with a notice;
+  RollbackCount >= 2 stops automatic rollback loops; diagnostics preserved beside the exe.
+- Release signing tooling in tools\: New-UpdateSigningKey.ps1 (encrypted ABUPRK1 private
+  key, PBKDF2-HMAC-SHA256 200 k, interactive password — never stored),
+  New-UpdateManifest.ps1 (checksum/size computed from the actual package),
+  Sign-UpdateManifest.ps1, Test-UpdateManifest.ps1, UpdateSigningCommon.ps1. Private keys
+  must live outside the repository and outside the web server; production keys require
+  explicit user approval (none generated yet).
+- Documentation: UPDATE-SYSTEM.md (architecture + security model + limitations),
+  RELEASE-PROCEDURE.md (build/sign/publish workflow), SIGNING-KEY-MANAGEMENT.md (key
+  generation, embedding, rotation, compromise); PROJECT_SPECIFICATION.md Addendum 3;
+  CLAUDE.md scope rules + decision D-010.
+- Tests T35–T44 (version comparison, manifest validation, signature verification with
+  disposable in-memory keys, check flow via mocked HTTP, suppression rules, settings
+  persistence, download verification, state/rollback auditing, config trust rules,
+  real-process helper parent-guard). Suite: 46 passed / 1 failed (T08 pre-existing
+  elevated-session environment issue — see TEST-RESULTS.md).
+
+### Notes
+- Positive end-to-end self-update between two separately versioned builds is not yet
+  performed (requires the production signing key and the live endpoint; both need explicit
+  user approval). The negative path is covered by a real process (T44).
+
 ## 1.1.0 — 2026-12-16
 
 File deletion — the first intentionally destructive feature, added by explicit user
