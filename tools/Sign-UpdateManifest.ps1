@@ -43,7 +43,10 @@ $Password = Read-SecurePasswordOnce -Prompt 'Private key password'
 try {
     $parameters = Read-EncryptedPrivateKey -Path $PrivateKeyPath -Password $Password
 
-    $rsa = [System.Security.Cryptography.RSA]::Create()
+    # Explicit RSACng: on Windows PowerShell 5.1 / .NET Framework, [RSA]::Create()
+    # returns the CAPI-based RSACryptoServiceProvider, whose SignData rejects
+    # RSASignaturePadding.Pss. RSACng supports PSS on this platform.
+    $rsa = New-Object System.Security.Cryptography.RSACng
     try {
         $rsa.ImportParameters($parameters)
 

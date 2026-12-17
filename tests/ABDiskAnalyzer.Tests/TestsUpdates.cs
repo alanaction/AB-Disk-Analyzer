@@ -31,6 +31,7 @@ public static partial class Tests
         T42_StateAndRollback();
         T43_ConfigTrustAndHelperMode();
         T44_HelperModeRealProcessGuard();
+        T45_E2EChannelGate();
     }
 
     // ---------- shared helpers ----------
@@ -290,9 +291,13 @@ public static partial class Tests
             var manifestBytes = JsonSerializer.SerializeToUtf8Bytes(manifest);
             var sigBytes = SignWith(rsa, manifestBytes);
 
+            // The server contract (Sign-UpdateManifest.ps1) serves the .sig document as
+            // base64 TEXT — the fakes below mirror that exactly.
+            static byte[] SigDoc(byte[] rawSig) => Encoding.UTF8.GetBytes(Convert.ToBase64String(rawSig));
+
             FakeHandler ServingBoth() => new(req =>
                 req.RequestUri!.AbsolutePath.EndsWith(".sig", StringComparison.Ordinal)
-                    ? OkResponse(sigBytes)
+                    ? OkResponse(SigDoc(sigBytes))
                     : OkResponse(manifestBytes));
 
             // --- Happy path: newer version reported available; metadata recorded ---
@@ -311,7 +316,7 @@ public static partial class Tests
             var equalBytes = JsonSerializer.SerializeToUtf8Bytes(NewManifest(installedVersion));
             var equalSig = SignWith(rsa, equalBytes);
             var equalResult = await new UpdateService(config, verification, updateSettings,
-                new FakeHandler(req => req.RequestUri!.AbsolutePath.EndsWith(".sig", StringComparison.Ordinal) ? OkResponse(equalSig) : OkResponse(equalBytes))
+                new FakeHandler(req => req.RequestUri!.AbsolutePath.EndsWith(".sig", StringComparison.Ordinal) ? OkResponse(SigDoc(equalSig)) : OkResponse(equalBytes))
             ).CheckAsync(true, CancellationToken.None);
             Harness.AssertEqual(UpdateOutcome.UpToDate, equalResult.Outcome, "equal version → UpToDate");
 
@@ -319,15 +324,17 @@ public static partial class Tests
             var olderBytes = JsonSerializer.SerializeToUtf8Bytes(NewManifest("0.0.1"));
             var olderSig = SignWith(rsa, olderBytes);
             var olderResult = await new UpdateService(config, verification, updateSettings,
-                new FakeHandler(req => req.RequestUri!.AbsolutePath.EndsWith(".sig", StringComparison.Ordinal) ? OkResponse(olderSig) : OkResponse(olderBytes))
+                new FakeHandler(req => req.RequestUri!.AbsolutePath.EndsWith(".sig", StringComparison.Ordinal) ? OkResponse(SigDoc(olderSig)) : OkResponse(olderBytes))
             ).CheckAsync(true, CancellationToken.None);
             Harness.AssertEqual(UpdateOutcome.UpToDate, olderResult.Outcome, "older version → UpToDate");
 
-            // --- Invalid signature → rejected ---
-            var badSig = (byte[])sigBytes.Clone();
-            badSig[0] ^= 0xFF;
+            // --- Invalid signature → rejected (corrupt the base64 document while keeping it
+            //     valid base64, so the failure is a genuine signature mismatch, not a decode error) ---
+            var badSigDoc = Convert.ToBase64String(sigBytes);
+            int corruptIdx = badSigDoc.Length / 2;
+            badSigDoc = badSigDoc.Substring(0, corruptIdx) + (badSigDoc[corruptIdx] == 'A' ? 'B' : 'A') + badSigDoc.Substring(corruptIdx + 1);
             var invalidSigResult = await new UpdateService(config, verification, updateSettings,
-                new FakeHandler(req => req.RequestUri!.AbsolutePath.EndsWith(".sig", StringComparison.Ordinal) ? OkResponse(badSig) : OkResponse(manifestBytes))
+                new FakeHandler(req => req.RequestUri!.AbsolutePath.EndsWith(".sig", StringComparison.Ordinal) ? OkResponse(Encoding.UTF8.GetBytes(badSigDoc)) : OkResponse(manifestBytes))
             ).CheckAsync(true, CancellationToken.None);
             Harness.AssertEqual(UpdateOutcome.Failed, invalidSigResult.Outcome, "invalid signature → Failed");
             Harness.AssertContains(invalidSigResult.Diagnostics, "Signature verification failed", "invalid signature diagnostics");
@@ -344,7 +351,7 @@ public static partial class Tests
             var garbage = Encoding.UTF8.GetBytes("{ this is not json");
             var garbageSig = SignWith(rsa, garbage);
             var malformedResult = await new UpdateService(config, verification, updateSettings,
-                new FakeHandler(req => req.RequestUri!.AbsolutePath.EndsWith(".sig", StringComparison.Ordinal) ? OkResponse(garbageSig) : OkResponse(garbage))
+                new FakeHandler(req => req.RequestUri!.AbsolutePath.EndsWith(".sig", StringComparison.Ordinal) ? OkResponse(SigDoc(garbageSig)) : OkResponse(garbage))
             ).CheckAsync(true, CancellationToken.None);
             Harness.AssertEqual(UpdateOutcome.Failed, malformedResult.Outcome, "malformed manifest → Failed");
             Harness.AssertContains(malformedResult.Message, "could not be parsed", "malformed manifest message");
@@ -354,7 +361,7 @@ public static partial class Tests
             var wrongAppBytes = JsonSerializer.SerializeToUtf8Bytes(wrongAppManifest);
             var wrongAppSig = SignWith(rsa, wrongAppBytes);
             var validationResult = await new UpdateService(config, verification, updateSettings,
-                new FakeHandler(req => req.RequestUri!.AbsolutePath.EndsWith(".sig", StringComparison.Ordinal) ? OkResponse(wrongAppSig) : OkResponse(wrongAppBytes))
+                new FakeHandler(req => req.RequestUri!.AbsolutePath.EndsWith(".sig", StringComparison.Ordinal) ? OkResponse(SigDoc(wrongAppSig)) : OkResponse(wrongAppBytes))
             ).CheckAsync(true, CancellationToken.None);
             Harness.AssertEqual(UpdateOutcome.Failed, validationResult.Outcome, "invalid manifest fields → Failed");
             Harness.AssertContains(validationResult.Message, "failed validation", "validation failure message");
@@ -427,8 +434,12 @@ public static partial class Tests
 
             var bytes = JsonSerializer.SerializeToUtf8Bytes(NewManifest("99.0.0"));
             var sig = SignWith(rsa, bytes);
+
+            // The server contract (Sign-UpdateManifest.ps1) serves the .sig document as
+            // base64 TEXT — the fake below mirrors that exactly.
+            static byte[] SigDoc(byte[] rawSig) => Encoding.UTF8.GetBytes(Convert.ToBase64String(rawSig));
             var fake = new FakeHandler(req =>
-                req.RequestUri!.AbsolutePath.EndsWith(".sig", StringComparison.Ordinal) ? OkResponse(sig) : OkResponse(bytes));
+                req.RequestUri!.AbsolutePath.EndsWith(".sig", StringComparison.Ordinal) ? OkResponse(SigDoc(sig)) : OkResponse(bytes));
             var service = new UpdateService(config, verification, updateSettings, fake);
 
             // Baseline: background check reports availability.
@@ -788,7 +799,9 @@ public static partial class Tests
             Harness.AssertEqual(RollbackDecisionKind.ContinueWithWarning, audit4.Kind, "missing backup → warning (never blocks startup)");
 
             // --- Health confirmation removes the backup only after confirmation ---
-            var backupDummy = Path.Combine(TestData.Dir("t42"), "backup.abrollback");
+            // The backup path is DERIVED from the running process image, never from the
+            // state file — so the dummy backup must sit at the derived location.
+            var backupDummy = (Environment.ProcessPath ?? "") + ".abrollback";
             File.WriteAllText(backupDummy, "dummy backup");
             var confirming = new UpdateStateFile
             {
@@ -913,6 +926,47 @@ public static partial class Tests
                 string newLines = reader.ReadToEnd();
                 Harness.AssertContains(newLines, "parent process is not the application executable", "guard diagnostic logged");
             }
+        });
+    }
+
+    /// <summary>
+    /// T45 — The E2E update TEST channel must be fail-closed on production builds. The
+    /// production trust-key placeholder ships keyOrigin="test" but EMPTY key material, so
+    /// the gate (test origin AND non-empty material) stays shut; the channel only opens in
+    /// builds that deliberately embed a non-empty disposable TEST key. Also validates the
+    /// argument-parsing contract (--ab-update-e2e requires exactly two args, non-blank feed).
+    /// </summary>
+    private static void T45_E2EChannelGate()
+    {
+        Harness.Run("T45", "E2E update channel gate is fail-closed on production builds", () =>
+        {
+            // --- Argument-parsing contract ---
+            Harness.Assert(UpdateE2EChannel.IsRequested(new[] { "--ab-update-e2e", @"C:\feed" }), "two-arg request detected");
+            Harness.Assert(!UpdateE2EChannel.IsRequested(Array.Empty<string>()), "no args → not requested");
+            Harness.Assert(!UpdateE2EChannel.IsRequested(new[] { "--ab-update-e2e" }), "flag alone → not requested");
+            Harness.Assert(!UpdateE2EChannel.IsRequested(new[] { "--ab-update-e2e", "   " }), "whitespace feed → not requested");
+            Harness.Assert(!UpdateE2EChannel.IsRequested(new[] { "--ab-update-e2e", "x", "y" }), "three args → not requested");
+            Harness.Assert(!UpdateE2EChannel.IsRequested(new[] { "--AB-UPDATE-E2E", "x" }), "case-sensitive flag → not requested");
+            Harness.Assert(!UpdateE2EChannel.IsRequested(new[] { "--ab-update-helper", "x" }), "helper flag → not an E2E request");
+
+            // --- Production placeholder key: test origin but EMPTY material → gate shut ---
+            var production = new UpdateVerificationService();
+            Harness.Assert(production.EmbeddedTrustKeyIsTestKey, "production placeholder is marked test-origin");
+            Harness.Assert(!production.HasEmbeddedTrustKey, "production placeholder carries no key material");
+            Harness.Assert(!UpdateE2EChannel.IsEnabled(production), "channel disabled on production builds (fail closed)");
+
+            // --- Injected key with a non-test origin → gate shut (injected keys are never 'test') ---
+            using var rsa = RSA.Create(3072);
+            var spki = rsa.ExportSubjectPublicKeyInfo();
+            var injected = new UpdateVerificationService(spki);
+            Harness.Assert(!injected.EmbeddedTrustKeyIsTestKey, "injected key is not test-origin");
+            Harness.Assert(injected.HasEmbeddedTrustKey, "injected key has material");
+            Harness.Assert(!UpdateE2EChannel.IsEnabled(injected), "channel disabled for non-test keys");
+
+            // --- Disposable TEST key with material (what an E2E test build embeds) → gate opens ---
+            var testKey = new UpdateVerificationService(spki, "test");
+            Harness.Assert(testKey.EmbeddedTrustKeyIsTestKey && testKey.HasEmbeddedTrustKey, "test key qualifies");
+            Harness.Assert(UpdateE2EChannel.IsEnabled(testKey), "channel enabled only for embedded disposable test keys");
         });
     }
 }

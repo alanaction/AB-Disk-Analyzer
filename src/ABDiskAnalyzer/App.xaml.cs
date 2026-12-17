@@ -21,12 +21,40 @@ public partial class App : Application
         // handling so no window is ever created for it. The helper verifies its parent
         // process, waits for the updating instance to exit, replaces the executable
         // atomically with a recoverable backup, then relaunches the application.
+        // The helper deliberately uses FRESH configuration/verification objects rather
+        // than the AppServices statics: it must never initialize the settings service,
+        // write the portable settings file, or touch any application state of its own.
         if (UpdateInstallationService.IsHelperMode(e.Args))
         {
             int exitCode = UpdateInstallationService.RunHelperMode(
-                e.Args, AppServices.UpdateConfiguration, AppServices.UpdateVerification);
+                e.Args, new UpdateConfiguration(), new UpdateVerificationService());
             // Exit without running the WPF shutdown pipeline; the helper has no UI.
             Environment.Exit(exitCode);
+            return;
+        }
+
+        // ----- E2E update TEST channel (disposable-key test builds only) -----
+        // Intercepted before any UI/CLI handling. Enabled only when the build embeds a
+        // non-empty disposable TEST trust key; production builds fall through to normal
+        // CLI handling, where the unknown argument yields exit code 1.
+        if (UpdateE2EChannel.IsRequested(e.Args))
+        {
+            var verification = new UpdateVerificationService();
+            if (!UpdateE2EChannel.IsEnabled(verification))
+            {
+                Console.Error.WriteLine("AB Disk Analyzer: update E2E channel is disabled in this build (no disposable test trust key embedded).");
+                Environment.Exit(1);
+                return;
+            }
+            // The E2E channel bypasses the normal startup pipeline (MainViewModel), so
+            // load the portable settings explicitly. Without this, the update subsystem
+            // would persist a default-constructed AppSettings and clobber the user's
+            // settings file (RecordSuccessfulCheck -> Save).
+            AppServices.Settings.Load();
+            int e2eExitCode = UpdateE2EChannel.RunAsync(
+                e.Args, new UpdateConfiguration(), verification, AppServices.UpdateStore)
+                .GetAwaiter().GetResult();
+            Environment.Exit(e2eExitCode);
             return;
         }
 

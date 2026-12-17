@@ -25,6 +25,15 @@
     <PublishTrimmed>false</PublishTrimmed>
     <DebugType>embedded</DebugType>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+
+    <!--
+      Embedded update trust key (PUBLIC key only). Overridable so end-to-end UPDATE TESTS
+      can build with a disposable TEST key from a location outside the repository:
+        dotnet publish ... -p:UpdateTrustKeyFile=<path> -p:AllowTestUpdateTrust=true
+      The LogicalName below is fixed, so the application's resource lookup is unchanged
+      regardless of which file is embedded.
+    -->
+    <UpdateTrustKeyFile Condition=" '$(UpdateTrustKeyFile)' == '' ">$(MSBuildThisFileDirectory)Resources\UpdateTrust\update-trust-key.xml</UpdateTrustKeyFile>
   </PropertyGroup>
 
   <ItemGroup>
@@ -33,8 +42,26 @@
       Embedded update trust key (PUBLIC key only). Currently a fail-closed placeholder
       with no key material; tools/New-UpdateSigningKey.ps1 populates it. See
       SIGNING-KEY-MANAGEMENT.md before changing the keyOrigin attribute.
+      PRODUCTION PUBLISHES ARE GATED: tools/Assert-UpdateTrustKey.ps1 (target below)
+      refuses to publish a build whose embedded key is missing, malformed or marked as
+      a disposable test key. Only isolated E2E test builds may bypass the gate, via
+      -p:AllowTestUpdateTrust=true, and they use disposable keys that never ship.
     -->
-    <EmbeddedResource Include="Resources\UpdateTrust\update-trust-key.xml" />
+    <EmbeddedResource Include="$(UpdateTrustKeyFile)" LogicalName="ABDiskAnalyzer.Resources.UpdateTrust.update-trust-key.xml" />
   </ItemGroup>
+
+  <!--
+    Production publishing gate (production-signing safeguards requirement):
+    fails the build when the embedded update trust key is missing, malformed, empty or
+    marked as a disposable test key. Isolated E2E test publishes explicitly opt out with
+    -p:AllowTestUpdateTrust=true and use disposable keys in a temporary workspace.
+  -->
+  <Target Name="AssertProductionUpdateTrust" BeforeTargets="Publish"
+          Condition=" '$(AllowTestUpdateTrust)' != 'true' ">
+    <Error Condition=" !Exists('$(MSBuildThisFileDirectory)..\..\tools\Assert-UpdateTrustKey.ps1') "
+           Text="tools\Assert-UpdateTrustKey.ps1 is missing — cannot verify the production update trust key. Failing closed." />
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\..\tools\Assert-UpdateTrustKey.ps1&quot; -TrustKeyPath &quot;$(UpdateTrustKeyFile)&quot;"
+          ContinueOnError="false" />
+  </Target>
 
 </Project>

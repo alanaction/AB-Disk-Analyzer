@@ -24,6 +24,20 @@ public sealed class UpdateRollbackService
     }
 
     /// <summary>
+    /// The recoverable backup path, DERIVED from the running process image (kernel-provided)
+    /// rather than read from the writable state file. The state file's BackupPath field is
+    /// kept for diagnostics only and is never trusted for file operations.
+    /// </summary>
+    private string DerivedBackupPath
+    {
+        get
+        {
+            string exePath = Environment.ProcessPath ?? "";
+            return exePath.Length == 0 ? "" : exePath + _config.BackupFileSuffix;
+        }
+    }
+
+    /// <summary>
     /// Runs BEFORE the main window is created. Returns the action the host application must
     /// take: continue normally, or roll back (restore backup, relaunch previous version, exit).
     /// </summary>
@@ -102,10 +116,12 @@ public sealed class UpdateRollbackService
             state.ConfirmedUtc = DateTime.UtcNow;
             state.Save(_installation.StateFilePath);
 
-            // Backup is only removed AFTER health is confirmed (spec §11).
+            // Backup is only removed AFTER health is confirmed (spec §11). The backup path
+            // is derived from the running process image — never from the state file.
             try
             {
-                if (File.Exists(state.BackupPath)) File.Delete(state.BackupPath);
+                string backupPath = DerivedBackupPath;
+                if (backupPath.Length > 0 && File.Exists(backupPath)) File.Delete(backupPath);
             }
             catch { /* keep the backup; it is harmless */ }
 
@@ -123,8 +139,9 @@ public sealed class UpdateRollbackService
         try
         {
             string exePath = Environment.ProcessPath ?? "";
-            if (exePath.Length == 0) return false;
-            if (!File.Exists(state.BackupPath)) return false;
+            string backupPath = DerivedBackupPath;
+            if (exePath.Length == 0 || backupPath.Length == 0) return false;
+            if (!File.Exists(backupPath)) return false;
 
             // The current (broken) process is running from exePath. Windows allows RENAMING a
             // running executable but not overwriting it, so: rename the broken image aside,
@@ -134,7 +151,7 @@ public sealed class UpdateRollbackService
             File.Move(exePath, failedPath);
             try
             {
-                File.Move(state.BackupPath, exePath);
+                File.Move(backupPath, exePath);
             }
             catch
             {

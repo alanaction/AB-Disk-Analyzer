@@ -8,6 +8,12 @@ automatically — publishing to the live site is always a human decision.
 > ⚠️ Until the production signing key exists and its public half is embedded (see
 > SIGNING-KEY-MANAGEMENT.md), every application build REJECTS all updates (fail closed).
 > Do not attempt a public release before completing the production key setup below.
+>
+> The production-publish gate enforces this mechanically: `tools\Assert-UpdateTrustKey.ps1`
+> runs as an MSBuild target (`BeforeTargets="Publish"`) for every publish that does NOT
+> pass `-p:AllowTestUpdateTrust=true`, and FAILS the build while the embedded trust key is
+> missing, empty, malformed or test-origin. Only the isolated end-to-end update test
+> (§2a) uses that flag, for disposable test builds that are never released.
 
 ## 0. Prerequisites
 
@@ -40,6 +46,23 @@ automatically — publishing to the live site is always a human decision.
    staging folder for the new version, e.g. `ABDiskAnalyzer-1.3.0.exe` — but keep the
    ORIGINAL exe filename for the file that is served under the download path if the
    server layout expects it (the installer preserves the running exe's filename).
+
+## 2a. Isolated end-to-end update test (disposable keys, no production anything)
+
+Before signing/publishing a real update, validate the ENTIRE update chain with
+disposable material:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\Test-EndToEndUpdate.ps1
+```
+
+The script generates fresh in-memory RSA-3072 keys (random password per run), publishes
+two disposable application builds (OLD 99.0.0 / NEW 99.0.1) with
+`-p:AllowTestUpdateTrust=true`, and drives real check → download → install → restart →
+version-confirm → settings-preservation → rollback → rejection scenarios against a local
+feed. It never touches production credentials, the live update server or any existing
+release; it snapshots and restores the publish folder. Record the real result in
+TEST-RESULTS.md.
 
 ## 3. Build and sign the update manifest
 

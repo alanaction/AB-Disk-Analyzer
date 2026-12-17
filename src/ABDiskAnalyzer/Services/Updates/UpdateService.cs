@@ -67,12 +67,15 @@ public sealed class UpdateService
                     : UpdateResult.Failure("Update check failed (background).", Describe(ex));
             }
 
-            // 2. Fetch the detached signature.
+            // 2. Fetch the detached signature and decode it to raw RSA bytes.
+            //    The server serves the .sig document as base64 TEXT (Sign-UpdateManifest.ps1),
+            //    while VerifySignature requires the decoded signature bytes.
             byte[]? signatureBytes;
             try
             {
-                signatureBytes = await FetchBytesAsync(_config.SignatureUrl, 16 * 1024, cancellationToken)
+                var signatureFileBytes = await FetchBytesAsync(_config.SignatureUrl, 16 * 1024, cancellationToken)
                     .ConfigureAwait(false);
+                signatureBytes = UpdateVerificationService.DecodeSignature(Encoding.UTF8.GetString(signatureFileBytes));
             }
             catch (Exception ex)
             {
@@ -107,6 +110,12 @@ public sealed class UpdateService
                 return UpdateResult.Failure(
                     "The update manifest failed validation and was rejected: " + violations[0],
                     string.Join(Environment.NewLine, violations));
+
+            // Carry the exact verified raw bytes through to installation: the update helper
+            // re-verifies the detached signature over these bytes itself before replacing
+            // the executable (trust anchored in the embedded public key, never in files).
+            manifest.RawJsonBytes = manifestBytes;
+            manifest.RawSignatureBytes = signatureBytes;
 
             // 5. Version comparison — never downgrade (spec §2: numeric comparison).
             var latest = UpdateVersion.Parse(manifest.Version!);

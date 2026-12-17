@@ -52,6 +52,32 @@ public sealed class UpdateConfiguration
     /// <summary>Backup file suffix used for the recoverable pre-update copy.</summary>
     public string BackupFileSuffix { get; init; } = ".abrollback";
 
+    /// <summary>
+    /// File name (beside the exe) for the raw signed-manifest bundle written by the updater
+    /// and cryptographically re-verified by the update helper immediately before installation.
+    /// The bundle's trust anchor is the EMBEDDED public key — never the file's presence or
+    /// the writable update-state file. Signature file = this name + ".sig".
+    /// </summary>
+    public string UpdateManifestBundleFileName { get; init; } = "ABDiskAnalyzer.update-manifest.json";
+
+    /// <summary>
+    /// How long the resident update helper waits for the newly installed application to
+    /// confirm startup health before rolling back. Process-exit detection is immediate; this
+    /// is the startup-timeout backstop (covers hangs and silent initialization failures).
+    /// </summary>
+    public TimeSpan HealthCheckTimeout { get; init; } = TimeSpan.FromMinutes(3);
+
+    /// <summary>
+    /// How long the updating process waits for the resident update helper to confirm it
+    /// verified this process as its parent (the readiness handshake) before it exits.
+    /// The helper is a copy of the application executable and must self-extract the
+    /// bundled runtime before its fail-closed parent-process guard can run; the parent
+    /// must stay alive during that extraction. Fail-safe: if the marker never appears,
+    /// the parent exits anyway and the helper then fails closed on its own guard, with
+    /// the stale state self-healing at the next update attempt.
+    /// </summary>
+    public TimeSpan HelperHandshakeTimeout { get; init; } = TimeSpan.FromMinutes(2);
+
     /// <summary>Default base configuration for AB Disk Analyzer.</summary>
     public static UpdateConfiguration ForAbDiskAnalyzer() => new()
     {

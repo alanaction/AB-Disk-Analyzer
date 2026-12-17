@@ -5,7 +5,9 @@
 
 .DESCRIPTION
     Creates:
-      1. An ENCRYPTED private key file (format "ABUPRK1": PBKDF2-SHA256 + AES-256-CBC).
+      1. An ENCRYPTED private key file (format "ABUPRK2": PBKDF2-HMAC-SHA256 key
+         derivation + AES-256-CBC encryption + HMAC-SHA256 encrypt-then-MAC
+         authentication — a standard, integrity-protected private-key container).
          The password is prompted for interactively and is never stored by this
          script, never written to any file, and never passed on a command line.
       2. A public trust key XML (the same shape the application embeds as

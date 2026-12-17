@@ -19,8 +19,9 @@ view model and one window:
 | `UpdateVerificationService.cs` | RSA-3072 / SHA-256 / RSA-PSS detached-signature verification against the embedded PUBLIC trust key. Fail closed. |
 | `UpdateService.cs` | Check orchestration: fetch manifest + signature (HTTPS only, size-capped), verify signature BEFORE trusting any field, validate, compare versions numerically, apply suppression rules. |
 | `UpdateDownloadService.cs` | Download to a unique staging directory with free-space check, manual redirect loop (every hop re-validated), announced + streaming size caps, size/SHA verification. |
-| `UpdateInstallationService.cs` | Portable self-update: staged exe verified, original backed up, replaced via `File.Replace`, helper relaunch. Also implements the helper mode itself (`--ab-update-helper <statePath>`). |
+| `UpdateInstallationService.cs` | Portable self-update: staged exe verified, original backed up, replaced via `File.Replace`, independent helper copy launched. Also implements the helper mode itself (`--ab-update-helper <statePath>`). |
 | `UpdateRollbackService.cs` | Startup health audit: confirms a post-update launch, restores the `.abrollback` backup when the new version fails to initialise, blocks rollback loops. |
+| `UpdateE2EChannel.cs` | End-to-end UPDATE TEST channel (`--ab-update-e2e <feedDir>`), enabled only in builds embedding a non-empty disposable TEST trust key. Replaces only the HTTP transport with a local feed handler; every cryptographic/verification step is the real production code path. |
 | `UpdateSettings.cs` | Thin facade over the existing portable settings (no second persistence mechanism). |
 | `UpdateState.cs` | The `ABDiskAnalyzer.update-state.json` state file beside the exe. |
 | `UpdateResult.cs` | Outcome + message + diagnostics for every check/install step. |
@@ -99,17 +100,54 @@ only when the manifest version is strictly newer; downgrades are never applied.
    size verification against the authenticated manifest. Progress is reported live
    (bytes, total, speed, ETA) and the operation is cancellable.
 2. **Install** (`UpdateInstallationService.PrepareAndInstallAsync`): re-validates the
-   staged file (size, SHA-256, reparse points, path containment), writes the state file
-   (`Pending`), creates the recoverable backup (`<exe>.abrollback` via `File.Replace`
-   semantics where supported), replaces the running executable, and relaunches the same
-   exe path (the executable filename is preserved even if the user renamed the file).
-3. **Helper mode**: the replacement is performed by the SAME executable relaunched with
-   `--ab-update-helper <statePath>`. Before doing anything the helper verifies that its
-   parent process is the application executable itself (Win32 process snapshot); a foreign
-   parent is rejected fail-closed (exit code 2 — verified end-to-end by test T44). The
-   helper waits for the updating instance to exit, replaces the image, relaunches the
-   application and cleans up. Helper exit codes are documented in
-   `UpdateInstallationService.RunHelperMode`.
+   staged file (size, SHA-256, reparse points, path containment), requires the manifest to
+   carry verifiable provenance (the exact verified raw bytes + signature), writes the
+   signed-manifest bundle beside the executable, writes the state file (`Pending`), and
+   launches the INDEPENDENT helper — a temporary COPY of the current executable run from a
+   fresh `%TEMP%` directory. The executable filename is preserved even if the user renamed
+   the file. The updating process then performs the **readiness handshake** (see step 3):
+   it stays alive until the helper confirms it verified the parent process, so it never
+   exits during the helper's single-file self-extraction.
+3. **Helper mode**: the replacement is performed by that temporary copy, relaunched with
+   `--ab-update-helper <statePath>`. Running the helper from `%TEMP%` keeps it independent
+   of the file being replaced — the replacement can never destroy the helper — and the
+   helper stays active until the NEWLY installed application has confirmed its startup
+   health. Its trust model never takes paths, hashes or executable names from the writable
+   state file as truth:
+   - the trust anchor is the EMBEDDED public key: the helper cryptographically re-verifies
+     the signed-manifest bundle itself, immediately before installation, and rejects the
+     update if the signature does not validate;
+   - the executable to be replaced is DERIVED from the kernel-reported parent process image
+     path (its file name must equal the configured application exe name); a foreign parent
+     is rejected fail-closed (exit code 2 — verified end-to-end by test T44);
+   - the **readiness handshake** closes the ordering gap between that guard and the
+     updater's exit: the guard can only verify the parent while the parent is ALIVE, but
+     the updater must exit before the helper can replace its image, and the helper (a
+     compressed single-file exe) needs seconds to self-extract before managed code runs.
+     So the helper writes a marker file (`<statePath>.helper-verified`) immediately after
+     the guard passes, and the updater waits for that marker (`HelperHandshakeTimeout`,
+     default 2 minutes) before exiting. The handshake is fail-safe: if the marker never
+     appears, the updater exits anyway, the helper then fails closed on its own guard, and
+     the stale state self-heals at the next update attempt;
+   - the state file is used ONLY for cross-checking (any disagreement with a trusted source
+     is a refusal) and as the rollback audit backstop;
+   - the expected version is confirmed twice: the signed manifest version must be strictly
+     newer than the pre-update version, and the FileVersion resource of the replaced file
+     must equal the signed manifest version (mismatch → rollback).
+
+   The helper then waits for the updating instance to exit, replaces the image via
+   `File.Replace` (rename fallback), confirms the version, launches the new application and
+   MONITORS its startup health (unexpected termination, failed initialisation and startup
+   timeout all trigger an automatic rollback that restores the `.abrollback` backup and
+   relaunches the previous version; `RollbackCount >= 2` stops loops). Helper exit codes
+   (documented in `UpdateInstallationService.RunHelperMode`): 0 success; 1 unexpected
+   exception; 2 parent-process guard rejected; 3 updating process did not exit in time;
+   4 missing/unexpected state; 5 state belongs to a different application; 6 state
+   cross-check failed; 7 reparse point; 8 staged file missing; 9 staged size mismatch;
+   10 staged SHA-256 mismatch; 11 replacement failed (backup restored); 12 bundle failed
+   signature verification/validation; 13 version verification failed (rolled back);
+   14 rolled back after failed startup health (or loop guard stopped it); 15 rollback or
+   relaunch of the previous version failed.
 4. **Rollback** (`UpdateRollbackService.AuditStartup`, runs before the main window is
    created): a post-update launch is only treated as healthy once the window has rendered
    and settings loaded (`ConfirmStartupHealth`); process creation alone is not success. If
@@ -129,10 +167,15 @@ only when the manifest version is strictly newer; downgrades are never applied.
   approval — see SIGNING-KEY-MANAGEMENT.md.
 - **No mandatory-update enforcement** in this release (`mandatory` is informational).
 - **Positive end-to-end self-update** (real exe replacement + restart between two
-  separately versioned builds) has not been performed: it requires the production trust
-  key and the live update endpoint, neither of which may be created/modified without user
-  approval. The negative path (foreign parent rejected, T44) and every verification step
-  are covered by the automated suite.
+  separately versioned builds) HAS been performed in full isolation
+  (tools\Test-EndToEndUpdate.ps1, 2026-12-16): two separately published disposable
+  builds (99.0.0 / 99.0.1), a disposable TEST trust key (never a production key), and a
+  local feed replacing only the HTTP transport — every cryptographic step is the real
+  production code path. Scenarios A–D all passed (successful update + settings
+  preservation, invalid-signature rejection, modified-download rejection, failed-startup
+  auto-rollback). What remains untested by design: the production signing key and the
+  live `abservers.com` endpoint (both require explicit user approval to create).
+  Full results in TEST-RESULTS.md.
 - Rollback restores by renaming the running image; a power loss mid-replacement is handled
   "as well as the filesystem allows" (the state file + backup survive; the next start
   audits and restores), but no journaling exists.

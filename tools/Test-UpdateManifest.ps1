@@ -54,9 +54,13 @@ try {
     $sigText = [System.IO.File]::ReadAllText($SignaturePath)
     $sigBytes = [Convert]::FromBase64String(($sigText -replace '\s', ''))
 
-    $rsa = [System.Security.Cryptography.RSA]::Create()
+    # Windows PowerShell 5.1 / .NET Framework: [RSA]::Create() returns the CAPI-based
+    # RSACryptoServiceProvider (rejects PSS padding) and RSA.ImportSubjectPublicKeyInfo
+    # does not exist. Parse the SPKI DER by hand and verify with an explicit RSACng.
+    $publicParameters = ConvertFrom-SpkiDer -Spki $spki
+    $rsa = New-Object System.Security.Cryptography.RSACng
     try {
-        $rsa.ImportSubjectPublicKeyInfo($spki, [ref]$null)
+        $rsa.ImportParameters($publicParameters)
         $ok = $rsa.VerifyData($manifestBytes, $sigBytes,
             [System.Security.Cryptography.HashAlgorithmName]::SHA256,
             [System.Security.Cryptography.RSASignaturePadding]::Pss)

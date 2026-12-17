@@ -38,6 +38,20 @@ public sealed class UpdateManifest
     [JsonPropertyName("changelog")]
     public List<string> Changelog { get; set; } = new();
 
+    /// <summary>
+    /// Raw UTF-8 bytes of the manifest exactly as received over HTTPS and covered by the
+    /// detached signature. Carried (never serialized) from the verified check through to
+    /// installation so the update helper can re-verify the signature itself immediately
+    /// before replacing the executable. Null when provenance is unavailable — installation
+    /// must then be refused.
+    /// </summary>
+    [JsonIgnore]
+    public byte[]? RawJsonBytes { get; set; }
+
+    /// <summary>Raw detached signature bytes (base64-decoded) covering <see cref="RawJsonBytes"/>.</summary>
+    [JsonIgnore]
+    public byte[]? RawSignatureBytes { get; set; }
+
     /// <summary>Parses manifest JSON. Throws on malformed JSON (caller reports the failure).</summary>
     public static UpdateManifest ParseJson(string json)
         => JsonSerializer.Deserialize<UpdateManifest>(json)

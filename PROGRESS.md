@@ -10,13 +10,32 @@ themed UpdateWindow dialog, Settings Updates panel + About "Check for updates" b
 startup auto-check (default ON, 24 h, post-render, never blocks startup, no CLI checks),
 RSA-3072/PSS-SHA256 detached-signature verification (fail closed — the embedded trust key
 is the intentional EMPTY placeholder until production keys exist, so current builds accept
-no updates), portable self-update via the same exe relaunched with
-`--ab-update-helper <statePath>` (parent-process guard, exit codes, diagnostic log),
+no updates), portable self-update via an INDEPENDENT helper copy run from
+%TEMP% with `--ab-update-helper <statePath>` (helper re-verifies the signed bundle
+against its embedded key, derives the target from the kernel-reported parent process,
+cross-checks the state file, exit codes 0–15, diagnostic log). Production-readiness
+review (2026-12-16/17) added: readiness handshake fixing a real parent-exit/self-
+extraction race (the updating process stayed alive until the helper's fail-closed parent
+guard confirmed it — without it the guard always failed closed because the parent exited
+during the helper's single-file extraction); MSBuild publish gate
+(tools\Assert-UpdateTrustKey.ps1, wired into the csproj BeforeTargets="Publish") that
+fails any production publish whose embedded trust key is missing/malformed/test-origin;
+authenticated ABUPRK2 encrypted private-key container; isolated E2E self-update suite
+(tools\Test-EndToEndUpdate.ps1 + UpdateE2EChannel, disposable keys, two separately
+published 99.0.0/99.0.1 builds) — PASSED ALL CHECKS 2026-12-16 (scenarios A–D:
+successful update with settings preservation, invalid-signature rejection,
+modified-download rejection, failed-startup auto-rollback with restore + rollbackCount=1
++ .failed diagnostics; scenario E cancellation documented as covered by T41/T29/T38;
+full results in TEST-RESULTS.md); E2E iteration also found and fixed a product bug:
+the E2E-channel startup path never loaded the portable settings, so the first update
+check persisted default-constructed AppSettings over the user's file — App.xaml.cs now
+calls AppServices.Settings.Load() before the channel runs; test T45 (E2E channel
+fail-closed gate).
 backup (.abrollback) + startup health audit + rollback loop guard, portable settings for
 update preferences, signing tools in tools\ (New-UpdateSigningKey / New-UpdateManifest /
 Sign-UpdateManifest / Test-UpdateManifest + UpdateSigningCommon), docs UPDATE-SYSTEM.md /
 RELEASE-PROCEDURE.md / SIGNING-KEY-MANAGEMENT.md. Version bumped to 1.2.0 (csproj,
-app.manifest, test banner). Suite: 46 passed / 1 failed (T08 pre-existing elevated-session
+app.manifest, test banner). Suite: 47 passed / 1 failed (T08 pre-existing elevated-session
 issue, documented in TEST-RESULTS.md). New docs: UPDATE-SYSTEM.md,
 RELEASE-PROCEDURE.md, SIGNING-KEY-MANAGEMENT.md. Remaining before a public release:
 production signing key (explicit user approval), embed trust key, publish manifest pair to
@@ -180,3 +199,14 @@ transposed layout (swap preserves both). Geometry tests must also assert the uni
 equals the source rect on both axes (T33 now does). The treemap "blocks outside the
 boundary / not scaling" report was exactly such a transposition: strip cells advanced along
 the wrong axis, so the union was never the control rect.
+Lesson (2026-12-16): a process-exit race is invisible to unit tests — the updater exited
+while the helper was still self-extracting, so the helper's fail-closed parent guard could
+never see a live parent. Real end-to-end execution caught it; the readiness handshake
+(helper writes a marker file after its guard passes; updater waits up to 2 minutes before
+exiting) is the durable fix. Verify process-lifecycle claims by actually running the
+pipeline, not only by reasoning.
+Lesson (2026-12-16): any new startup path that bypasses the normal pipeline must load the
+portable settings itself — the E2E channel intercept skipped SettingsService.Load(), so
+the first update check silently persisted default-constructed AppSettings over the user's
+file. "Never loaded, never trusted": every code path that writes settings must first load
+them.

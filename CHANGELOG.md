@@ -30,36 +30,63 @@ Publisher ABServers; update endpoint https://abservers.com/updates/disk-analyzer
   per-hop trust re-validation, announced + streaming size caps, SHA-256 and size
   verification against the authenticated manifest, live progress (bytes/total/speed/ETA),
   cancellation.
-- Portable self-update (no elevation, no permanent updater): the same executable is
-  relaunched with `--ab-update-helper <statePath>`; the helper verifies its parent process
-  is the application (fail closed otherwise), waits for the updating instance, creates a
-  recoverable `.abrollback` backup, replaces the exe via File.Replace, relaunches and
-  cleans up. The exe filename is preserved even if renamed. Read-only directories and
-  network shares refuse installation and offer the verified manual download.
+- Portable self-update (no elevation, no permanent updater): an INDEPENDENT helper copy of
+  the executable is run from a fresh `%TEMP%\ABDiskAnalyzer-update-<guid>` directory with
+  `--ab-update-helper <statePath>` — it never runs from the exe being replaced. The helper
+  re-verifies the signed-manifest bundle against its own EMBEDDED public key before
+  installing (fail closed on any mismatch), derives the replacement target from the
+  kernel-reported parent process image path (never blindly trusting paths in the writable
+  state file), cross-checks that state file against the parent, performs a readiness
+  handshake with the updating instance (the helper signals the still-alive parent that the
+  fail-closed guard passed; the parent waits before exiting, closing the
+  exit/self-extraction race that would otherwise defeat the guard), waits for the updating
+  instance, creates a recoverable `.abrollback` backup, replaces the exe via File.Replace,
+  relaunches the new version and monitors its startup health (exit codes 0–15, documented
+  in UpdateInstallationService.cs). The exe filename is preserved even if renamed.
+  Read-only directories and network shares refuse installation and offer the verified
+  manual download.
 - Backup and rollback: startup health audit (health confirmed only after the window
   renders, settings load and no fatal error — process creation alone is not success);
   failed updates restore the backup and relaunch the previous version with a notice;
   RollbackCount >= 2 stops automatic rollback loops; diagnostics preserved beside the exe.
-- Release signing tooling in tools\: New-UpdateSigningKey.ps1 (encrypted ABUPRK1 private
-  key, PBKDF2-HMAC-SHA256 200 k, interactive password — never stored),
-  New-UpdateManifest.ps1 (checksum/size computed from the actual package),
-  Sign-UpdateManifest.ps1, Test-UpdateManifest.ps1, UpdateSigningCommon.ps1. Private keys
+- Release signing tooling in tools\: New-UpdateSigningKey.ps1 (encrypted ABUPRK2 private
+  key — encrypt-then-MAC container: AES-256-CBC ciphertext + independent HMAC-SHA256 key,
+  two PBKDF2-HMAC-SHA256-derived keys from a random salt, constant-time MAC verification
+  before decryption; interactive password — never stored), New-UpdateManifest.ps1
+  (checksum/size computed from the actual package), Sign-UpdateManifest.ps1,
+  Test-UpdateManifest.ps1, UpdateSigningCommon.ps1 (ABUPRK2 format; legacy ABUPRK1 still
+  readable with a warning), Assert-UpdateTrustKey.ps1 (production publish gate — wired
+  into the csproj as a BeforeTargets="Publish" MSBuild target; fails the publish if the
+  embedded trust key is missing, malformed or test-originated; bypassed only with
+  -p:AllowTestUpdateTrust=true for disposable E2E builds), Test-EndToEndUpdate.ps1
+  (isolated end-to-end update test on two separately published disposable builds with
+  fresh in-memory signing keys — no production credentials, no live server). Private keys
   must live outside the repository and outside the web server; production keys require
   explicit user approval (none generated yet).
 - Documentation: UPDATE-SYSTEM.md (architecture + security model + limitations),
   RELEASE-PROCEDURE.md (build/sign/publish workflow), SIGNING-KEY-MANAGEMENT.md (key
   generation, embedding, rotation, compromise); PROJECT_SPECIFICATION.md Addendum 3;
   CLAUDE.md scope rules + decision D-010.
-- Tests T35–T44 (version comparison, manifest validation, signature verification with
+- Tests T35–T45 (version comparison, manifest validation, signature verification with
   disposable in-memory keys, check flow via mocked HTTP, suppression rules, settings
   persistence, download verification, state/rollback auditing, config trust rules,
-  real-process helper parent-guard). Suite: 46 passed / 1 failed (T08 pre-existing
-  elevated-session environment issue — see TEST-RESULTS.md).
+  real-process helper parent-guard, E2E channel fail-closed gate). Suite: 47 passed /
+  1 failed (T08 pre-existing elevated-session environment issue — see TEST-RESULTS.md).
 
 ### Notes
-- Positive end-to-end self-update between two separately versioned builds is not yet
-  performed (requires the production signing key and the live endpoint; both need explicit
-  user approval). The negative path is covered by a real process (T44).
+- Positive end-to-end self-update between two separately versioned builds HAS been
+  performed in full isolation (tools\Test-EndToEndUpdate.ps1, 2026-12-16): two separately
+  published disposable builds (99.0.0 / 99.0.1), a disposable TEST trust key, local feed
+  replacing only the HTTP transport. All scenarios passed — successful update + settings
+  preservation, invalid-signature rejection, modified-download rejection, and automatic
+  rollback on failed startup (restore + rollbackCount=1 + .failed diagnostics). E2E
+  iteration also fixed two harness bugs and one product bug (settings never loaded on the
+  E2E-channel startup path). Full results in TEST-RESULTS.md. Still untested by design:
+  the production signing key and the live abservers.com endpoint (both require explicit
+  user approval to create).
+- The negative path remains covered by a real process test (T44: foreign parent →
+  fail-closed exit code 2) and by the isolated E2E scenarios B/C (invalid signature /
+  modified download rejected with no side effects).
 
 ## 1.1.0 — 2026-12-16
 
