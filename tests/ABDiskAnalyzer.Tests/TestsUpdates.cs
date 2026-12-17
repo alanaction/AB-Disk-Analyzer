@@ -247,8 +247,8 @@ public static partial class Tests
             var noKey = new UpdateVerificationService(Array.Empty<byte>());
             Harness.AssertEqual(SignatureVerificationStatus.TrustKeyUnavailable, noKey.VerifySignature(data, sig), "empty trust key fails closed");
 
-            // The embedded trust key (currently a fail-closed placeholder until a production
-            // key is generated) must never accept a signature from an unrelated key.
+            // The embedded trust key (the production PUBLIC key in production builds) must
+            // never accept a signature from an unrelated key.
             var embedded = new UpdateVerificationService();
             var embeddedStatus = embedded.VerifySignature(data, sig);
             Harness.Assert(embeddedStatus is SignatureVerificationStatus.TrustKeyUnavailable or SignatureVerificationStatus.InvalidSignature,
@@ -930,11 +930,16 @@ public static partial class Tests
     }
 
     /// <summary>
-    /// T45 — The E2E update TEST channel must be fail-closed on production builds. The
-    /// production trust-key placeholder ships keyOrigin="test" but EMPTY key material, so
-    /// the gate (test origin AND non-empty material) stays shut; the channel only opens in
-    /// builds that deliberately embed a non-empty disposable TEST key. Also validates the
-    /// argument-parsing contract (--ab-update-e2e requires exactly two args, non-blank feed).
+    /// T45 — The E2E update TEST channel must be fail-closed on production builds. The gate
+    /// (UpdateE2EChannel.IsEnabled) opens ONLY for builds that deliberately embed a non-empty
+    /// disposable TEST key (keyOrigin="test" AND non-empty material). A production build embeds
+    /// the production trust key (keyOrigin="prod"), so the gate stays shut there. This test
+    /// independently covers every gate condition — empty placeholder material (shut), valid
+    /// disposable test key (open), the embedded production key (shut), missing/invalid material
+    /// (shut + never verifies), unknown origins (shut) — validates the argument-parsing contract
+    /// (--ab-update-e2e requires exactly two args, non-blank feed), and verifies that the embedded
+    /// production key really is well-formed RSA-3072 public-key material with keyOrigin="prod".
+    /// No production private key is ever touched.
     /// </summary>
     private static void T45_E2EChannelGate()
     {
@@ -949,11 +954,46 @@ public static partial class Tests
             Harness.Assert(!UpdateE2EChannel.IsRequested(new[] { "--AB-UPDATE-E2E", "x" }), "case-sensitive flag → not requested");
             Harness.Assert(!UpdateE2EChannel.IsRequested(new[] { "--ab-update-helper", "x" }), "helper flag → not an E2E request");
 
-            // --- Production placeholder key: test origin but EMPTY material → gate shut ---
+            // --- Embedded production trust key: keyOrigin="prod" with real material → gate shut ---
             var production = new UpdateVerificationService();
-            Harness.Assert(production.EmbeddedTrustKeyIsTestKey, "production placeholder is marked test-origin");
-            Harness.Assert(!production.HasEmbeddedTrustKey, "production placeholder carries no key material");
+            Harness.Assert(!production.EmbeddedTrustKeyIsTestKey, "embedded production key is not test-origin");
+            Harness.Assert(production.HasEmbeddedTrustKey, "embedded production key carries key material");
             Harness.Assert(!UpdateE2EChannel.IsEnabled(production), "channel disabled on production builds (fail closed)");
+
+            // --- The embedded production key resource itself: valid RSA-3072, keyOrigin="prod" ---
+            using (var resourceStream = typeof(UpdateVerificationService).Assembly
+                       .GetManifestResourceStream("ABDiskAnalyzer.Resources.UpdateTrust.update-trust-key.xml"))
+            {
+                Harness.Assert(resourceStream != null, "embedded trust key resource is present");
+                var doc = new System.Xml.XmlDocument { XmlResolver = null };
+                doc.Load(resourceStream!);
+                Harness.AssertEqual("prod", doc.DocumentElement?.GetAttribute("keyOrigin") ?? string.Empty,
+                    "embedded trust key declares keyOrigin=\"prod\"");
+                var publicKeyNode = doc.SelectSingleNode("/UpdateTrustKey/PublicKey");
+                Harness.Assert(publicKeyNode != null && !string.IsNullOrWhiteSpace(publicKeyNode.InnerText),
+                    "embedded trust key contains public key material");
+                var cleaned = new string(publicKeyNode!.InnerText.Where(c => !char.IsWhiteSpace(c)).ToArray());
+                var embeddedSpki = Convert.FromBase64String(cleaned);
+                using (var prodRsa = RSA.Create())
+                {
+                    prodRsa.ImportSubjectPublicKeyInfo(embeddedSpki, out _);
+                    Harness.AssertEqual(3072, prodRsa.KeySize, "embedded production key is RSA-3072");
+                }
+            }
+
+            // --- Empty test-origin placeholder material → gate shut (the historical placeholder case) ---
+            var emptyTestKey = new UpdateVerificationService(Array.Empty<byte>(), "test");
+            Harness.Assert(emptyTestKey.EmbeddedTrustKeyIsTestKey, "empty test-origin key is marked test-origin");
+            Harness.Assert(!emptyTestKey.HasEmbeddedTrustKey, "empty test-origin key carries no material");
+            Harness.Assert(!UpdateE2EChannel.IsEnabled(emptyTestKey), "empty test-origin material keeps the gate shut");
+
+            // --- Missing/invalid key material never verifies (fail closed, no insecure fallback) ---
+            var emptyService = new UpdateVerificationService(Array.Empty<byte>(), "injected");
+            Harness.Assert(emptyService.VerifySignature(new byte[] { 1, 2, 3 }, new byte[] { 4, 5, 6 })
+                != SignatureVerificationStatus.Valid, "empty key material never verifies a signature");
+            var malformedService = new UpdateVerificationService(new byte[] { 0xDE, 0xAD, 0xBE, 0xEF }, "injected");
+            Harness.Assert(malformedService.VerifySignature(new byte[] { 1, 2, 3 }, new byte[] { 4, 5, 6 })
+                != SignatureVerificationStatus.Valid, "malformed key material never verifies a signature");
 
             // --- Injected key with a non-test origin → gate shut (injected keys are never 'test') ---
             using var rsa = RSA.Create(3072);
@@ -962,6 +1002,12 @@ public static partial class Tests
             Harness.Assert(!injected.EmbeddedTrustKeyIsTestKey, "injected key is not test-origin");
             Harness.Assert(injected.HasEmbeddedTrustKey, "injected key has material");
             Harness.Assert(!UpdateE2EChannel.IsEnabled(injected), "channel disabled for non-test keys");
+
+            // --- Unknown key origin → gate shut ---
+            var unknownOrigin = new UpdateVerificationService(spki, "not-a-known-origin");
+            Harness.Assert(!unknownOrigin.EmbeddedTrustKeyIsTestKey, "unknown origin is not test-origin");
+            Harness.Assert(unknownOrigin.HasEmbeddedTrustKey, "unknown-origin key has material");
+            Harness.Assert(!UpdateE2EChannel.IsEnabled(unknownOrigin), "unknown origin keeps the gate shut");
 
             // --- Disposable TEST key with material (what an E2E test build embeds) → gate opens ---
             var testKey = new UpdateVerificationService(spki, "test");

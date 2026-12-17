@@ -53,9 +53,9 @@ public sealed class UpdateVerificationService
     /// <summary>True when the embedded trust key is a disposable test key (must never reach a production build).</summary>
     public bool EmbeddedTrustKeyIsTestKey => _keyOrigin.Equals("test", StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>True when the embedded trust key contains usable key material. The production
-    /// placeholder ships an EMPTY test-origin key, so verification fails closed until a real
-    /// key is generated and embedded (SIGNING-KEY-MANAGEMENT.md).</summary>
+    /// <summary>True when the embedded trust key contains usable key material. Production
+    /// builds embed the production PUBLIC key; injected/empty keys fail closed until real
+    /// key material is present (SIGNING-KEY-MANAGEMENT.md).</summary>
     public bool HasEmbeddedTrustKey => _trustedPublicKeySpki is { Length: > 0 };
 
     /// <summary>

@@ -8,7 +8,7 @@ namespace ABDiskAnalyzer.Services.Updates;
 /// End-to-end update TEST channel (requirement: isolated E2E self-update testing with
 /// disposable keys). It is ENABLED ONLY when the build embeds a disposable TEST trust key
 /// (keyOrigin="test" AND non-empty key material). Production builds embed the production
-/// key (or the empty placeholder), so the gate is closed there and the argument falls
+/// key (keyOrigin="prod"), so the gate is closed there and the argument falls
 /// through to normal CLI handling — an unknown argument — and the process exits 1.
 ///
 /// The channel replaces only the HTTP TRANSPORT: a local feed handler serves the exact
@@ -27,9 +27,10 @@ public static class UpdateE2EChannel
         args.Length == 2 && args[0] == Argument && !string.IsNullOrWhiteSpace(args[1]);
 
     /// <summary>
-    /// The channel is enabled only for builds embedding a NON-EMPTY disposable TEST key.
-    /// The production placeholder ships an empty key with keyOrigin="test", so it stays
-    /// disabled until a real test key is deliberately generated and embedded.
+    /// The channel is enabled only for builds embedding a NON-EMPTY disposable TEST key
+    /// (keyOrigin="test"). Production builds embed the production key (keyOrigin="prod"),
+    /// so the gate stays closed there; a test key must be deliberately generated and
+    /// embedded to open the channel.
     /// </summary>
     public static bool IsEnabled(UpdateVerificationService verification) =>
         verification.EmbeddedTrustKeyIsTestKey && verification.HasEmbeddedTrustKey;

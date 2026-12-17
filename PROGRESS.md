@@ -9,8 +9,9 @@ UpdateVersion, UpdateConfiguration, UpdateState, UpdateResult), UpdateViewModel 
 themed UpdateWindow dialog, Settings Updates panel + About "Check for updates" button,
 startup auto-check (default ON, 24 h, post-render, never blocks startup, no CLI checks),
 RSA-3072/PSS-SHA256 detached-signature verification (fail closed — the embedded trust key
-is the intentional EMPTY placeholder until production keys exist, so current builds accept
-no updates), portable self-update via an INDEPENDENT helper copy run from
+is now the permanent production PUBLIC key, keyOrigin="prod", installed 2026-12-17 02:31
+UTC per the key header; the matching private key lives outside the repository), portable
+self-update via an INDEPENDENT helper copy run from
 %TEMP% with `--ab-update-helper <statePath>` (helper re-verifies the signed bundle
 against its embedded key, derives the target from the kernel-reported parent process,
 cross-checks the state file, exit codes 0–15, diagnostic log). Production-readiness
@@ -35,18 +36,28 @@ backup (.abrollback) + startup health audit + rollback loop guard, portable sett
 update preferences, signing tools in tools\ (New-UpdateSigningKey / New-UpdateManifest /
 Sign-UpdateManifest / Test-UpdateManifest + UpdateSigningCommon), docs UPDATE-SYSTEM.md /
 RELEASE-PROCEDURE.md / SIGNING-KEY-MANAGEMENT.md. Version bumped to 1.2.0 (csproj,
-app.manifest, test banner). Suite: 47 passed / 1 failed (T08 pre-existing elevated-session
-issue, documented in TEST-RESULTS.md). New docs: UPDATE-SYSTEM.md,
+app.manifest, test banner). Suite: 48 passed / 0 failed (T45 corrected for the real
+production trust key — see below; T08's earlier elevated-session failure did not reproduce
+in the non-elevated session, documented in TEST-RESULTS.md). New docs: UPDATE-SYSTEM.md,
 RELEASE-PROCEDURE.md, SIGNING-KEY-MANAGEMENT.md. Remaining before a public release:
-production signing key (explicit user approval), embed trust key, publish manifest pair to
-abservers.com. Nothing published anywhere; development branch only. Follow-up fix
+publish the signed manifest pair to abservers.com. Nothing published anywhere; development
+branch only. Follow-up fix
 (2026-12-16): tools\UpdateSigningCommon.ps1 Read-SecurePasswordOnce confirmation compared
 two independently encrypted ConvertFrom-SecureString results — unreliable (DPAPI envelopes
 differ for identical plaintext), so matching passwords were rejected. Now compared by
 secret content via Test-SecureStringEqual (constant-time, unmanaged buffers); empty
 passwords are rejected. Verified with disposable in-memory credentials (15/15 checks) and
 the full isolated E2E suite re-run (see TEST-RESULTS.md). No production keys generated;
-production trust key untouched.
+production trust key untouched. Follow-up (2026-12-17): the USER generated,
+cryptographically verified and installed the permanent production trust key (PUBLIC only,
+keyOrigin="prod", RSA-3072, src\ABDiskAnalyzer\Resources\UpdateTrust\
+update-trust-key.xml) — the key file is committed as-is, never regenerated or modified
+by this project's tooling. T45's two obsolete placeholder assertions were REPLACED with
+meaningful coverage: the embedded resource is verified to contain valid RSA-3072 SPKI
+material with keyOrigin="prod" (public key only — no private key accessed, no password
+requested), the E2E gate is verified shut for the embedded production key, and each gate
+condition (empty test-origin material / malformed material / injected non-test origin /
+unknown origin / valid disposable TEST key) has its own assertion. Suite: 48/48.
 
 **v1.1.0 complete (+ treemap crash hotfix + Directory Explorer folder deletion).** File-deletion
 feature (user-authorized spec amendment) implemented, tested, UI-verified (42/42 UIA checks)
@@ -140,10 +151,10 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
       (default ON, 24 h, post-render, anonymous — no identity/telemetry transmission),
       Settings Updates panel + About check button + themed UpdateWindow dialog, signing
       tools in tools\, docs UPDATE-SYSTEM.md / RELEASE-PROCEDURE.md /
-      SIGNING-KEY-MANAGEMENT.md; tests T35–T44 added (suite 46 passed / 1 failed — T08
-      pre-existing elevated-session issue, see TEST-RESULTS.md). Production signing keys
-      NOT generated (require explicit user approval); embedded trust key is the empty
-      placeholder → every build currently rejects all updates (fail closed by design)
+      SIGNING-KEY-MANAGEMENT.md; tests T35–T45 added (suite 48 passed / 0 failed — T45
+      corrected 2026-12-17 for the real production trust key; see TEST-RESULTS.md). The
+      production PUBLIC trust key is installed (keyOrigin="prod", RSA-3072); the matching
+      PRIVATE key is held by the user OUTSIDE the repository and outside the web server
 - [x] Git/GitHub integration (2026-12-16, user instruction): permanent development-only
       workflow + branch-protection approval rules recorded in CLAUDE.md; project-local Stop
       hook (.claude/settings.local.json, git-ignored) runs tools\Push-ClaudeChanges.ps1,
@@ -157,9 +168,10 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
 - [x] Directory Explorer folder deletion (user request 2026-12-16) — implemented as
       D-009 (see Completed above); PROJECT_SPECIFICATION.md Addendum 2 records the scope
       amendment
-- [ ] v1.2.0 production prerequisites (all need explicit user approval): production
-      signing key pair → embed trust key → publish signed manifest pair to
-      abservers.com → end-to-end client verification → release artifacts + GitHub Release
+- [ ] v1.2.0 production prerequisites: ~~production signing key pair~~ done (user,
+      2026-12-17) → ~~embed trust key~~ done (PUBLIC key committed) → publish signed
+      manifest pair to abservers.com → end-to-end client verification → release artifacts
+      + GitHub Release (all remaining steps need explicit user approval)
 - [ ] Post-1.1 roadmap candidates (ROADMAP.md) — none committed
 
 ## Release artifacts (Release\, 2026-12-16 — v1.1.0 + treemap crash hotfix + dark-menu legibility fix + Directory Explorer folder deletion + dark-theme bar-track fix + percent-bar column padding + dark-theme checkbox legibility + toolbar location-picker drop-down + treemap geometry fix + settings label spelling fix, local only)
@@ -174,13 +186,12 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
   manual single-file build crashes at startup)
 
 ## Next action
-**v1.2.0 update system: code, tests and documentation complete on development.**
-Remaining before a public release (all require explicit user approval): generate + secure
-the production signing key pair (SIGNING-KEY-MANAGEMENT.md §2), embed the production
-trust key (Sign §3), publish the signed manifest pair to abservers.com
-(RELEASE-PROCEDURE.md §4), end-to-end verify with a real client, then commit/merge per
-the normal workflow. Do not publish or upload the release anywhere; do not touch the
-production web server; do not merge to main.
+**v1.2.0 update system: code, tests and documentation complete on development; the
+production PUBLIC trust key is installed (2026-12-17) and the suite is 48/48.**
+Remaining before a public release (all require explicit user approval): publish the
+signed manifest pair to abservers.com (RELEASE-PROCEDURE.md §4), end-to-end verify with
+a real client, then commit/merge per the normal workflow. Do not publish or upload the
+release anywhere; do not touch the production web server; do not merge to main.
 
 ## Decision log
 See CLAUDE.md "Key architectural decisions" (D-001..D-009).
@@ -217,6 +228,12 @@ portable settings itself — the E2E channel intercept skipped SettingsService.L
 the first update check silently persisted default-constructed AppSettings over the user's
 file. "Never loaded, never trusted": every code path that writes settings must first load
 them.
+Lesson (2026-12-17): tests that assert on a SECURITY STATE (fail-closed placeholder,
+disabled channel) silently encode that state as an assumption — installing the real
+production trust key broke T45 even though the gate logic was correct. Key-state tests
+must verify the CURRENT key material (parse the embedded public key, check origin and
+key size) rather than assert a transient placeholder state, and must cover every gate
+condition independently so the gate cannot regress unnoticed.
 Lesson (2026-12-16): two SecureStrings holding identical plaintext have DIFFERENT
 ConvertFrom-SecureString representations — DPAPI wraps each one in its own envelope with a
 fresh random session key, so envelope comparison is not an equality test and rejected every

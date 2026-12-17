@@ -1,19 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Embedded update trust key (PUBLIC key only — see SIGNING-KEY-MANAGEMENT.md).
+  Embedded update trust key (PUBLIC key only).
+  keyOrigin="prod"
+  Generated: 2026-12-17 02:31:24 UTC
+  Key size: 3072 bits (RSA-3072 minimum per spec).
 
-  PLACEHOLDER: this file intentionally contains NO key material. With an empty
-  PublicKey the UpdateVerificationService fails closed and every update is
-  rejected — which is the safe default until a signing key exists.
-
-  The release signing tools (tools/New-UpdateSigningKey.ps1) write the real
-  public key here:
-    - keyOrigin="test"  -> disposable development key (NEVER ship in production)
-    - keyOrigin="prod"  -> production key (created only with explicit user approval)
-
-  The private key is never stored in this repository, in application resources,
-  or on the web server. Only the SPKI public key belongs here.
+  This file is embedded into the application as an assembly resource and is the
+  ONLY trust anchor for update manifests. The matching private key must be stored
+  outside the repository and outside the web server.
 -->
-<UpdateTrustKey keyOrigin="test">
-  <PublicKey></PublicKey>
+<UpdateTrustKey keyOrigin="prod">
+  <PublicKey>MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAs1Vk/yMBLOeqrfwDrUY6YX30Uwk/YjcUEU+u/lEkQcXBfuMrUOyLZ1y1mmsIWjxQPI2vox+Y2L67wjEbckXRt9V8R2s+EiQxcnaAxSx7ZLcboQbulI3gOVV8Iz8IewwqNDH5DjaU3Ep5KDdORZnnRIkHUm355RLlHTiIEOTzMgo/R/0LuVDnFmhSHg6YqZhHpZQgbLeB9Y3LCf1aXWQaS0rAzJdPVCoL5KLCB7vG2U6PVDesuwNHN4tLlxBjhUdgMxPq9C9+0SYbhArT00r98mkXB533R7x3Xwky4knUVaqqUJ7FHs3FU40+9Xfv7e2+SeNm4UudAZda11yMw2vsTwr0DSMNQ0MS+oVzGw5wkyiocwui2gRpERdXn3FUQfvYvzzm1mltaNBxOlHDJUZugNtrW5hkGrwF3QDkgOCEe+kxN4DAF2gU4hTlvOuCv0GA+lvsEpDiH3P+Yf3DSGAysB6NhBDGIEbVAP7vJDhsMwpAjP9Gx0FJeTWeDW+5CZedAgMBAAE=</PublicKey>
 </UpdateTrustKey>

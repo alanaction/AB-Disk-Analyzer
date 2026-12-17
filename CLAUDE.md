@@ -99,9 +99,10 @@
   and fails closed otherwise) → UpdateRollbackService (startup health audit: process
   creation is not success — health is confirmed post-render; stale Installed triggers
   backup restore + relaunch; RollbackCount >= 2 stops loops). Settings facade over the
-  existing portable AppSettings (no second persistence). Tests T35–T44 use injected fake
-  HTTP handlers and in-memory disposable keys; the production trust key is intentionally
-  an EMPTY placeholder, so all current builds fail closed (no updates accepted).
+  existing portable AppSettings (no second persistence). Tests T35–T45 use injected fake
+  HTTP handlers and in-memory disposable keys; the permanent production PUBLIC trust key
+  (keyOrigin="prod", RSA-3072) is embedded — installed by the user 2026-12-17; builds
+  without usable key material or with a test-origin key fail closed.
 
 ## Documentation duty
 After every completed component update PROGRESS.md. Update TEST-RESULTS.md with real

@@ -56,10 +56,11 @@ only when the manifest version is strictly newer; downgrades are never applied.
   before any field is parsed or trusted. Unsigned, malformed or invalid manifests are
   rejected; there are no insecure fallbacks of any kind.
 - **Embedded trust key only.** The public key is embedded as
-  `Resources/UpdateTrust/update-trust-key.xml`. It is currently an intentional EMPTY
-  placeholder, so every build fails closed until a real key is embedded (see
-  SIGNING-KEY-MANAGEMENT.md). A replacement trust key is never fetched from the update
-  endpoint; rotation is an explicit, authenticated, out-of-band procedure.
+  `Resources/UpdateTrust/update-trust-key.xml`. It is now the permanent production
+  PUBLIC key (`keyOrigin="prod"`, RSA-3072; see SIGNING-KEY-MANAGEMENT.md). Builds with
+  no key material or a test-origin key fail closed. A replacement trust key is never
+  fetched from the update endpoint; rotation is an explicit, authenticated, out-of-band
+  procedure.
 - **HTTPS + host allow-list.** Only `abservers.com` (and its subdomains) are trusted;
   downloads must also live under the product folder path prefix. Redirects are followed
   manually (max 5) and every hop is re-validated against the same rules.
@@ -162,9 +163,10 @@ only when the manifest version is strictly newer; downgrades are never applied.
 
 ## 6. Limitations (honest status)
 
-- **No production trust key is embedded yet.** The placeholder is empty, so every current
-  build rejects all updates (fail closed). Production signing requires explicit user
-  approval — see SIGNING-KEY-MANAGEMENT.md.
+- **Production trust key installed 2026-12-17** (PUBLIC key, `keyOrigin="prod"`,
+  RSA-3072; committed as-is). Builds with no key material or a test-origin key still fail
+  closed; the production private key is held by the user outside the repository and
+  outside the web server — see SIGNING-KEY-MANAGEMENT.md.
 - **No mandatory-update enforcement** in this release (`mandatory` is informational).
 - **Positive end-to-end self-update** (real exe replacement + restart between two
   separately versioned builds) HAS been performed in full isolation

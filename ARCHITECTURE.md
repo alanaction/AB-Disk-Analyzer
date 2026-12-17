@@ -28,7 +28,8 @@ src/ABDiskAnalyzer/
   Cli/               CliRunner — headless mode, documented exit codes
   Resources/Branding/ DarkTheme.xaml, LightTheme.xaml, Controls.xaml (theme-agnostic Brush.* keys)
   Resources/UpdateTrust/ update-trust-key.xml — embedded PUBLIC trust key (currently the
-                     intentional EMPTY placeholder; fail closed until production keys exist)
+                     permanent production key, keyOrigin="prod", RSA-3072; builds without
+                     usable key material or with a test-origin key fail closed)
 tools/               New-UpdateSigningKey.ps1, New-UpdateManifest.ps1, Sign-UpdateManifest.ps1,
                      Test-UpdateManifest.ps1, UpdateSigningCommon.ps1, Push-ClaudeChanges.ps1
 tests/ABDiskAnalyzer.Tests/   dependency-free console harness (D-001)

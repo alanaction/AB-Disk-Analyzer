@@ -39,8 +39,8 @@
   <ItemGroup>
     <Resource Include="Resources\Icons\ABDiskAnalyzer.ico" />
     <!--
-      Embedded update trust key (PUBLIC key only). Currently a fail-closed placeholder
-      with no key material; tools/New-UpdateSigningKey.ps1 populates it. See
+      Embedded update trust key (PUBLIC key only). Currently the permanent production
+      PUBLIC key (keyOrigin="prod"), installed via tools/New-UpdateSigningKey.ps1. See
       SIGNING-KEY-MANAGEMENT.md before changing the keyOrigin attribute.
       PRODUCTION PUBLISHES ARE GATED: tools/Assert-UpdateTrustKey.ps1 (target below)
       refuses to publish a build whose embedded key is missing, malformed or marked as
