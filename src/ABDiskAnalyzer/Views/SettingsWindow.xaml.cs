@@ -14,6 +14,10 @@ public partial class SettingsWindow : Window
 {
     private readonly AppSettings _draft;
 
+    /// <summary>Set by the host (MainViewModel) so "Check for updates now" runs the full
+    /// manual check flow (including the themed notification dialog).</summary>
+    public Func<System.Threading.Tasks.Task>? CheckForUpdatesAction { get; set; }
+
     public SettingsWindow()
     {
         InitializeComponent();
@@ -28,6 +32,15 @@ public partial class SettingsWindow : Window
         TreemapModeCombo.SelectedItem = _draft.TreemapColorMode;
         SizeUnitCombo.ItemsSource = System.Enum.GetValues<SizeUnitMode>();
         SizeUnitCombo.SelectedItem = _draft.SizeUnit;
+        UpdateFrequencyCombo.ItemsSource = System.Enum.GetValues<UpdateCheckFrequency>();
+        UpdateFrequencyCombo.SelectedItem = _draft.UpdateCheckFrequency;
+
+        // Updates info (read-only display of current state).
+        CurrentVersionText.Text = ABDiskAnalyzer.Utilities.AppInfo.Version;
+        LatestKnownVersionText.Text = string.IsNullOrEmpty(_draft.LatestKnownVersion) ? "—" : _draft.LatestKnownVersion;
+        LastCheckText.Text = _draft.LastSuccessfulUpdateCheckUtc is { } last
+            ? last.ToLocalTime().ToString("g") + " (local)"
+            : "Never";
 
         ExcludedDirsBox.Text = string.Join(Environment.NewLine, _draft.ExcludedDirectories);
         ExcludedExtsBox.Text = string.Join(Environment.NewLine, _draft.ExcludedExtensions);
@@ -58,6 +71,43 @@ public partial class SettingsWindow : Window
     private void SizeUnitCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (SizeUnitCombo.SelectedItem is SizeUnitMode mode) _draft.SizeUnit = mode;
+    }
+
+    private void UpdateFrequencyCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (UpdateFrequencyCombo.SelectedItem is UpdateCheckFrequency frequency) _draft.UpdateCheckFrequency = frequency;
+    }
+
+    private async void CheckForUpdates_Click(object sender, RoutedEventArgs e)
+    {
+        if (CheckForUpdatesAction is null) return;
+        var button = (System.Windows.Controls.Button)sender;
+        button.IsEnabled = false;
+        try { await CheckForUpdatesAction(); }
+        finally { button.IsEnabled = true; }
+    }
+
+    private void ResetSkipped_Click(object sender, RoutedEventArgs e)
+    {
+        AppServices.UpdateStore.ResetSkippedVersion();
+        MessageBox.Show(this, "The skipped version has been reset. It can be offered again by the next check.",
+            "AB Disk Analyzer", MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+
+    private void ViewReleaseNotes_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var url = AppServices.Settings.Current.LastReleaseNotesUrl;
+            if (string.IsNullOrWhiteSpace(url))
+                url = "https://abservers.com"; // fallback: the publisher's website
+            var psi = new System.Diagnostics.ProcessStartInfo { FileName = url, UseShellExecute = true };
+            System.Diagnostics.Process.Start(psi);
+        }
+        catch (System.Exception ex)
+        {
+            AppLogger.Warn("Could not open release notes: " + ex.Message);
+        }
     }
 
     private void RestoreDefaults_Click(object sender, RoutedEventArgs e)
@@ -100,6 +150,10 @@ public partial class SettingsWindow : Window
         s.RememberRecentLocations = _draft.RememberRecentLocations;
         s.DiagnosticLogging = _draft.DiagnosticLogging;
         s.ReadOnlyMode = _draft.ReadOnlyMode;
+
+        // Update preferences (frequency via combo; toggle via checkbox binding).
+        s.CheckForUpdatesOnStartup = _draft.CheckForUpdatesOnStartup;
+        s.UpdateCheckFrequency = _draft.UpdateCheckFrequency;
 
         // Rebuild list settings from the editors.
         s.ExcludedDirectories = ExcludedDirsBox.Text

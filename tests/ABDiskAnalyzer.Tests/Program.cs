@@ -8,7 +8,7 @@ try { Console.OutputEncoding = Encoding.UTF8; } catch { /* console encoding is b
 
 TestData.Wipe();
 
-Console.WriteLine("AB Disk Analyzer 1.1.0 — test harness");
+Console.WriteLine("AB Disk Analyzer 1.2.0 — test harness");
 Console.WriteLine($"Runtime: {Environment.Version}  64-bit: {Environment.Is64BitProcess}  Date: {DateTime.UtcNow:O}");
 Console.WriteLine(new string('-', 72));
 
@@ -20,6 +20,7 @@ Tests.RunPersistence();
 Tests.RunCli();
 Tests.RunDeletion();
 Tests.RunTreemap();
+Tests.RunUpdates();
 
 TestData.Wipe(); // final cleanup; individual tests recreate what they need
 

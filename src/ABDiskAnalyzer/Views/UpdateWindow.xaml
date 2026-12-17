@@ -1,0 +1,96 @@
+<Window x:Class="ABDiskAnalyzer.Views.UpdateWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Update — AB Disk Analyzer"
+        Width="560" Height="560"
+        WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False"
+        Background="{DynamicResource Brush.AppBackground}">
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <StackPanel Grid.Row="0">
+            <TextBlock x:Name="TitleText" Text="Update available" Style="{StaticResource HeadingText}" FontSize="20"/>
+            <TextBlock x:Name="SubtitleText" Style="{StaticResource LabelSecondary}" Margin="0,4,0,0"
+                       Text="{Binding ResultMessage}" TextWrapping="Wrap"/>
+        </StackPanel>
+
+        <!-- Version summary -->
+        <Border Grid.Row="1" Style="{StaticResource Panel}" Padding="12" Margin="0,12,0,12">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="150"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+
+                <TextBlock Grid.Row="0" Grid.Column="0" Text="Installed version" Style="{StaticResource LabelSecondary}" VerticalAlignment="Center"/>
+                <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding CurrentVersionText}" Style="{StaticResource LabelValue}" Margin="0,3"/>
+
+                <TextBlock Grid.Row="1" Grid.Column="0" Text="Available version" Style="{StaticResource LabelSecondary}" VerticalAlignment="Center"/>
+                <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding LatestVersionText}" Style="{StaticResource LabelValue}" Margin="0,3"/>
+
+                <TextBlock Grid.Row="2" Grid.Column="0" Text="Release date" Style="{StaticResource LabelSecondary}" VerticalAlignment="Center"/>
+                <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding ReleaseDateText}" Style="{StaticResource LabelValue}" Margin="0,3"/>
+
+                <TextBlock Grid.Row="3" Grid.Column="0" Text="Download size" Style="{StaticResource LabelSecondary}" VerticalAlignment="Center"/>
+                <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding DownloadSizeText}" Style="{StaticResource LabelValue}" Margin="0,3"/>
+            </Grid>
+        </Border>
+
+        <!-- Changelog -->
+        <Border Grid.Row="2" Style="{StaticResource Panel}" Padding="12">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+                <TextBlock Grid.Row="0" Text="What's new in this version" Style="{StaticResource LabelSecondary}" Margin="0,0,0,6"/>
+                <ListBox Grid.Row="1" ItemsSource="{Binding Changelog}" BorderThickness="0" Background="Transparent"
+                         HorizontalContentAlignment="Stretch" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="0,2"
+                                       Foreground="{DynamicResource Brush.TextPrimary}"/>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+            </Grid>
+        </Border>
+
+        <!-- Progress -->
+        <StackPanel Grid.Row="3" Margin="0,12,0,0">
+            <TextBlock x:Name="StageText" Style="{StaticResource LabelSecondary}" Text="{Binding StageText}" TextWrapping="Wrap"/>
+            <ProgressBar x:Name="ProgressDialog" Height="6" Margin="0,6,0,0" Minimum="0" Maximum="100"
+                         Value="{Binding ProgressValue}" Visibility="Collapsed"/>
+        </StackPanel>
+
+        <!-- Actions -->
+        <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+            <TextBlock VerticalAlignment="Center" Margin="0,0,12,0">
+                <Hyperlink Click="ReleaseNotes_Click" Foreground="{DynamicResource Brush.AppAccent}">View release notes</Hyperlink>
+            </TextBlock>
+            <Button x:Name="SkipButton" Content="Skip this version" Style="{StaticResource ToolButton}" MinWidth="130" Margin="0,0,8,0"
+                    Command="{Binding SkipThisVersionCommand}"
+                    ToolTip="Only this exact version is suppressed from automatic notifications. Manual checks will still show it."/>
+            <Button x:Name="RemindButton" Content="Remind me later" Style="{StaticResource ToolButton}" MinWidth="130" Margin="0,0,8,0"
+                    Command="{Binding RemindLaterCommand}"/>
+            <Button x:Name="CancelButton" Content="Cancel" Style="{StaticResource ToolButton}" MinWidth="88" Margin="0,0,8,0"
+                    Command="{Binding CancelCommand}" IsCancel="True"/>
+            <Button x:Name="UpdateButton" Content="Update now" Style="{StaticResource PrimaryButton}" MinWidth="110"
+                    Command="{Binding UpdateNowCommand}" IsDefault="True"/>
+        </StackPanel>
+    </Grid>
+</Window>

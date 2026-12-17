@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.IO;
+using System.Windows;
 using System.Windows.Input;
 using ABDiskAnalyzer.Infrastructure;
 using ABDiskAnalyzer.Models;
@@ -862,7 +863,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         var s = AppServices.Settings.Current;
         var data = new ExportData
         {
-            AppVersion = "1.1.0",
+            AppVersion = AppInfo.Version,
             ScanLocation = result.RootPath,
             ScanDateUtc = result.EndedUtc,
             ScanDuration = result.Duration,
@@ -988,7 +989,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private void OpenSettings()
     {
-        var window = new Views.SettingsWindow { Owner = System.Windows.Application.Current?.MainWindow };
+        var window = new Views.SettingsWindow
+        {
+            Owner = System.Windows.Application.Current?.MainWindow,
+            CheckForUpdatesAction = CheckForUpdatesAsync,
+        };
         window.ShowDialog();
         // Apply theme changes immediately.
         ThemeService.Apply(AppServices.Settings.Current.Theme);
@@ -1012,8 +1017,78 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private void ShowAbout()
     {
-        var window = new Views.AboutWindow { Owner = System.Windows.Application.Current?.MainWindow };
+        var window = new Views.AboutWindow
+        {
+            Owner = System.Windows.Application.Current?.MainWindow,
+            CheckForUpdatesAction = CheckForUpdatesAsync,
+        };
         window.ShowDialog();
+    }
+
+    // ---------- Update system (v1.2.0) ----------
+
+    /// <summary>Shows a one-time update-related notice (post-update success, rollback warning).</summary>
+    public void ShowUpdateNotice(string message)
+    {
+        StatusText = message;
+        AppLogger.Info("Update notice: " + message);
+    }
+
+    /// <summary>
+    /// An automatic background check found an update: show the themed notification dialog.
+    /// Never installs without explicit user approval (spec §6).
+    /// </summary>
+    public void NotifyUpdateAvailable(Services.Updates.UpdateResult result)
+    {
+        try
+        {
+            var vm = new UpdateViewModel { IsWorkInProgress = () => IsScanning };
+            vm.ShowResult(result);
+            var window = new Views.UpdateWindow(vm)
+            {
+                Owner = System.Windows.Application.Current?.MainWindow
+            };
+            window.ShowDialog();
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("Update notification failed", ex);
+            StatusText = "Update check found a new version, but the notification could not be shown.";
+        }
+    }
+
+    /// <summary>
+    /// Manual "Check for Updates" (Settings / About windows). Always reports the outcome
+    /// explicitly — including "you are up to date" — and shows a skipped version too
+    /// (spec §6: manual checks are never suppressed).
+    /// </summary>
+    public async Task CheckForUpdatesAsync()
+    {
+        var vm = new UpdateViewModel { IsWorkInProgress = () => IsScanning };
+        var result = await vm.CheckAsync().ConfigureAwait(true);
+
+        switch (result.Outcome)
+        {
+            case Services.Updates.UpdateOutcome.UpdateAvailable:
+                NotifyUpdateAvailable(result);
+                break;
+            case Services.Updates.UpdateOutcome.UpToDate:
+                StatusText = "You are running the latest version (" + AppInfo.Version + ").";
+                System.Windows.MessageBox.Show(
+                    "You are running the latest version (" + AppInfo.Version + ").",
+                    "AB Disk Analyzer — Updates", MessageBoxButton.OK, MessageBoxImage.Information);
+                break;
+            case Services.Updates.UpdateOutcome.Failed:
+                StatusText = "Update check failed: " + result.Message;
+                System.Windows.MessageBox.Show(
+                    "The update check failed: " + result.Message +
+                    (string.IsNullOrEmpty(result.Diagnostics) ? "" : "\n\nDetails: " + result.Diagnostics),
+                    "AB Disk Analyzer — Updates", MessageBoxButton.OK, MessageBoxImage.Warning);
+                break;
+            default:
+                StatusText = result.Message;
+                break;
+        }
     }
 
     public void SaveWindowPosition(double left, double top, double width, double height)

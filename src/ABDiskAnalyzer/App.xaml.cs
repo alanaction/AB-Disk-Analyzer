@@ -1,6 +1,8 @@
 using System.Windows;
+using System.Windows.Threading;
 using ABDiskAnalyzer.Infrastructure;
 using ABDiskAnalyzer.Services.Settings;
+using ABDiskAnalyzer.Services.Updates;
 using ABDiskAnalyzer.ViewModels;
 
 namespace ABDiskAnalyzer;
@@ -12,6 +14,21 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+
+        // ----- Update helper mode (v1.2.0) -----
+        // The portable self-update helper is THIS executable relaunched with the private
+        // argument --ab-update-helper. It is intercepted before any UI, settings or CLI
+        // handling so no window is ever created for it. The helper verifies its parent
+        // process, waits for the updating instance to exit, replaces the executable
+        // atomically with a recoverable backup, then relaunches the application.
+        if (UpdateInstallationService.IsHelperMode(e.Args))
+        {
+            int exitCode = UpdateInstallationService.RunHelperMode(
+                e.Args, AppServices.UpdateConfiguration, AppServices.UpdateVerification);
+            // Exit without running the WPF shutdown pipeline; the helper has no UI.
+            Environment.Exit(exitCode);
+            return;
+        }
 
         // Centralised exception handling: never crash silently on a background thread.
         DispatcherUnhandledException += (_, args) =>
@@ -29,7 +46,40 @@ public partial class App : Application
             args.SetObserved();
         };
 
-        // CLI / headless mode: --scan, --export, --snapshot, --help
+        // ----- Startup health audit (rollback safety, spec §11) -----
+        // Runs before the main window exists. If a previous update was installed but never
+        // health-confirmed (the new version fails to initialise), the recoverable backup is
+        // restored and the previous version relaunched. This never blocks startup on error.
+        var rollback = AppServices.UpdateRollback.AuditStartup();
+        if (rollback.Kind == RollbackDecisionKind.RestoreAndRelaunchPrevious)
+        {
+            AppLogger.Info("Update rollback: restored version " + rollback.PreviousVersion + " and relaunching.");
+            try
+            {
+                var exePath = System.Environment.ProcessPath;
+                if (!string.IsNullOrEmpty(exePath))
+                {
+                    var psi = new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = exePath,
+                        UseShellExecute = false,
+                        WorkingDirectory = System.AppContext.BaseDirectory,
+                    };
+                    System.Diagnostics.Process.Start(psi);
+                }
+            }
+            catch { /* the user can start the application manually; backup is preserved */ }
+            AppServices.PendingStartupNotice =
+                "AB Disk Analyzer was rolled back to version " + rollback.PreviousVersion +
+                " because the previous update failed to start. Your settings and data are unchanged.";
+            Shutdown();
+            return;
+        }
+        if (!string.IsNullOrEmpty(rollback.Message))
+            AppServices.PendingStartupNotice = rollback.Message;
+
+        // CLI / headless mode: --scan, --export, --snapshot, --help.
+        // No update checks ever run in CLI/headless mode (spec §4).
         if (Cli.CliRunner.TryRunHeadless(e.Args))
         {
             Shutdown();
@@ -41,6 +91,71 @@ public partial class App : Application
         var window = new MainWindow { DataContext = _mainViewModel };
         MainWindow = window;
         window.Show();
+
+        // ----- Post-render update tasks (spec §4/§12) -----
+        // Runs after the main window has rendered; never blocks startup.
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, new System.Action(() =>
+        {
+            try
+            {
+                // 1. Health confirmation: this instance started with a freshly installed
+                //    update and its window rendered successfully — confirm and drop backup.
+                if (rollback.IsPostUpdateLaunch)
+                {
+                    AppServices.UpdateRollback.ConfirmStartupHealth();
+                    AppServices.PendingStartupNotice =
+                        "AB Disk Analyzer has been successfully updated to version " +
+                        ABDiskAnalyzer.Utilities.AppInfo.Version + ".";
+                }
+
+                // 2. Surface any pending notice (post-update success, rollback warning) once.
+                if (!string.IsNullOrEmpty(AppServices.PendingStartupNotice))
+                {
+                    _mainViewModel?.ShowUpdateNotice(AppServices.PendingStartupNotice);
+                    AppServices.PendingStartupNotice = null;
+                }
+
+                // 3. Automatic update check (background, silent on failure).
+                _ = TryAutoUpdateCheckAsync();
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Post-render update tasks failed", ex);
+            }
+        }));
+    }
+
+    /// <summary>
+    /// Background automatic update check, gated by the user's settings (enabled by default,
+    /// 24-hour default frequency). Silent on any network failure; the app remains fully
+    /// functional offline. Never transmits identity or usage data.
+    /// </summary>
+    private async System.Threading.Tasks.Task TryAutoUpdateCheckAsync()
+    {
+        try
+        {
+            var store = AppServices.UpdateStore;
+            if (!store.CheckOnStartup) return;
+
+            // Frequency gate: EveryLaunch always checks; otherwise honour the interval.
+            if (store.Frequency != Models.UpdateCheckFrequency.EveryLaunch)
+            {
+                var last = store.LastSuccessfulCheckUtc;
+                if (last.HasValue && (DateTime.UtcNow - last.Value) < store.MinimumInterval)
+                    return;
+            }
+
+            var result = await AppServices.Updater.CheckAsync(manual: false, System.Threading.CancellationToken.None)
+                .ConfigureAwait(true);
+
+            if (result.Outcome == UpdateOutcome.UpdateAvailable)
+                _mainViewModel?.NotifyUpdateAvailable(result);
+            // UpToDate / Failed / Cancelled / Skipped: silent for automatic checks (spec §12).
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("Automatic update check failed", ex);
+        }
     }
 
     protected override void OnExit(ExitEventArgs e)

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Embedded update trust key (PUBLIC key only — see SIGNING-KEY-MANAGEMENT.md).
+
+  PLACEHOLDER: this file intentionally contains NO key material. With an empty
+  PublicKey the UpdateVerificationService fails closed and every update is
+  rejected — which is the safe default until a signing key exists.
+
+  The release signing tools (tools/New-UpdateSigningKey.ps1) write the real
+  public key here:
+    - keyOrigin="test"  -> disposable development key (NEVER ship in production)
+    - keyOrigin="prod"  -> production key (created only with explicit user approval)
+
+  The private key is never stored in this repository, in application resources,
+  or on the web server. Only the SPKI public key belongs here.
+-->
+<UpdateTrustKey keyOrigin="test">
+  <PublicKey></PublicKey>
+</UpdateTrustKey>

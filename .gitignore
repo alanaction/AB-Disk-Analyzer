@@ -84,3 +84,5 @@ $RECYCLE.BIN/
 /verify/**/*.png
 /tests/PortableFixture/verify-report.csv
 ABDiskAnalyzer.settings.json
+# Update signing tools - disposable test keys (NEVER production keys)
+tools/test-keys/

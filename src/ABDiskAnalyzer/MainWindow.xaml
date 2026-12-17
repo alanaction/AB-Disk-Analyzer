@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:controls="clr-namespace:ABDiskAnalyzer.Controls"
         xmlns:vm="clr-namespace:ABDiskAnalyzer.ViewModels"
-        Title="AB Disk Analyzer 1.1.0 — ABServers"
+        Title="AB Disk Analyzer — ABServers"
         Width="1280" Height="800"
         WindowState="Normal"
         Background="{DynamicResource Brush.AppBackground}"

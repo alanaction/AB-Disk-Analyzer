@@ -25,6 +25,10 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
 
+        // Version comes from the assembly's InformationalVersion attribute — the single
+        // source of truth (no hardcoded title version to drift on the next release).
+        Title = $"AB Disk Analyzer {Utilities.AppInfo.Version} — ABServers";
+
         RestoreWindowPlacement();
         Closing += OnClosing;
     }

@@ -7,6 +7,13 @@ public enum ThemeMode { Dark, Light, System }
 public enum HardLinkMode { CountAll, Deduplicate }
 
 /// <summary>
+/// Automatic update-check frequency. Serialized as a NUMBER in the portable settings
+/// file (System.Text.Json default for enums) — do not change the member order of
+/// persisted enums; add new members at the end only.
+/// </summary>
+public enum UpdateCheckFrequency { EveryLaunch, Every24Hours, Every7Days, Every30Days }
+
+/// <summary>
 /// Application settings. Serialized as JSON next to the executable (portable).
 /// If the directory is read-only the app runs with in-memory settings and notifies.
 /// </summary>
@@ -43,6 +50,28 @@ public sealed class AppSettings
     public bool ShowPercentageBars { get; set; } = true;
     public bool AlternatingRowColors { get; set; } = true;
     public TreemapColorMode TreemapColorMode { get; set; } = TreemapColorMode.ByFileType;
+
+    // ---- Updates (v1.2.0) ----
+    /// <summary>Automatic update checks: enabled by default. Never transmits identity data.</summary>
+    public bool CheckForUpdatesOnStartup { get; set; } = true;
+
+    /// <summary>Automatic check frequency (default: every 24 hours).</summary>
+    public UpdateCheckFrequency UpdateCheckFrequency { get; set; } = UpdateCheckFrequency.Every24Hours;
+
+    /// <summary>UTC timestamp of the last successful manifest check (never used to transmit anything).</summary>
+    public DateTime? LastSuccessfulUpdateCheckUtc { get; set; }
+
+    /// <summary>Version the user explicitly skipped (only that exact version is suppressed from auto-notifications).</summary>
+    public string? SkippedUpdateVersion { get; set; }
+
+    /// <summary>"Remind Me Later" suppression deadline (UTC). Past this time the notification is shown again.</summary>
+    public DateTime? RemindLaterUntilUtc { get; set; }
+
+    /// <summary>Latest version seen from the update server (display only; informational).</summary>
+    public string? LatestKnownVersion { get; set; }
+
+    /// <summary>Release-notes URL of the latest known version (validated trusted HTTPS before storage).</summary>
+    public string? LastReleaseNotesUrl { get; set; }
 
     // ---- Portability & privacy ----
     public bool RememberRecentLocations { get; set; } = true;
