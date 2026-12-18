@@ -7,6 +7,7 @@
 - Release-management toolchain (tools\): semantic version management (Update-Version.ps1), changelog management (Update-Changelog.ps1), candidate preparation with full test-suite gate and mandatory win-x64 publish (Prepare-Release.ps1), human-operated production signing (Sign-PreparedRelease.ps1), SFTP staging with unique temp names, remote size verification and no-clobber rename (Stage-Release.ps1), read-only status reporting (Get-ReleaseStatus.ps1), self-test harness (Test-ReleaseAutomation.ps1) and shared configuration (ReleaseConfiguration.ps1). Pending version state is tracked in tools\pending-release.json (committed; stays 1.2.0 until a human approves the next increment). See VERSIONING.md, RELEASE-AUTOMATION.md and DEPLOYMENT.md.
 
 ### Changed
+- Known issue recorded 2026-12-18 (v1.2.1 backlog): the shipped v1.2.0 About window does not display a Check for updates button; manual update checking is Settings > Updates > Check for updates now. The About button will be restored in the next cycle.
 - Update E2E channel gate hardened: test T46 added - the gate now also rejects structurally weak or malformed test-origin key material (update-system hardening; production trust key untouched).
 
 ### Fixed
@@ -17,11 +18,17 @@
 
 ### Removed
 
-## 1.2.0 — 2026-12-16
+## 1.2.0 — released 2026-12-18
+
+Official production release. Built from commit 7085a129382fe567cf5e9c735fa6caa880ba2919
+(development); annotated tag v1.2.0; GitHub Release
+https://github.com/alanaction/AB-Disk-Analyzer/releases/tag/v1.2.0; production download
+https://abservers.com/downloads/disk-analyzer/ABDiskAnalyzer-1.2.0.exe; update manifest
+https://abservers.com/updates/disk-analyzer/latest.json (+ latest.json.sig).
 
 ### Added
 - Automatic update checking when the application starts. Checking can be turned off, and the frequency is configurable: every launch, every 24 hours, every 7 days, or every 30 days. Update checks are anonymous — they transmit nothing beyond the anonymous request for update information; no computer name, username, file paths, scan results, disk information, hardware identifiers, installation identifiers or analytics are ever sent, and no credentials are required.
-- Manual update checking: Settings → Updates → Check for updates now, or the Check for updates button in the About window.
+- Manual update checking: Settings → Updates → Check for updates now. (Correction 2026-12-18: the shipped v1.2.0 About window does NOT display a Check for updates button; the Settings → Updates page is the supported manual-check path. The About button is recorded as a known issue for the next cycle.)
 - A dedicated update notification window showing the current version, the available version, the release date, the download size and the full list of changes. Nothing is ever installed without explicit confirmation.
 - Configurable update preferences: enable or disable automatic startup checking, choose the checking frequency, remind me later, skip a specific version, and reset skipped versions. All preferences are stored in the existing portable settings file beside the application — no registry entries, no AppData, no services.
 - Secure application update downloads over HTTPS, with a free-space check, announced and streaming size limits, live progress (bytes, speed, estimated time remaining) and cancellation.

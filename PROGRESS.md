@@ -1,6 +1,28 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**v1.2.0 OFFICIALLY RELEASED to production (2026-12-18, COMPLETE).** GitHub release
+finalization executed under explicit project-owner authorization: (1) development
+(a9d83c874833dba4d0bd15b4cc80413501e7f0d8) fast-forward-merged into main
+(01b3436… → a9d83c8…, normal non-force push; origin/main verified); (2) annotated tag
+v1.2.0 created DIRECTLY on the production build commit
+7085a129382fe567cf5e9c735fa6caa880ba2919 (tag object 946df71…, remote dereference
+verified; v1.1.0 tag untouched) and pushed; (3) GitHub Release "AB Disk Analyzer v1.2.0"
+published as official stable (non-prerelease) with exactly six assets — exe 66,135,098 B
+SHA-256 911A5207…05B2, zip 60,558,140 B 8DBFABD5…61B5, both .sha256 sidecars,
+latest.json 3,148 B 23713F04…89F8, latest.json.sig 512 B 2ADC0F03…C14C — all six
+downloaded back into an isolated directory and SHA-256-verified byte-identical to the
+human-signed candidates BEFORE publishing. Pre-publish integrity re-verified: the
+manifest signature verifies over the exact bytes with the embedded production PUBLIC trust
+key (tools\Test-UpdateManifest.ps1, exit 0); all five production URLs HTTP 200 with
+matching Content-Length. Release URL:
+https://github.com/alanaction/AB-Disk-Analyzer/releases/tag/v1.2.0. Known issue recorded
+for the next cycle: the shipped v1.2.0 About window does NOT display a Check for updates
+button (manual checking: Settings > Updates > Check for updates now) — CHANGELOG.md,
+ROADMAP.md and the GitHub release notes state the correct path; the candidate directory
+was NOT modified; pending-release.json remains 1.2.0; the proposed v1.2.1 backlog is
+recorded in ROADMAP.md (not started). The docs-only commit recording this finalization
+stays on development and is deliberately NOT merged to main during this task.
 **Release-automation toolchain implemented (2026-12-17).** The full release-management
 workflow is now automated and self-tested: tools\ReleaseConfiguration.ps1 (single source
 of app-specific release configuration), Update-Version.ps1 (semantic versioning: numeric
@@ -296,10 +318,11 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
 - [x] Directory Explorer folder deletion (user request 2026-12-16) — implemented as
       D-009 (see Completed above); PROJECT_SPECIFICATION.md Addendum 2 records the scope
       amendment
-- [ ] v1.2.0 production prerequisites: ~~production signing key pair~~ done (user,
-      2026-12-17) → ~~embed trust key~~ done (PUBLIC key committed) → publish signed
-      manifest pair to abservers.com → end-to-end client verification → release artifacts
-      + GitHub Release (all remaining steps need explicit user approval)
+- [x] v1.2.0 officially released 2026-12-18 (see Current phase): production deployment
+      verified over HTTPS (five URLs, HTTP 200, sizes match); GitHub Release published
+      (six assets, download-back SHA-256 verified); annotated tag v1.2.0 on build commit
+      7085a12; main fast-forwarded to a9d83c8; known issue (missing About-window
+      Check-for-updates button) recorded for v1.2.1 in ROADMAP.md
 - [ ] Post-1.1 roadmap candidates (ROADMAP.md) — none committed
 
 ## Release artifacts (Release\, 2026-12-16 — v1.1.0 + treemap crash hotfix + dark-menu legibility fix + Directory Explorer folder deletion + dark-theme bar-track fix + percent-bar column padding + dark-theme checkbox legibility + toolbar location-picker drop-down + treemap geometry fix + settings label spelling fix, local only)
@@ -314,40 +337,15 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
   manual single-file build crashes at startup)
 
 ## Next action
-**v1.2.0 release candidate at E:\ABServers\Deployment\DiskAnalyzer\1.2.0\: prepared
-2026-12-17/18 (commit 7085a12) via Prepare-Release.ps1 — 7 artifacts, all gates PASS:
-preflight (version 1.2.0 > authenticated production 1.1.0, trust key origin=prod
-fingerprint ffa87ea1…c40e6, changelog 10 entries), app suite 49/49, win-x64 publish
-(66,135,098 bytes, SHA-256 911A5207…05B2), PE x64 + embedded production trust key,
-smoke test, ZIP single unversioned entry byte-identical to the standalone exe (zip
-60,558,140 bytes, SHA-256 8DBFABD5…61B5), manifest contract OK. SIGNED by the human
-operator 2026-12-18 (SIGNING-RECEIPT.txt: keyOrigin=prod, SPKI SHA-256 ffa87ea1…c40e6,
-signature verification PASS) and successfully manually application-tested (user report
-2026-12-18). All four hashes re-verified unchanged 2026-12-18 against the receipt:
-exe 911A5207…05B2, zip 8DBFABD5…61B5, latest.json 23713f04…89F8, latest.json.sig
-2adc0f03…c14c.**
-**Staging automation corrections complete (harness 73/73 PASS — see Current phase
-above): the staging toolchain is READY for the first real v1.2.0 staging, which is a
-HUMAN step:**
-    powershell -NoProfile -ExecutionPolicy Bypass -File tools\Stage-Release.ps1 -Version 1.2.0
-(run from E:\Claude\AB-Disk-Analyzer; all other parameters are defaulted. The run creates
-the VALIDATE trigger only after every artifact transferred AND was independently verified;
-SFTP success proves TRANSFER only — the server-side validation outcome stays PENDING until
-a human verifies it.)
-**v1.2.0 update system + release-automation toolchain + final release-readiness
-corrections (public CHANGELOG notes, exact numeric executable-version comparison,
-staging failure recovery) complete on development; automation harness 73/73 PASS;
-C# suite 49/49 (T08 passed in the 2026-12-18 verification runs — environment-
-sensitive under some elevated sessions, never weakened); production PUBLIC
-trust key installed (2026-12-17); production baseline authenticated 1.1.0;
-pending version remains 1.2.0.**
-Remaining before a public release (all require explicit user approval): ~~human-operated
-signing of the prepared candidate~~ DONE 2026-12-18 → staging (Stage-Release.ps1 —
-command above) → publishing the signed manifest pair to abservers.com
-(RELEASE-PROCEDURE.md §4), end-to-end verify with a real client, then commit/merge per
-the normal workflow. Do not publish or upload the release anywhere; do not touch the
-production web server; do not merge to main. Note: 1.1.0 predates the update system —
-the first 1.2.0 installation must be obtained manually (DEPLOYMENT.md §4).
+**v1.2.0 is officially released (2026-12-18) — see Current phase above. No v1.2.0
+action remains.** The release candidate at E:\ABServers\Deployment\DiskAnalyzer\1.2.0\
+is SIGNED and remains immutable (do not modify, regenerate or delete; hashes recorded in
+Current phase and in the GitHub release notes). The proposed v1.2.1 backlog is recorded
+in ROADMAP.md and must NOT be started without a new explicit user request. Pending
+version state remains 1.2.0 (tools\pending-release.json); any future increment goes
+through tools\Update-Version.ps1 — never hand-edited. Note for support: 1.1.0 and earlier
+predate the update system, so the first 1.2.0 installation on any machine must be
+obtained manually (DEPLOYMENT.md §4); in-app updates work from 1.2.0 onward.
 
 ## Decision log
 See CLAUDE.md "Key architectural decisions" (D-001..D-009).
