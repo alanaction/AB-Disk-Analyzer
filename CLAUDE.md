@@ -136,17 +136,28 @@ map, VERSIONING.md for the versioning policy, DEPLOYMENT.md for the production t
 - Status: tools\Get-ReleaseStatus.ps1 — report rows verbatim; unknown is never success.
 - Central entry point: tools\Manage-Release.ps1 (interactive menu 01–16 + -Action <name>;
   guided 20-stage workflow with safe resume; approval gates refuse non-interactive
-  sessions; structured release-history.jsonl). Read-only production HTTPS verification:
+  sessions; structured release-history.jsonl). The guided workflow FAILS CLOSED: a
+  successful SFTP transfer proves transfer only, external-confirmation stages
+  (server-validation / rehearsal-request / rehearsal-confirm) record a de-duplicated
+  PENDING request and PAUSE the workflow with exit code 3 (halted-pending-external-
+  confirmation) — never Verified/Completed, and no upload/trigger is ever repeated
+  automatically because a result is pending; resume revalidates recorded identities
+  (pending version, source commit, production baseline, EXE/manifest/signature/ZIP
+  SHA-256) and dependency-aware drift invalidates every affected downstream stage
+  including earlier authorizations. Read-only production HTTPS verification:
   tools\Test-ProductionRelease.ps1 (size caps; signature verified before any field is
-  trusted; never executes downloads). See RELEASE-MANAGER-GUIDE.md; the server-status,
+  trusted; canonical portable-ZIP download URL contract; bounded ZIP decompression;
+  never executes downloads). See RELEASE-MANAGER-GUIDE.md; the server-status,
   ZIP-trust and website-metadata contracts are PROPOSED (not implemented) in
   SERVER-INTEGRATION-CONTRACT.md (Step 69B).
-- Self-test: tools\Test-ReleaseAutomation.ps1 (96 tests — V1–V10, C1–C5, P1–P6, SG1–SG7,
+- Self-test: tools\Test-ReleaseAutomation.ps1 (115 tests — V1–V10, C1–C5, P1–P6, SG1–SG7,
   EV1–EV7 executable-version comparison, S1–S36 staging incl. failure-recovery,
   fail-closed listing, trigger preservation and Windows OpenSSH client listing shapes
-  + final size-verification recovery routing, MG1–MG8 release manager, TP1–TP7
-  production HTTPS verification, Z1–Z5 ZIP staging, PR1–PR3 path/CWD compatibility,
-  G1–G2;
+  + final size-verification recovery routing, MG1–MG8 release manager, WF1–WF14
+  fail-closed guided workflow (pending external stages, dependency invalidation,
+  corrupt-state quarantine, strict verification), TP1–TP12 production HTTPS
+  verification + canonical ZIP URL contract, Z1–Z5 ZIP staging, PR1–PR3 path/CWD
+  compatibility, G1–G2;
   fixture repos + disposable in-memory signing keys + mocked sftp + offline
   file:/// mock production baseline). Run it after any change to the release tooling;
   record real results in TEST-RESULTS.md.

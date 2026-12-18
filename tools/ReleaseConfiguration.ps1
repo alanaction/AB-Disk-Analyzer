@@ -32,6 +32,11 @@ $ReleaseConfig = [ordered]@{
     ProductionManifestUrl   = 'https://abservers.com/updates/disk-analyzer/latest.json'
     ProductionSignatureUrl  = 'https://abservers.com/updates/disk-analyzer/latest.json.sig'
     DownloadUrlFormat       = 'https://abservers.com/downloads/disk-analyzer/{ExecutableBaseName}-{Version}.exe'
+    # Canonical portable ZIP download URL (named placeholders, same convention as above).
+    # This is the ONE definition of the ZIP URL shape; Test-ProductionRelease.ps1 and
+    # every other tool must derive ZIP URLs through Get-ReleaseDownloadUrl, never by
+    # substituting into the EXE template.
+    ZipDownloadUrlFormat    = 'https://abservers.com/downloads/disk-analyzer/{ExecutableBaseName}-{Version}-win-x64.zip'
     ReleaseNotesUrl          = 'https://abservers.com/tools/disk-analyzer/'
     TrustedHosts             = @('abservers.com')
 
@@ -92,6 +97,113 @@ function Get-ReleaseConfigValue {
     param([Parameter(Mandatory = $true)][string]$Key)
     if (-not $ReleaseConfig.Contains($Key)) { throw "Unknown release configuration key: $Key" }
     return $ReleaseConfig[$Key]
+}
+
+function Expand-DownloadUrlTemplate {
+    <#
+        Fills the NAMED placeholders ({ExecutableBaseName}, {Version}) of a download URL
+        template. This is the ONLY supported way to turn a configured URL template into a
+        concrete URL - templates use named placeholders, never positional {0} tokens.
+        Malformed versions fail closed (throw).
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Template,
+        [Parameter(Mandatory = $true)][string]$Version
+    )
+    if (-not (Test-ReleaseVersionFormat -Version $Version)) {
+        throw "cannot build a download URL for malformed version '$Version'."
+    }
+    if ($Template.Contains('{0}') -or $Template.Contains('{1}')) {
+        throw 'download URL templates must use named placeholders ({ExecutableBaseName}, {Version}), not positional tokens.'
+    }
+    return $Template.Replace('{ExecutableBaseName}', $ReleaseConfig.ExecutableBaseName).Replace('{Version}', $Version)
+}
+
+function Get-ReleaseDownloadUrl {
+    <#
+        Returns the canonical production download URL for an application artifact kind:
+          Exe -> $ReleaseConfig.DownloadUrlFormat    (ABDiskAnalyzer-<version>.exe)
+          Zip -> $ReleaseConfig.ZipDownloadUrlFormat (ABDiskAnalyzer-<version>-win-x64.zip)
+        Single shared source of the URL shapes; callers must never build these URLs
+        themselves.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Version,
+        [ValidateSet('Exe', 'Zip')][string]$Kind = 'Exe'
+    )
+    if ($Kind -eq 'Zip') {
+        return (Expand-DownloadUrlTemplate -Template $ReleaseConfig.ZipDownloadUrlFormat -Version $Version)
+    }
+    return (Expand-DownloadUrlTemplate -Template $ReleaseConfig.DownloadUrlFormat -Version $Version)
+}
+
+function Test-ApprovedDownloadUrl {
+    <#
+        Fail-closed guard for a production download URL (release-tooling Step 69A.1):
+          - must be an absolute https URL
+          - host must be one of the approved production hostnames (case-insensitive,
+            exact match - no subdomain wildcards)
+          - rejects explicit ports, userinfo (@), query strings (?) and fragments (#)
+          - when $ExpectedFileName is supplied, the URL path must end with exactly
+            '/<ExpectedFileName>' (exact filename; $ExpectedDirectory optionally
+            pins the exact directory as well)
+        Returns $true/$false; never throws on malformed input (malformed = $false).
+    #>
+    param(
+        [AllowEmptyString()][string]$Url,
+        [string[]]$TrustedHosts = $ReleaseConfig.TrustedHosts,
+        [string]$ExpectedFileName = '',
+        [string]$ExpectedDirectory = '',
+        [switch]$AllowFileScheme
+    )
+    if ([string]::IsNullOrWhiteSpace($Url)) { return $false }
+    $u = $null
+    try { $u = New-Object System.Uri($Url) } catch { return $false }
+    if ($null -eq $u -or -not $u.IsAbsoluteUri) { return $false }
+    if ($AllowFileScheme -and $u.Scheme -eq 'file') {
+        # SEAM-MODE acceptance only (the automated harness serves artifacts from
+        # file:/// URLs; no HTTP listener exists there). The network contract (https,
+        # trusted host, no port/userinfo/query/fragment) does not apply, but the
+        # exact path pins still do. Production callers never pass -AllowFileScheme.
+        if ($ExpectedFileName) {
+            $seg = $u.AbsolutePath.TrimEnd('/').Split('/')[-1]
+            if (-not $seg.Equals($ExpectedFileName, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+        }
+        return $true
+    }
+    if ($u.Scheme -ne 'https') { return $false }
+
+    # Host allow-list (exact, case-insensitive).
+    $hostOk = $false
+    foreach ($h in @($TrustedHosts)) {
+        if ($h -and $u.Host.Equals([string]$h, [System.StringComparison]::OrdinalIgnoreCase)) { $hostOk = $true; break }
+    }
+    if (-not $hostOk) { return $false }
+
+    # Structural enforcement on the raw string: the authority section must contain no
+    # '@' (userinfo) and no ':' (explicit port - any explicit port is unexpected).
+    $raw = $Url.Trim()
+    $schemeEnd = $raw.IndexOf('://', [System.StringComparison]::OrdinalIgnoreCase)
+    if ($schemeEnd -lt 0) { return $false }
+    $authority = $raw.Substring($schemeEnd + 3)
+    $qIndex = $authority.IndexOf('?')
+    if ($qIndex -ge 0) { $authority = $authority.Substring(0, $qIndex); return $false }
+    $hashIndex = $authority.IndexOf('#')
+    if ($hashIndex -ge 0) { return $false }
+    if ($authority.IndexOf('@') -ge 0) { return $false }
+    if ($authority.IndexOf(':') -ge 0) { return $false }
+    if ($u.Query) { return $false }
+    if ($u.Fragment) { return $false }
+
+    if ($ExpectedFileName) {
+        $seg = $u.AbsolutePath.TrimEnd('/').Split('/')[-1]
+        if (-not $seg.Equals($ExpectedFileName, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+        if ($ExpectedDirectory) {
+            $dir = ('/' + (($u.AbsolutePath.TrimEnd('/').Split('/') | Select-Object -SkipLast 1) -join '/'))
+            if (-not $dir.Equals($ExpectedDirectory.TrimEnd('/'), [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+        }
+    }
+    return $true
 }
 
 function ConvertTo-VersionSegments {

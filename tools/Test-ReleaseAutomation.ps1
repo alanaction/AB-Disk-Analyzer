@@ -180,14 +180,29 @@ function New-DisposableSigningFixture([string]$Name) {
 # Mocked production baseline: a manifest satisfying the FULL Test-UpdateManifest contract,
 # signed with the fixture private key, served over file:/// URLs through the tools'
 # -ProductionManifestUrl / -ProductionSignatureUrl seams. Deterministic and offline.
-function New-MockProductionBaseline([string]$Name, $SigningFixture, [string]$Version, [string]$DownloadUrl = '', [string]$NotesUrl = '') {
+function New-MockProductionBaseline([string]$Name, $SigningFixture, [string]$Version, [string]$DownloadUrl = '', [string]$NotesUrl = '', [string]$ZipUrl = '', [switch]$RealExe) {
     $dir = Join-Path $fixtureRoot ('baseline-' + $Name)
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     # Optional URL overrides let contract-row tests place the manifest URLs on a seam
     # trusted host (e.g. 127.0.0.1 with -TrustedHosts). Defaults are unchanged.
     $downloadUrl = if ($DownloadUrl) { $DownloadUrl } else { $ReleaseConfig.DownloadUrlFormat.Replace('{ExecutableBaseName}', $ReleaseConfig.ExecutableBaseName).Replace('{Version}', $Version) }
     $sha = [System.Security.Cryptography.SHA256]::Create()
-    try { $hashBytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Version)) } finally { $sha.Dispose() }
+    # Step 69A.1: -RealExe writes a deterministic real executable whose true SHA-256 and
+    # size become the manifest contract values, and switches downloadUrl to a file:/// seam
+    # so the full download + ZIP verification paths execute fully offline.
+    $exePath = ''; $exeUrl = ''; $fileSize = 1024
+    if ($RealExe) {
+        $exePath = Join-Path $dir ('{0}-{1}.exe' -f $ReleaseConfig.ExecutableBaseName, $Version)
+        $exeBytes = New-Object byte[] 4096
+        for ($i = 0; $i -lt 4096; $i++) { $exeBytes[$i] = [byte](($i * 37 + 11) % 256) }
+        [System.IO.File]::WriteAllBytes($exePath, $exeBytes)
+        $downloadUrl = 'file:///' + ($exePath -replace '\\', '/')
+        try { $hashBytes = $sha.ComputeHash($exeBytes) } finally { $sha.Dispose() }
+        $fileSize = $exeBytes.Length
+        $exeUrl = 'file:///' + ($exePath -replace '\\', '/')
+    } else {
+        try { $hashBytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Version)) } finally { $sha.Dispose() }
+    }
     $sb = New-Object System.Text.StringBuilder
     foreach ($b in $hashBytes) { [void]$sb.Append($b.ToString('x2')) }
     $manifest = [ordered]@{
@@ -197,10 +212,15 @@ function New-MockProductionBaseline([string]$Name, $SigningFixture, [string]$Ver
         downloadUrl     = $downloadUrl
         releaseNotesUrl = $(if ($NotesUrl) { $NotesUrl } else { $ReleaseConfig.ReleaseNotesUrl })
         sha256          = $sb.ToString()
-        fileSize        = 1024
+        fileSize        = $fileSize
         mandatory       = $false
         changelog       = @('mock production baseline entry')
     }
+    # Step 69A.1: an optional zipDownloadUrl field exercises the canonical portable ZIP
+    # verification path offline (the field is additive; older manifests without it are
+    # handled by Test-ProductionRelease falling back to the canonical template only
+    # outside seam mode).
+    if ($ZipUrl) { $manifest['zipDownloadUrl'] = $ZipUrl }
     $manifestPath = Join-Path $dir 'latest.json'
     Write-TextNoBom -Path $manifestPath -Text ($manifest | ConvertTo-Json -Depth 5)
     $bytes = [System.IO.File]::ReadAllBytes($manifestPath)
@@ -211,6 +231,7 @@ function New-MockProductionBaseline([string]$Name, $SigningFixture, [string]$Ver
         Dir = $dir; ManifestPath = $manifestPath; SignaturePath = $sigPath; Version = $Version
         ManifestUrl  = 'file:///' + ($manifestPath -replace '\\', '/')
         SignatureUrl = 'file:///' + ($sigPath -replace '\\', '/')
+        ExePath = $exePath; ExeUrl = $exeUrl; ZipUrl = $ZipUrl
     }
 }
 
@@ -2027,6 +2048,17 @@ Invoke-Test 'G2 status reports FAIL for tampered candidate' {
 function Get-ManagerFixtureArgs([string]$Name, [string]$Version = '1.2.0') {
     # Isolated environment for the interactive manager: fixture repo + workspace + pending state.
     $fx = New-FixtureRepo ($Name + '-fx') -Version $Version -PendingVersion $Version
+    # Step 69A.1: the readiness dashboard FAILS on a missing CHANGELOG.md and on a
+    # missing/mismatched production trust key, and readiness FAIL rows now BLOCK the
+    # guided workflow. Manager fixtures therefore provision BOTH so readiness carries
+    # zero FAIL rows and the workflow halts exactly where each test intends.
+    $changelog = "# Changelog`r`n`r`n## [Unreleased]`r`n`r`n- Automation fixture entry for release-tooling regression tests.`r`n"
+    Write-TextNoBom -Path (Join-Path $fx 'CHANGELOG.md') -Text $changelog
+    $srcTrustKey = Join-Path $PSScriptRoot '..\src\ABDiskAnalyzer\Resources\UpdateTrust\update-trust-key.xml'
+    if (-not (Test-Path -LiteralPath $srcTrustKey)) { throw ("Committed public trust key not found: {0}" -f $srcTrustKey) }
+    $dstTrustKey = Join-Path $fx 'src\ABDiskAnalyzer\Resources\UpdateTrust\update-trust-key.xml'
+    New-Item -ItemType Directory -Path (Split-Path -Parent $dstTrustKey) -Force | Out-Null
+    Copy-Item -LiteralPath $srcTrustKey -Destination $dstTrustKey -Force
     $ws = Join-Path $fixtureRoot ($Name + '-ws')
     New-Item -ItemType Directory -Path $ws -Force | Out-Null
     return [pscustomobject]@{
@@ -2171,10 +2203,331 @@ Invoke-Test 'MG8 guided workflow halts at the first failing stage and resumes sa
     return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
 }
 
+# ---------- guided workflow fail-closed behaviour tests (Step 69A.1 sections 1-3) ----------------
+# WF1-WF14 exercise the corrected guided workflow end-to-end: pending external
+# outcomes are never recorded as success (exit code 3 + PENDING history lines),
+# resume never repeats a completed upload or duplicates a request record,
+# dependency-aware invalidation cuts every downstream stage (including earlier
+# authorizations) when a recorded identity value drifts, corrupt state is
+# quarantined and the workflow restarts fresh, readiness FAIL rows block the
+# workflow, and post-publication verification runs strict and propagates its
+# exit code. Every fixture is isolated: file:/// seams or dead ports only -
+# nothing here contacts abservers.com.
+
+$script:CanonicalStageKeys = @(
+    'repo-version-validate', 'production-baseline', 'readiness', 'build', 'app-tests',
+    'automation-tests', 'manual-testing', 'prepare-candidate', 'verify-candidate',
+    'signing-authorize', 'sign', 'verify-signed', 'staging-authorize', 'stage',
+    'server-validation', 'rehearsal-request', 'rehearsal-confirm', 'approval-info',
+    'published-verification', 'github-release'
+)
+
+function Get-StagePrefix([int]$Count) {
+    return @($script:CanonicalStageKeys[0..($Count - 1)])
+}
+
+function Seed-WorkflowState([string]$Workspace, [string[]]$CompletedStages, [hashtable]$Fields = $null) {
+    $state = [ordered]@{
+        schemaVersion   = 1
+        pendingVersion  = '1.2.0'
+        completedStages = @($CompletedStages)
+        baselineVersion = ''
+        sourceCommit    = ''
+        exeSha256       = ''
+        manifestSha256  = ''
+        signatureSha256 = ''
+        zipSha256       = ''
+        updatedUtc      = ''
+    }
+    if ($Fields) { foreach ($k in $Fields.Keys) { $state[$k] = $Fields[$k] } }
+    New-Item -ItemType Directory -Path $Workspace -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $Workspace 'release-workflow-state.json'), ($state | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Read-HistoryLines([string]$Workspace) {
+    $p = Join-Path $Workspace 'release-history.jsonl'
+    $lines = @()
+    if (Test-Path -LiteralPath $p) {
+        foreach ($l in @([System.IO.File]::ReadAllLines($p) | Where-Object { $_.Trim() })) {
+            try { $lines += ($l | ConvertFrom-Json) } catch { }
+        }
+    }
+    return $lines
+}
+
+function Read-WorkflowStateCompleted([string]$Workspace) {
+    $p = Join-Path $Workspace 'release-workflow-state.json'
+    if (-not (Test-Path -LiteralPath $p)) { return @() }
+    try { return @(([System.IO.File]::ReadAllText($p) | ConvertFrom-Json).completedStages) } catch { return @() }
+}
+
+function Read-ValidationRequests([string]$Workspace) {
+    $dir = Join-Path $Workspace 'validation-requests'
+    $records = @()
+    if (Test-Path -LiteralPath $dir) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+            try { $records += (Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json) } catch { }
+        }
+    }
+    return $records
+}
+
+Invoke-Test 'WF1 pending server validation pauses the workflow and is never recorded as success' {
+    $f = Get-ManagerFixtureArgs 'wf1'
+    Seed-WorkflowState $f.Ws (Get-StagePrefix 14)
+    $r = Invoke-Tool 'Manage-Release.ps1' (@('-Action', 'guided') + $f.Args)
+    $problems = @()
+    if ($r.Exit -ne 3) { $problems += ("exit {0}; expected 3 (halted pending external confirmation)" -f $r.Exit) }
+    if ($r.Output -notmatch "Workflow PAUSED at stage 'server-validation'") { $problems += 'PAUSED message missing or names the wrong stage' }
+    if ($r.Output -notmatch 'INTEGRATION LIMITATION') { $problems += 'integration limitation was not reported explicitly' }
+    $hist = @(Read-HistoryLines $f.Ws)
+    if (@($hist | Where-Object { $_.result -eq 'Verified' }).Count -ne 0) { $problems += 'a pending external outcome was recorded as Verified' }
+    if (@($hist | Where-Object { $_.operation -eq 'guided-workflow' -and $_.result -eq 'Pending' }).Count -lt 1) { $problems += 'no Pending guided-workflow history line' }
+    $recs = @(Read-ValidationRequests $f.Ws)
+    if ($recs.Count -ne 1) { $problems += ("{0} validation request record(s); expected exactly 1" -f $recs.Count) }
+    elseif (([string]$recs[0].kind -ne 'server-validation') -or ([string]$recs[0].status -ne 'PENDING')) { $problems += 'request record kind/status incorrect' }
+    $got = @(Read-WorkflowStateCompleted $f.Ws)
+    if (($got -join ',') -ne ((Get-StagePrefix 14) -join ',')) { $problems += ("state completedStages = '{0}'" -f ($got -join ',')) }
+    if (@($got | Where-Object { $_ -eq 'server-validation' }).Count -ne 0) { $problems += 'server-validation was recorded as completed' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'exit 3; PENDING recorded honestly; no Verified history line; one PENDING request record; stage left uncompleted' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'WF2 pending rehearsal request pauses the workflow without recording success' {
+    $f = Get-ManagerFixtureArgs 'wf2'
+    Seed-WorkflowState $f.Ws (Get-StagePrefix 15)
+    $r = Invoke-Tool 'Manage-Release.ps1' (@('-Action', 'guided') + $f.Args)
+    $problems = @()
+    if ($r.Exit -ne 3) { $problems += ("exit {0}; expected 3 (halted pending external confirmation)" -f $r.Exit) }
+    if ($r.Output -notmatch "Workflow PAUSED at stage 'rehearsal-request'") { $problems += 'PAUSED message missing or names the wrong stage' }
+    $hist = @(Read-HistoryLines $f.Ws)
+    if (@($hist | Where-Object { $_.result -eq 'Verified' }).Count -ne 0) { $problems += 'a pending external outcome was recorded as Verified' }
+    $recs = @(Read-ValidationRequests $f.Ws)
+    if ($recs.Count -ne 1) { $problems += ("{0} request record(s); expected exactly 1" -f $recs.Count) }
+    elseif ([string]$recs[0].kind -ne 'rehearsal-request') { $problems += ("record kind is '{0}'" -f $recs[0].kind) }
+    $got = @(Read-WorkflowStateCompleted $f.Ws)
+    if (($got -join ',') -ne ((Get-StagePrefix 15) -join ',')) { $problems += ("state completedStages = '{0}'" -f ($got -join ',')) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'exit 3; rehearsal request recorded PENDING only; no upload or trigger repeated' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'WF3 resume never repeats a completed staging upload' {
+    $f = Get-ManagerFixtureArgs 'wf3'
+    Seed-WorkflowState $f.Ws (Get-StagePrefix 14)
+    $r = Invoke-Tool 'Manage-Release.ps1' (@('-Action', 'guided') + $f.Args)
+    $problems = @()
+    if ($r.Exit -ne 3) { $problems += ("exit {0}; expected 3" -f $r.Exit) }
+    if ($r.Output -notmatch '\[done\]\s+SFTP staging upload') { $problems += 'completed staging upload was not revalidated as [done]' }
+    $hist = @(Read-HistoryLines $f.Ws)
+    if (@($hist | Where-Object { $_.operation -eq 'stage' }).Count -ne 0) { $problems += 'a stage history line was written for an upload that did not run' }
+    if (@($hist | Where-Object { $_.operation -eq 'guided-workflow-stage' }).Count -ne 0) { $problems += 'a stage-verified history line was written for skipped stages' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'completed upload revalidated as [done]; Stage-Release.ps1 never invoked on resume' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'WF4 repeated server validation requests are de-duplicated' {
+    $f = Get-ManagerFixtureArgs 'wf4'
+    Invoke-Tool 'Manage-Release.ps1' (@('-Action', 'request-validation') + $f.Args) | Out-Null
+    $r2 = Invoke-Tool 'Manage-Release.ps1' (@('-Action', 'request-validation') + $f.Args)
+    $problems = @()
+    $recs = @(Read-ValidationRequests $f.Ws)
+    if ($recs.Count -ne 1) { $problems += ("{0} request record(s); expected exactly 1" -f $recs.Count) }
+    if ($r2.Output -notmatch 'An identical PENDING request already exists') { $problems += 'second request did not report the existing PENDING record' }
+    $hist = @(Read-HistoryLines $f.Ws)
+    if (@($hist | Where-Object { $_.operation -eq 'request-validation' -and $_.result -eq 'Pending' }).Count -ne 2) { $problems += 'expected two Pending history lines (creation + reuse)' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'one PENDING record after two requests; reuse reported honestly' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'WF5 changed executable identity invalidates every stage from build onward' {
+    $f = Get-ManagerFixtureArgs 'wf5'
+    Seed-WorkflowState $f.Ws (Get-StagePrefix 12) @{ exeSha256 = ('a' * 64) }
+    $r = Invoke-Tool 'Manage-Release.ps1' (@('-Action', 'guided') + $f.Args)
+    $problems = @()
+    if ($r.Output -notmatch 'Recorded EXE SHA-256 no longer matches') { $problems += 'EXE drift warning missing' }
+    if ($r.Output -notmatch "invalidated from stage 'build'") { $problems += 'invalidation did not name the build stage' }
+    if ($r.Output -notmatch "Workflow stopped at stage 'build'") { $problems += 'workflow did not halt at build' }
+    if ($r.Exit -eq 0) { $problems += 'exit was 0; the fixture repo has no solution so build must halt' }
+    $got = @(Read-WorkflowStateCompleted $f.Ws)
+    if (($got -join ',') -ne ((Get-StagePrefix 3) -join ',')) { $problems += ("state completedStages = '{0}'" -f ($got -join ',')) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'recorded EXE hash drift cut every downstream stage including earlier authorizations' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'WF6 changed manifest identity invalidates stages from prepare-candidate onward' {
+    $f = Get-ManagerFixtureArgs 'wf6'
+    Seed-WorkflowState $f.Ws (Get-StagePrefix 10) @{ manifestSha256 = ('b' * 64) }
+    $r = Invoke-Tool 'Manage-Release.ps1' (@('-Action', 'guided') + $f.Args)
+    $problems = @()
+    if ($r.Output -notmatch 'Recorded manifest SHA-256 no longer matches') { $problems += 'manifest drift warning missing' }
+    if ($r.Output -notmatch "invalidated from stage 'prepare-candidate'") { $problems += 'invalidation did not name prepare-candidate' }
+    if ($r.Output -notmatch "Workflow stopped at stage 'prepare-candidate'") { $problems += 'workflow did not halt at prepare-candidate' }
+    if ($r.Exit -eq 0) { $problems += 'exit was 0; the gate must refuse under redirected stdin' }
+    $got = @(Read-WorkflowStateCompleted $f.Ws)
+    if (($got -join ',') -ne ((Get-StagePrefix 7) -join ',')) { $problems += ("state completedStages = '{0}'" -f ($got -join ',')) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'recorded manifest hash drift cut prepare-candidate and everything downstream' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'WF7 changed ZIP identity invalidates stages from staging-authorize onward' {
+    $f = Get-ManagerFixtureArgs 'wf7'
+    Seed-WorkflowState $f.Ws (Get-StagePrefix 14) @{ zipSha256 = ('c' * 64) }
+    $r = Invoke-Tool 'Manage-Release.ps1' (@('-Action', 'guided') + $f.Args)
+    $problems = @()
+    if ($r.Output -notmatch 'Recorded ZIP SHA-256 no longer matches') { $problems += 'ZIP drift warning missing' }
+    if ($r.Output -notmatch "invalidated from stage 'staging-authorize'") { $problems += 'invalidation did not name staging-authorize' }
+    if ($r.Output -notmatch "Workflow stopped at stage 'staging-authorize'") { $problems += 'workflow did not halt at staging-authorize' }
+    if ($r.Exit -eq 0) { $problems += 'exit was 0; the gate must refuse under redirected stdin' }
+    $got = @(Read-WorkflowStateCompleted $f.Ws)
+    if (($got -join ',') -ne ((Get-StagePrefix 12) -join ',')) { $problems += ("state completedStages = '{0}'" -f ($got -join ',')) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'recorded ZIP hash drift cut staging-authorize and everything downstream' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'WF8 changed signature identity invalidates stages from verify-signed onward' {
+    $f = Get-ManagerFixtureArgs 'wf8'
+    Seed-WorkflowState $f.Ws (Get-StagePrefix 14) @{ signatureSha256 = ('d' * 64) }
+    $r = Invoke-Tool 'Manage-Release.ps1' (@('-Action', 'guided') + $f.Args)
+    $problems = @()
+    if ($r.Output -notmatch 'Recorded signature SHA-256 no longer matches') { $problems += 'signature drift warning missing' }
+    if ($r.Output -notmatch "invalidated from stage 'verify-signed'") { $problems += 'invalidation did not name verify-signed' }
+    if ($r.Output -notmatch "Workflow stopped at stage 'verify-signed'") { $problems += 'workflow did not halt at verify-signed' }
+    if ($r.Exit -eq 0) { $problems += 'exit was 0; the missing candidate must fail verification' }
+    $got = @(Read-WorkflowStateCompleted $f.Ws)
+    if (($got -join ',') -ne ((Get-StagePrefix 11) -join ',')) { $problems += ("state completedStages = '{0}'" -f ($got -join ',')) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'recorded signature hash drift cut verify-signed and everything downstream' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'WF9 changed source commit invalidates stages from build onward' {
+    $f = Get-ManagerFixtureArgs 'wf9'
+    # The fixture repo has no .git, so the current HEAD is unavailable and any
+    # non-empty recorded source commit drifts - exactly the fail-closed intent.
+    Seed-WorkflowState $f.Ws (Get-StagePrefix 5) @{ sourceCommit = ('e' * 40) }
+    $r = Invoke-Tool 'Manage-Release.ps1' (@('-Action', 'guided') + $f.Args)
+    $problems = @()
+    if ($r.Output -notmatch 'Recorded source commit differs') { $problems += 'source-commit drift warning missing' }
+    if ($r.Output -notmatch "invalidated from stage 'build'") { $problems += 'invalidation did not name the build stage' }
+    if ($r.Output -notmatch "Workflow stopped at stage 'build'") { $problems += 'workflow did not halt at build' }
+    $got = @(Read-WorkflowStateCompleted $f.Ws)
+    if (($got -join ',') -ne ((Get-StagePrefix 3) -join ',')) { $problems += ("state completedStages = '{0}'" -f ($got -join ',')) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'unverifiable recorded HEAD cut build and everything downstream' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'WF10 changed production baseline invalidates stages from production-baseline onward' {
+    $f = Get-ManagerFixtureArgs 'wf10'
+    $signing = New-DisposableSigningFixture 'wf10-keys'
+    # The baseline manifest's downloadUrl field must SATISFY the trusted-hosts field
+    # contract (Get-AuthenticatedProductionManifest validates it with the default
+    # TrustedHosts); the URL is only validated, never fetched. The default canonical
+    # abservers.com template value does that; a dead-port URL would fail field
+    # validation and mask the baseline-version drift this test targets.
+    $baseline = New-MockProductionBaseline 'wf10' $signing '1.2.0'
+    Seed-WorkflowState $f.Ws (Get-StagePrefix 5) @{ baselineVersion = '9.9.9' }
+    $common = @('-Action', 'guided') + $f.Args + @('-ProductionManifestUrl', $baseline.ManifestUrl, '-ProductionSignatureUrl', $baseline.SignatureUrl, '-TrustKeyPath', $signing.TrustKeyPath)
+    $r = Invoke-Tool 'Manage-Release.ps1' $common
+    $problems = @()
+    if ($r.Output -notmatch 'Recorded production baseline differs') { $problems += 'baseline drift warning missing' }
+    if ($r.Output -notmatch "invalidated from stage 'production-baseline'") { $problems += 'invalidation did not name production-baseline' }
+    if ($r.Output -notmatch "Workflow stopped at stage 'build'") { $problems += 'workflow did not halt at build' }
+    if ($r.Exit -eq 0) { $problems += 'exit was 0; the fixture repo has no solution so build must halt' }
+    $got = @(Read-WorkflowStateCompleted $f.Ws)
+    if (($got -join ',') -ne ((Get-StagePrefix 3) -join ',')) { $problems += ("state completedStages = '{0}'" -f ($got -join ',')) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'recorded baseline 9.9.9 vs authenticated 1.2.0 cut production-baseline and everything downstream' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'WF11 corrupt workflow state is quarantined and the workflow restarts fresh' {
+    $f = Get-ManagerFixtureArgs 'wf11'
+    New-Item -ItemType Directory -Path $f.Ws -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $f.Ws 'release-workflow-state.json'), '{ this is not valid json ]]]', (New-Object System.Text.UTF8Encoding($false)))
+    $r = Invoke-Tool 'Manage-Release.ps1' (@('-Action', 'guided') + $f.Args)
+    $problems = @()
+    if ($r.Output -notmatch 'corrupt or unreadable') { $problems += 'corrupt-state warning missing' }
+    if (-not (Test-Path -LiteralPath (Join-Path $f.Ws 'release-workflow-state.json.corrupt'))) { $problems += 'corrupt state was not quarantined for forensics' }
+    if ($r.Output -notmatch "Workflow stopped at stage 'build'") { $problems += 'fresh workflow did not halt at build' }
+    if ($r.Exit -eq 0) { $problems += 'exit was 0; the fixture repo has no solution so build must halt' }
+    $got = @(Read-WorkflowStateCompleted $f.Ws)
+    if (($got -join ',') -ne ((Get-StagePrefix 3) -join ',')) { $problems += ("state completedStages = '{0}'" -f ($got -join ',')) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'corrupt state quarantined as .corrupt; fresh workflow started; nothing trusted from the corrupt file' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'WF12 readiness FAIL rows block the workflow and standalone readiness exits non-zero' {
+    # Bare fixture (no CHANGELOG, no embedded trust key): the readiness dashboard
+    # must FAIL and the guided workflow must halt at readiness rather than proceed.
+    $fx = New-FixtureRepo 'wf12-fx' -Version '1.2.0' -PendingVersion '1.2.0'
+    $ws = Join-Path $fixtureRoot 'wf12-ws'
+    New-Item -ItemType Directory -Path $ws -Force | Out-Null
+    $baseArgs = @('-ProjectRoot', $fx, '-Workspace', $ws, '-PendingStatePath', (Join-Path $fx 'tools\pending-release.json'),
+        '-ProductionManifestUrl', 'https://127.0.0.1:9/latest.json', '-ProductionSignatureUrl', 'https://127.0.0.1:9/latest.json.sig')
+    # The guided run additionally needs an AUTHENTICATED production baseline so the
+    # workflow reaches the readiness stage (with dead-port seams the earlier
+    # production-baseline stage would legitimately halt first and mask readiness).
+    # Build the guided argument list separately: PS 5.1 REFUSES duplicate scalar
+    # parameters, so the seam URLs must REPLACE the dead-port ones, not append.
+    $signing = New-DisposableSigningFixture 'wf12-keys'
+    $baseline = New-MockProductionBaseline 'wf12' $signing '1.2.0'
+    $guidedArgs = @('-ProjectRoot', $fx, '-Workspace', $ws, '-PendingStatePath', (Join-Path $fx 'tools\pending-release.json'),
+        '-ProductionManifestUrl', $baseline.ManifestUrl, '-ProductionSignatureUrl', $baseline.SignatureUrl, '-TrustKeyPath', $signing.TrustKeyPath)
+    $problems = @()
+    $r1 = Invoke-Tool 'Manage-Release.ps1' (@('-Action', 'readiness') + $baseArgs)
+    if ($r1.Exit -eq 0) { $problems += 'standalone readiness exited 0 despite FAIL rows' }
+    if ($r1.Output -notmatch 'FAIL\s+Changelog') { $problems += 'missing FAIL Changelog row' }
+    if ($r1.Output -notmatch 'FAIL\s+Production trust key') { $problems += 'missing FAIL Production trust key row' }
+    $r2 = Invoke-Tool 'Manage-Release.ps1' (@('-Action', 'guided') + $guidedArgs)
+    if ($r2.Output -notmatch "Workflow stopped at stage 'readiness'") { $problems += 'guided workflow did not halt at readiness' }
+    if ($r2.Exit -eq 0) { $problems += 'guided run exited 0 despite readiness FAIL rows' }
+    $got = @(Read-WorkflowStateCompleted $ws)
+    if (($got -join ',') -ne ((Get-StagePrefix 2) -join ',')) { $problems += ("state completedStages = '{0}'" -f ($got -join ',')) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'readiness FAIL rows block both the standalone action (exit non-zero) and the guided workflow (halt at readiness)' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'WF13 verify-published resolves the target version and matches a strict production baseline' {
+    $f = Get-ManagerFixtureArgs 'wf13'
+    $signing = New-DisposableSigningFixture 'wf13-keys'
+    $baseline = New-MockProductionBaseline 'wf13' $signing '1.2.0' -RealExe
+    # The verify-published child resolves its trust key via -ProjectRoot, so the
+    # fixture repo's embedded trust anchor must BE the disposable fixture key for
+    # the offline baseline to authenticate.
+    Copy-Item -LiteralPath $signing.TrustKeyPath -Destination (Join-Path $f.Fx 'src\ABDiskAnalyzer\Resources\UpdateTrust\update-trust-key.xml') -Force
+    $r = Invoke-Tool 'Manage-Release.ps1' (@('-Action', 'verify-published') + $f.Args + @('-ProductionManifestUrl', $baseline.ManifestUrl, '-ProductionSignatureUrl', $baseline.SignatureUrl))
+    $problems = @()
+    if ($r.Output -notmatch 'PASS\s+Expected version match') { $problems += 'missing PASS expected-version row' }
+    if ($r.Output -match 'FAIL\s+Expected version match') { $problems += 'expected-version row FAILed for a matching version' }
+    $hist = @(Read-HistoryLines $f.Ws)
+    $vp = @($hist | Where-Object { $_.operation -eq 'verify-published' })
+    if ($vp.Count -ne 1) { $problems += ("{0} verify-published history line(s); expected 1" -f $vp.Count) }
+    elseif ([string]$vp[0].detail -notmatch 'expected 1\.2\.0') { $problems += ("history detail = '{0}'" -f $vp[0].detail) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'target version resolved without -Version; matching baseline PASSes the strict expected-version gate; history records the expectation' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'WF14 strict verification refuses an older production version as success' {
+    $f = Get-ManagerFixtureArgs 'wf14' -Version '1.2.1'
+    $signing = New-DisposableSigningFixture 'wf14-keys'
+    $baseline = New-MockProductionBaseline 'wf14' $signing '1.2.0' -RealExe
+    Copy-Item -LiteralPath $signing.TrustKeyPath -Destination (Join-Path $f.Fx 'src\ABDiskAnalyzer\Resources\UpdateTrust\update-trust-key.xml') -Force
+    $r = Invoke-Tool 'Manage-Release.ps1' (@('-Action', 'verify-published') + $f.Args + @('-ProductionManifestUrl', $baseline.ManifestUrl, '-ProductionSignatureUrl', $baseline.SignatureUrl))
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0; an older production version must never pass strict verification' }
+    if ($r.Output -notmatch 'FAIL\s+Expected version match') { $problems += 'missing FAIL expected-version row (strict escalation)' }
+    $hist = @(Read-HistoryLines $f.Ws)
+    $vp = @($hist | Where-Object { $_.operation -eq 'verify-published' })
+    if ($vp.Count -ne 1) { $problems += ("{0} verify-published history line(s); expected 1" -f $vp.Count) }
+    elseif ([string]$vp[0].detail -notmatch 'expected 1\.2\.1') { $problems += ("history detail = '{0}'" -f $vp[0].detail) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'production 1.2.0 vs intended 1.2.1 escalated to FAIL under strict mode; exit non-zero; history records the expectation' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
 # ---------- production verification tests (Test-ProductionRelease.ps1) ------------------------------------------------
 # TP1-TP7 verify the read-only production verifier against dead endpoints and fixture
-# baselines. Nothing here contacts abservers.com: every URL is either a closed local port
-# or a file:/// fixture path. TLS verification is never disabled by these tests.
+# baselines; TP8-TP12 (defined after the New-TestZip helper below) cover the canonical
+# portable ZIP URL contract and bounded ZIP verification. Nothing here contacts
+# abservers.com: every URL is either a closed local port or a file:/// fixture path.
+# TLS verification is never disabled by these tests.
 
 Invoke-Test 'TP1 production verification fails closed on unreachable transport' {
     $r = Invoke-Tool 'Test-ProductionRelease.ps1' @('-ManifestUrl', 'https://127.0.0.1:9/latest.json', '-SignatureUrl', 'https://127.0.0.1:9/latest.json.sig', '-TimeoutSec', '5')
@@ -2186,7 +2539,10 @@ Invoke-Test 'TP1 production verification fails closed on unreachable transport' 
 
 Invoke-Test 'TP2 production verification refuses a non-HTTPS download URL (fail closed)' {
     $signing = New-DisposableSigningFixture 'tp2-keys'
-    $baseline = New-MockProductionBaseline 'tp2' $signing '1.2.0' -DownloadUrl 'file:///E:/abda-nonexistent-exe.exe'
+    # Step 69A.1: seam mode now accepts file:/// download URLs, so TP2 uses a plain
+    # http:// URL instead - http is rejected unconditionally by the URL contract and
+    # preserves the test's fail-closed intent (a non-HTTPS manifest field is never trusted).
+    $baseline = New-MockProductionBaseline 'tp2' $signing '1.2.0' -DownloadUrl 'http://127.0.0.1:9/ABDiskAnalyzer-1.2.0.exe'
     $r = Invoke-Tool 'Test-ProductionRelease.ps1' @('-ManifestUrl', $baseline.ManifestUrl, '-SignatureUrl', $baseline.SignatureUrl, '-TrustKeyPath', $signing.TrustKeyPath, '-TimeoutSec', '5')
     if (($r.Exit -ne 0) -and ($r.Output -match 'authentication failed - no manifest field is trusted')) {
         return @{ Status = 'PASS'; Detail = 'non-HTTPS downloadUrl rejected by the contract check; no field trusted' }
@@ -2281,6 +2637,91 @@ function New-TestZip([string]$Path, [object[]]$Entries) {
             }
         } finally { $zip.Dispose() }
     } finally { $fs.Dispose() }
+}
+
+# ---------- production ZIP verification tests (Test-ProductionRelease.ps1, Step 69A.1) --------
+# TP8-TP12 cover the canonical portable ZIP URL contract and the bounded ZIP verification
+# path. TP8/TP9 exercise the shared URL builders in-process; TP10-TP12 run the child tool
+# against file:/// fixtures only - never a network endpoint, never production.
+
+Invoke-Test 'TP8 canonical portable ZIP download URL matches the approved template exactly' {
+    $problems = @()
+    $zip = Get-ReleaseDownloadUrl -Version '1.2.1' -Kind Zip
+    if ($zip -cne 'https://abservers.com/downloads/disk-analyzer/ABDiskAnalyzer-1.2.1-win-x64.zip') { $problems += ("Zip URL = '{0}'" -f $zip) }
+    $exe = Get-ReleaseDownloadUrl -Version '1.2.1'
+    if ($exe -cne 'https://abservers.com/downloads/disk-analyzer/ABDiskAnalyzer-1.2.1.exe') { $problems += ("Exe URL = '{0}'" -f $exe) }
+    $threw = $false
+    try { Get-ReleaseDownloadUrl -Version '1.x' -Kind Zip | Out-Null } catch { $threw = $true }
+    if (-not $threw) { $problems += 'malformed version did not fail closed' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'canonical EXE and ZIP URL shapes derive from the single configuration template; malformed versions throw' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'TP9 download URL contract rejects every non-approved URL shape (fail closed)' {
+    $problems = @()
+    $pin = 'ABDiskAnalyzer-1.2.1-win-x64.zip'
+    $good = 'https://abservers.com/downloads/disk-analyzer/ABDiskAnalyzer-1.2.1-win-x64.zip'
+    if (-not (Test-ApprovedDownloadUrl -Url $good -ExpectedFileName $pin)) { $problems += 'approved https URL rejected' }
+    if (Test-ApprovedDownloadUrl -Url 'file:///C:/fixture/ABDiskAnalyzer-1.2.1-win-x64.zip' -ExpectedFileName $pin) { $problems += 'file:/// accepted without -AllowFileScheme' }
+    if (-not (Test-ApprovedDownloadUrl -Url 'file:///C:/fixture/ABDiskAnalyzer-1.2.1-win-x64.zip' -ExpectedFileName $pin -AllowFileScheme)) { $problems += 'file:/// + exact filename pin rejected with -AllowFileScheme' }
+    if (Test-ApprovedDownloadUrl -Url 'file:///C:/fixture/other.exe' -ExpectedFileName $pin -AllowFileScheme) { $problems += 'wrong filename accepted with -AllowFileScheme' }
+    if (Test-ApprovedDownloadUrl -Url 'http://abservers.com/downloads/disk-analyzer/ABDiskAnalyzer-1.2.1.exe') { $problems += 'http accepted' }
+    if (Test-ApprovedDownloadUrl -Url 'https://evil.example.com/downloads/disk-analyzer/ABDiskAnalyzer-1.2.1.exe') { $problems += 'untrusted host accepted' }
+    if (Test-ApprovedDownloadUrl -Url 'https://sub.abservers.com/downloads/disk-analyzer/ABDiskAnalyzer-1.2.1.exe') { $problems += 'subdomain accepted (exact-match policy)' }
+    if (Test-ApprovedDownloadUrl -Url 'https://abservers.com/downloads/disk-analyzer/ABDiskAnalyzer-1.2.1.exe?x=1') { $problems += 'query string accepted' }
+    if (Test-ApprovedDownloadUrl -Url 'https://abservers.com:443/downloads/disk-analyzer/ABDiskAnalyzer-1.2.1.exe') { $problems += 'explicit port accepted' }
+    if (Test-ApprovedDownloadUrl -Url 'https://user@abservers.com/downloads/disk-analyzer/ABDiskAnalyzer-1.2.1.exe') { $problems += 'userinfo accepted' }
+    if (Test-ApprovedDownloadUrl -Url 'https://abservers.com/downloads/disk-analyzer/ABDiskAnalyzer-1.2.1.exe#frag') { $problems += 'fragment accepted' }
+    if (Test-ApprovedDownloadUrl -Url '') { $problems += 'empty URL accepted' }
+    if (Test-ApprovedDownloadUrl -Url 'https://abservers.com/downloads/disk-analyzer/ABDiskAnalyzer-9.9.9.exe' -ExpectedFileName $pin) { $problems += 'wrong filename pin accepted' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'https + approved host + exact filename pin required; file scheme only with the explicit seam switch; every other shape rejected' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'TP10 production ZIP verification enforces the decompression limit' {
+    $signing = New-DisposableSigningFixture 'tp10-keys'
+    $zipPath = Join-Path (Join-Path $fixtureRoot 'baseline-tp10') 'ABDiskAnalyzer-1.2.0-win-x64.zip'
+    $baseline = New-MockProductionBaseline 'tp10' $signing '1.2.0' -RealExe -ZipUrl ('file:///' + ($zipPath -replace '\\', '/'))
+    New-TestZip -Path $zipPath -Entries @([pscustomobject]@{ Name = 'ABDiskAnalyzer.exe'; Bytes = [System.IO.File]::ReadAllBytes($baseline.ExePath) })
+    $r = Invoke-Tool 'Test-ProductionRelease.ps1' @('-ManifestUrl', $baseline.ManifestUrl, '-SignatureUrl', $baseline.SignatureUrl, '-TrustKeyPath', $signing.TrustKeyPath, '-CandidateDir', (Join-Path $fixtureRoot 'tp10-absent'), '-MaxEntryBytes', '64', '-TimeoutSec', '5')
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0 despite the decompression-limit breach' }
+    if ($r.Output -notmatch 'FAIL\s+ZIP decompression limit') { $problems += 'missing FAIL ZIP decompression limit row' }
+    if ($r.Output -notmatch 'FAIL\s+Portable ZIP verification') { $problems += 'missing FAIL Portable ZIP verification row' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'the 4096-byte entry exceeds the 64-byte cap; streaming verification fails closed' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'TP11 production ZIP verification rejects an embedded exe that differs from the authenticated standalone' {
+    $signing = New-DisposableSigningFixture 'tp11-keys'
+    $zipPath = Join-Path (Join-Path $fixtureRoot 'baseline-tp11') 'ABDiskAnalyzer-1.2.0-win-x64.zip'
+    $baseline = New-MockProductionBaseline 'tp11' $signing '1.2.0' -RealExe -ZipUrl ('file:///' + ($zipPath -replace '\\', '/'))
+    $wrongBytes = New-Object byte[] 100
+    for ($i = 0; $i -lt 100; $i++) { $wrongBytes[$i] = [byte]($i % 251) }
+    New-TestZip -Path $zipPath -Entries @([pscustomobject]@{ Name = 'ABDiskAnalyzer.exe'; Bytes = $wrongBytes })
+    $r = Invoke-Tool 'Test-ProductionRelease.ps1' @('-ManifestUrl', $baseline.ManifestUrl, '-SignatureUrl', $baseline.SignatureUrl, '-TrustKeyPath', $signing.TrustKeyPath, '-CandidateDir', (Join-Path $fixtureRoot 'tp11-absent'), '-TimeoutSec', '5')
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0 despite the embedded-exe mismatch' }
+    if ($r.Output -notmatch 'FAIL\s+ZIP embedded exe size') { $problems += 'missing FAIL ZIP embedded exe size row' }
+    if ($r.Output -notmatch 'FAIL\s+ZIP embedded exe identity') { $problems += 'missing FAIL ZIP embedded exe identity row' }
+    if ($r.Output -notmatch 'PASS\s+ZIP structure \(single unversioned entry\)') { $problems += 'structure row should still PASS (the entry name is correct)' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'the 100-byte wrong embedded exe is rejected on size and identity; the structure row stays PASS' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'TP12 production ZIP verification accepts a correctly formed portable ZIP (positive control)' {
+    $signing = New-DisposableSigningFixture 'tp12-keys'
+    $zipPath = Join-Path (Join-Path $fixtureRoot 'baseline-tp12') 'ABDiskAnalyzer-1.2.0-win-x64.zip'
+    $baseline = New-MockProductionBaseline 'tp12' $signing '1.2.0' -RealExe -ZipUrl ('file:///' + ($zipPath -replace '\\', '/'))
+    New-TestZip -Path $zipPath -Entries @([pscustomobject]@{ Name = 'ABDiskAnalyzer.exe'; Bytes = [System.IO.File]::ReadAllBytes($baseline.ExePath) })
+    $r = Invoke-Tool 'Test-ProductionRelease.ps1' @('-ManifestUrl', $baseline.ManifestUrl, '-SignatureUrl', $baseline.SignatureUrl, '-TrustKeyPath', $signing.TrustKeyPath, '-CandidateDir', (Join-Path $fixtureRoot 'tp12-absent'), '-TimeoutSec', '5')
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("exit {0}; tail: {1}" -f $r.Exit, (@($r.Output -split "`r`n" | Where-Object { $_.Trim() } | Select-Object -Last 1))) }
+    foreach ($row in @('ZIP structure \(single unversioned entry\)', 'ZIP decompression limit', 'ZIP embedded exe size', 'ZIP embedded exe identity')) {
+        if ($r.Output -notmatch ("PASS\s+" + $row)) { $problems += ("missing PASS row: {0}" -f $row) }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'correct ZIP fully verified offline: structure, decompression limit, embedded exe size and identity all PASS; exit 0' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
 }
 
 Invoke-Test 'Z1 staging with -IncludeZip uploads four verified finals and creates VALIDATE' {

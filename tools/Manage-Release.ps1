@@ -35,6 +35,16 @@
 
 .NOTES
     Windows PowerShell 5.1 / ISE compatible. No module dependencies.
+
+    EXIT CODES (-Action mode):
+      0  success (for readiness: zero FAIL rows)
+      1  failure (a stage/action failed; workflow state saved for resume)
+      2  unknown action name
+      3  halted-pending-external-confirmation: the guided workflow paused at a
+         stage whose outcome can only be confirmed outside Windows in this
+         phase (server validation / rehearsal). PENDING is never success;
+         re-running resumes from the unresolved stage without repeating any
+         upload or trigger.
 #>
 [CmdletBinding()]
 param(
@@ -131,12 +141,15 @@ function Invoke-ChildTool([string]$ScriptName, [string[]]$ToolArgs) {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        # Capture the child's stdout so it can NEVER pollute this function's
-        # return value (callers compare the result against 0); echo it to the
-        # host so the operator still sees everything the child printed.
-        $childOutput = & powershell.exe @psiArgs
+        # Stream the child's stdout line-by-line AS IT ARRIVES. Capturing the whole
+        # output first would hide an interactive child prompt (e.g. the production
+        # signing password prompt) until the child exits - the operator would face
+        # an apparently hung process and could deadlock. Streaming keeps every prompt
+        # visible immediately; stdin stays inherited so the child can still prompt.
+        # Because nothing is captured, child output can NEVER pollute this function's
+        # return value: only the child's numeric exit code is returned.
+        & powershell.exe @psiArgs 2>&1 | ForEach-Object { if ($null -ne $_) { Write-Host ([string]$_) } }
         $code = $LASTEXITCODE
-        foreach ($line in @($childOutput)) { if ($null -ne $line -and ([string]$line) -ne '') { Write-Host ([string]$line) } }
         return $code
     } finally {
         $ErrorActionPreference = $prevEap
@@ -337,7 +350,12 @@ function Show-Readiness {
         $rows += ,@('UNKNOWN', 'Production baseline (authenticated)', 'manifest+signature could not be authenticated (offline, unreachable or signature failure)')
     }
 
-    # 6. Trust key (the approved production public trust anchor)
+    # 6. Trust key (the approved production public trust anchor).
+    # Deliberately checks $ReleaseConfig.TrustKeyPath (the repository-embedded
+    # PUBLIC anchor, resolved via the -ProjectRoot seam) rather than the caller
+    # -TrustKeyPath override: this dashboard row must always report whether the
+    # repo's committed anchor matches the approved SPKI fingerprint. A test-only
+    # disposable key passed via -TrustKeyPath must never make this row PASS.
     try {
         $null = Test-ApprovedProductionTrustKey -TrustKeyXmlPath $ReleaseConfig.TrustKeyPath
         $rows += ,@('PASS', 'Production trust key', 'embedded public key matches the approved SPKI fingerprint')
@@ -367,7 +385,10 @@ function Show-Readiness {
     $failCount = @($rows | Where-Object { $_[0] -eq 'FAIL' }).Count
     Write-History 'readiness' $(if ($failCount -eq 0) { 'Verified' } else { 'Failed' }) ("{0} row(s), {1} FAIL" -f $rows.Count, $failCount)
     if ($failCount -gt 0) { Write-Warn ("{0} FAIL row(s) above - resolve before preparing a candidate." -f $failCount) }
-    return $failCount
+    # Step 69A.1: normalize to a 0/1 success flag so a standalone -Action readiness
+    # never returns a raw FAIL count that could collide with the reserved exit codes
+    # (2 = unknown action, 3 = paused pending external confirmation).
+    return $(if ($failCount -gt 0) { 1 } else { 0 })
 }
 
 function Invoke-AppTests {
@@ -462,28 +483,44 @@ function Invoke-RehearsalAction {
     return $code
 }
 
-function Invoke-RequestValidation {
+function Invoke-RequestValidation([string]$Kind = 'server-validation') {
     Write-Heading 'Server validation request'
     $target = Get-TargetVersion
     $requestId = [Guid]::NewGuid().ToString('N').Substring(0, 12)
     try {
         New-Item -ItemType Directory -Path $script:ValidationRequestsDir -Force | Out-Null
         $cand = Get-CandidateInfo $target
-        $record = [ordered]@{
-            schemaVersion   = 1
-            requestId       = $requestId
-            requestedUtc    = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-            application     = $ReleaseConfig.AppName
-            version         = $target
-            exeSha256       = $cand.ExeSha
-            zipSha256       = $cand.ZipSha
-            manifestSha256  = $cand.ManifestSha
-            status          = 'PENDING'
-            note            = 'Windows side has no server status endpoint yet; server integration is defined in SERVER-INTEGRATION-CONTRACT.md (Step 69B).'
+        # De-duplication: if a PENDING request record for the SAME version and
+        # kind already exists, reuse it instead of piling up duplicates. A resumed
+        # or retried workflow must never multiply external request records.
+        $existing = $null
+        foreach ($f in @(Get-ChildItem -LiteralPath $script:ValidationRequestsDir -Filter ('{0}-*.json' -f $target) -File -ErrorAction SilentlyContinue)) {
+            try {
+                $r = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction Stop | ConvertFrom-Json
+                if ($r.status -eq 'PENDING' -and ([string]$r.kind -eq $Kind)) { $existing = $f.FullName; break }
+            } catch { }
         }
-        $p = Join-Path $script:ValidationRequestsDir ("{0}-{1}.json" -f $target, $requestId)
-        $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $p -Encoding ASCII
-        Write-History 'request-validation' 'Pending' ("requestId {0}" -f $requestId)
+        if ($existing) {
+            Write-History 'request-validation' 'Pending' ("reusing existing PENDING request for kind {0}" -f $Kind)
+            Write-Info ("An identical PENDING request already exists: " + (Split-Path -Leaf $existing))
+        } else {
+            $record = [ordered]@{
+                schemaVersion   = 1
+                requestId       = $requestId
+                requestedUtc    = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+                application     = $ReleaseConfig.AppName
+                version         = $target
+                kind            = $Kind
+                exeSha256       = $cand.ExeSha
+                zipSha256       = $cand.ZipSha
+                manifestSha256  = $cand.ManifestSha
+                status          = 'PENDING'
+                note            = 'Windows side has no server status endpoint yet; server integration is defined in SERVER-INTEGRATION-CONTRACT.md (Step 69B).'
+            }
+            $p = Join-Path $script:ValidationRequestsDir ("{0}-{1}.json" -f $target, $requestId)
+            $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $p -Encoding ASCII
+            Write-History 'request-validation' 'Pending' ("requestId {0}" -f $requestId)
+        }
     } catch { Write-Warn ("WARNING: could not write validation request record: " + $_.Exception.Message) }
     Write-Warn 'No Windows-side server status infrastructure exists in this phase. Manual verification steps:'
     Write-Info ("  1. Confirm the staged finals exist remotely: sftp {0} 'ls -l {1}'" -f $ReleaseConfig.SftpAlias, $ReleaseConfig.RemoteStagingDir)
@@ -493,10 +530,15 @@ function Invoke-RequestValidation {
 }
 
 function Show-ApprovalSummary {
+    # Returns 1 when the summary identifies a BLOCKING problem (missing candidate,
+    # unverified signature, missing signing receipt, or receipt/manifest hash
+    # mismatch) and 0 otherwise. Callers that gate progress MUST use the return
+    # value - unknown/failed checks are never treated as approval.
+    $blocking = 0
     $target = Get-TargetVersion
     Write-Heading ("Deployment approval summary (version {0})" -f $target)
     $cand = Get-CandidateInfo $target
-    if (-not $cand.Exists) { Write-Warn 'No candidate directory exists yet (PENDING).'; return }
+    if (-not $cand.Exists) { Write-Warn 'No candidate directory exists yet (PENDING).'; Write-History 'approval-summary' 'Failed' ("version {0} - no candidate" -f $target); return 1 }
     Write-Info ("Candidate directory : {0}" -f $cand.Dir)
     Write-Info ("Artifacts present   : {0}" -f ($cand.Files -join ', '))
     Write-Info ("EXE SHA-256         : {0}" -f $(if ($cand.ExeSha) { $cand.ExeSha } else { '(not built)' }))
@@ -504,6 +546,7 @@ function Show-ApprovalSummary {
     Write-Info ("Manifest SHA-256    : {0}" -f $(if ($cand.ManifestSha) { $cand.ManifestSha } else { '(not present)' }))
     Write-Info ("Signature SHA-256   : {0}" -f $(if ($cand.SignatureSha) { $cand.SignatureSha } else { '(unsigned)' }))
     Write-Row $cand.SignatureValid 'Signature verification' $(if ($cand.SignatureValid -eq 'PASS') { 'RSA-PSS verified against the approved trust key' } else { 'see status rows above' })
+    if ($cand.SignatureValid -ne 'PASS') { $blocking = 1 }
     $receipt = Get-SigningReceipt $target
     if ($receipt) {
         Write-Info '--- SIGNING-RECEIPT.txt (independent authorization source) ---'
@@ -512,28 +555,41 @@ function Show-ApprovalSummary {
         $manifestKey = $receipt.Keys | Where-Object { $_ -match 'Manifest SHA-256' } | Select-Object -First 1
         if ($manifestKey -and $cand.ManifestSha -and ($receipt[$manifestKey] -ne $cand.ManifestSha)) {
             Write-Bad 'MISMATCH: signing receipt manifest hash differs from the manifest on disk - candidate changed after signing. Do NOT stage.'
+            $blocking = 1
         } elseif ($manifestKey) {
             Write-Ok 'Signing receipt manifest hash matches the manifest currently on disk.'
         }
     } else {
         Write-Warn 'No SIGNING-RECEIPT.txt - candidate is NOT signed. Staging must not proceed.'
+        $blocking = 1
     }
     $git = Get-GitInfo
     Write-Info ("Source commit         : {0} (branch {1})" -f $git.Commit, $git.Branch)
     Write-Info 'Server validation       : PENDING (no status infrastructure this phase)'
     Write-Info 'Rehearsal              : PENDING until independently confirmed'
     Write-Warn 'Production publication (DEPLOY) is a SEPARATE explicit human action on the server. This tool never performs it.'
-    Write-History 'approval-summary' 'Pending' ("version {0}" -f $target)
+    Write-History 'approval-summary' $(if ($blocking -eq 0) { 'Pending' } else { 'Failed' }) ("version {0}; blocking={1}" -f $target, $blocking)
+    return $blocking
 }
 
 function Invoke-VerifyPublished {
-    Write-Heading 'Production HTTPS verification (Test-ProductionRelease.ps1 - read-only)'
+    Write-Heading 'Production HTTPS verification (Test-ProductionRelease.ps1 - read-only, STRICT)'
     $args = @('-ProjectRoot', $script:RepoRoot)
     if ($ProductionManifestUrl) { $args += @('-ManifestUrl', $ProductionManifestUrl) }
     if ($ProductionSignatureUrl) { $args += @('-SignatureUrl', $ProductionSignatureUrl) }
-    if ($Version) { $args += @('-ExpectedVersion', $Version) }
+    # STRICT mode is ALWAYS on for this action: post-publication verification must
+    # prove production EQUALS the intended release version. An older published
+    # version is PENDING at best (a newer candidate may still be in preparation),
+    # never a success; mandatory rows that are NOT RUN/UNKNOWN escalate to FAIL.
+    $args += '-Strict'
+    # Resolve the target version even when the caller did not pass -Version: an
+    # unversioned run would leave the 'Expected version match' row NOT RUN, and a
+    # mandatory gate must never silently become NOT RUN.
+    $effVersion = $Version
+    if (-not $effVersion) { try { $effVersion = Get-TargetVersion } catch { $effVersion = '' } }
+    if ($effVersion) { $args += @('-ExpectedVersion', $effVersion) }
     $code = Invoke-ChildTool 'Test-ProductionRelease.ps1' $args
-    Write-History 'verify-published' $(if ($code -eq 0) { 'Verified' } else { 'Failed' }) ("exit {0}" -f $code)
+    Write-History 'verify-published' $(if ($code -eq 0) { 'Verified' } else { 'Failed' }) ("exit {0}; expected {1}" -f $code, $(if ($effVersion) { $effVersion } else { '(unresolved)' }))
     return $code
 }
 
@@ -619,7 +675,14 @@ function Get-WorkflowStages {
 
 function Read-WorkflowState {
     if (Test-Path -LiteralPath $script:WorkflowPath) {
-        try { return (Get-Content -LiteralPath $script:WorkflowPath -Raw | ConvertFrom-Json) } catch { }
+        try { return (Get-Content -LiteralPath $script:WorkflowPath -Raw | ConvertFrom-Json) }
+        catch {
+            # Corrupt workflow state must fail SAFE and be visible: quarantine the
+            # unreadable file (forensics preserved) and start a fresh workflow.
+            # Never silently treat corrupt state as valid completed stages.
+            Write-Bad ('Workflow state file is corrupt or unreadable; starting a FRESH workflow. Nothing from the corrupt state is trusted.')
+            try { Move-Item -LiteralPath $script:WorkflowPath -Destination ($script:WorkflowPath + '.corrupt') -Force } catch { }
+        }
     }
     return $null
 }
@@ -632,26 +695,80 @@ function Save-WorkflowState($State) {
 function Invoke-GuidedWorkflow {
     $target = Get-TargetVersion
     $stages = Get-WorkflowStages
+    $stageKeys = @($stages | ForEach-Object { $_.Key })
     $state = Read-WorkflowState
     $completed = @()
+    $pendingPause = $false
     if ($state -and $state.schemaVersion -eq 1) {
         # SAFE RESUME: never blindly trust prior records - revalidate identity.
         if ($state.pendingVersion -ne $target) {
             Write-Warn ("Saved workflow targets version {0} but the current pending version is {1}. Restarting the workflow." -f $state.pendingVersion, $target)
         } else {
-            $completed = @($state.completedStages)
+            # Sanitize the recorded list: drop unknown stage keys and truncate to
+            # the contiguous canonical-order prefix. A gap or an out-of-order list
+            # means every stage at/after the gap must re-execute.
+            $raw = @($state.completedStages | Where-Object { $stageKeys -contains $_ })
+            $unknown = @($state.completedStages | Where-Object { $stageKeys -notcontains $_ })
+            if ($unknown.Count -gt 0) { Write-Warn ("Workflow state listed unknown stage key(s), ignored: {0}" -f ($unknown -join ', ')) }
+            $sanitized = @()
+            foreach ($k in $stageKeys) { if ($raw -contains $k) { $sanitized += $k } else { break } }
+            $dropped = @($raw | Where-Object { $sanitized -notcontains $_ })
+            if ($dropped.Count -gt 0) { Write-Warn ("Workflow state gap detected; stages from '{0}' onward will re-execute." -f $dropped[0]) }
+            $completed = $sanitized
             Write-Info ("Resuming workflow. Completed stages: {0}" -f ($completed -join ', '))
-            # Revalidate recorded candidate checksums if present.
-            if ($state.exeSha256) {
-                $cand = Get-CandidateInfo $target
-                if ($cand.Exists -and $cand.ExeSha -and ($cand.ExeSha -ne $state.exeSha256)) {
-                    Write-Bad 'Candidate EXE hash differs from the workflow record - the candidate changed mid-workflow. Stages from prepare-candidate onward are reset.'
-                    $completed = @($completed | Where-Object { @('repo-version-validate','production-baseline','readiness','build','app-tests','automation-tests','manual-testing') -notcontains $_ })
-                }
+            # DEPENDENCY-AWARE INVALIDATION: a recorded identity value that is
+            # non-empty and no longer matches current reality invalidates that
+            # dependency's stage AND every downstream stage - including previously
+            # recorded human authorizations. Empty recorded values mean 'not
+            # recorded yet' and never trigger invalidation.
+            $driftStages = @()
+            $cand = $null
+            $needCand = (-not [string]::IsNullOrWhiteSpace([string]$state.exeSha256)) -or
+                        (-not [string]::IsNullOrWhiteSpace([string]$state.manifestSha256)) -or
+                        (-not [string]::IsNullOrWhiteSpace([string]$state.signatureSha256)) -or
+                        (-not [string]::IsNullOrWhiteSpace([string]$state.zipSha256))
+            if ($needCand) { $cand = Get-CandidateInfo $target }
+            if (-not [string]::IsNullOrWhiteSpace([string]$state.exeSha256)) {
+                $cur = if ($cand -and $cand.Exists) { [string]$cand.ExeSha } else { '' }
+                if ([string]$state.exeSha256 -ne $cur) { $driftStages += 'build'; Write-Bad 'Recorded EXE SHA-256 no longer matches the candidate on disk (changed or missing) - stages from build onward are invalidated.' }
+            }
+            if (-not [string]::IsNullOrWhiteSpace([string]$state.manifestSha256)) {
+                $cur = if ($cand -and $cand.Exists) { [string]$cand.ManifestSha } else { '' }
+                if ([string]$state.manifestSha256 -ne $cur) { $driftStages += 'prepare-candidate'; Write-Bad 'Recorded manifest SHA-256 no longer matches the candidate on disk (changed or missing) - stages from prepare-candidate onward are invalidated.' }
+            }
+            if (-not [string]::IsNullOrWhiteSpace([string]$state.signatureSha256)) {
+                $cur = if ($cand -and $cand.Exists) { [string]$cand.SignatureSha } else { '' }
+                if ([string]$state.signatureSha256 -ne $cur) { $driftStages += 'verify-signed'; Write-Bad 'Recorded signature SHA-256 no longer matches the candidate on disk (signature/receipt changed or missing) - stages from verify-signed onward are invalidated.' }
+            }
+            if (-not [string]::IsNullOrWhiteSpace([string]$state.zipSha256)) {
+                $cur = if ($cand -and $cand.Exists) { [string]$cand.ZipSha } else { '' }
+                if ([string]$state.zipSha256 -ne $cur) { $driftStages += 'staging-authorize'; Write-Bad 'Recorded ZIP SHA-256 no longer matches the candidate on disk (ZIP changed or missing) - stages from staging-authorize onward are invalidated.' }
+            }
+            if (-not [string]::IsNullOrWhiteSpace([string]$state.sourceCommit)) {
+                $cur = ''
+                try { $cur = [string](Get-GitInfo).Commit } catch { $cur = '' }
+                if ([string]$state.sourceCommit -ne $cur) { $driftStages += 'build'; Write-Bad 'Recorded source commit differs from the current HEAD (or HEAD is unavailable) - stages from build onward are invalidated.' }
+            }
+            if (-not [string]::IsNullOrWhiteSpace([string]$state.baselineVersion)) {
+                $cur = ''
+                try {
+                    $p = Get-AuthenticatedProductionManifest -ManifestUrl $(if ($ProductionManifestUrl) { $ProductionManifestUrl } else { $ReleaseConfig.ProductionManifestUrl }) -SignatureUrl $(if ($ProductionSignatureUrl) { $ProductionSignatureUrl } else { $ReleaseConfig.ProductionSignatureUrl }) -TrustKeyPath $script:TrustKeyPath
+                    if ($p) { $cur = [string]$p.Version }
+                } catch { $cur = '' }
+                if ([string]$state.baselineVersion -ne $cur) { $driftStages += 'production-baseline'; Write-Bad 'Recorded production baseline differs from the currently authenticated baseline (or it could not be re-authenticated) - stages from production-baseline onward are invalidated.' }
+            }
+            if ($driftStages.Count -gt 0) {
+                # Cut at the EARLIEST invalidated stage so every affected
+                # downstream stage - including earlier authorizations - re-executes.
+                $earliest = $driftStages[0]
+                foreach ($d in $driftStages) { if ($stageKeys.IndexOf($d) -lt $stageKeys.IndexOf($earliest)) { $earliest = $d } }
+                $idx = $stageKeys.IndexOf($earliest)
+                $completed = @($completed | Where-Object { $stageKeys.IndexOf($_) -lt $idx })
+                Write-Warn ("Workflow state invalidated from stage '{0}' onward. Resuming with completed stages: {1}" -f $earliest, $(if ($completed.Count -gt 0) { $completed -join ', ' } else { '(none)' }))
             }
         }
     }
-    $newState = [ordered]@{ schemaVersion = 1; pendingVersion = $target; completedStages = @(); exeSha256 = ''; updatedUtc = '' }
+    $newState = [ordered]@{ schemaVersion = 1; pendingVersion = $target; completedStages = @(); baselineVersion = ''; sourceCommit = ''; exeSha256 = ''; manifestSha256 = ''; signatureSha256 = ''; zipSha256 = ''; updatedUtc = '' }
     foreach ($s in $stages) {
         if ($completed -contains $s.Key) { Write-Info ("[done]   {0}" -f $s.Label); $newState.completedStages += $s.Key; continue }
         Write-Heading ("Stage: {0}  [{1}]" -f $s.Label, $s.Key)
@@ -666,10 +783,15 @@ function Invoke-GuidedWorkflow {
                         $newState.baselineVersion = $p.Version
                     } catch { Write-Bad ('Production baseline could not be authenticated: ' + $_.Exception.Message); $ok = $false }
                 }
-                'readiness' { Show-Readiness | Out-Null; $ok = $true }
+                # Readiness FAIL rows BLOCK the workflow (unknown is never success).
+                # PENDING/UNKNOWN rows for future stages (candidate not built yet,
+                # server validation not yet possible) are diagnostic and must NOT
+                # block earlier stages - only FAIL rows count.
+                'readiness' { $ok = ((Show-Readiness) -eq 0) }
                 'build' {
                     $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
                     try { & dotnet build (Join-Path $script:RepoRoot 'ABDiskAnalyzer.slnx') -c Release; $ok = ($LASTEXITCODE -eq 0) } finally { $ErrorActionPreference = $prevEap }
+                    if ($ok) { try { $newState.sourceCommit = [string](Get-GitInfo).Commit } catch { } }
                 }
                 'app-tests' { $ok = ((Invoke-AppTests) -eq 0) }
                 'automation-tests' { $ok = ((Invoke-AutomationTests) -eq 0) }
@@ -680,26 +802,57 @@ function Invoke-GuidedWorkflow {
                 'prepare-candidate' { Read-Required 'Type PREPARE to build the candidate: ' 'PREPARE'; $ok = ((Invoke-Prepare) -eq 0) }
                 'verify-candidate' {
                     $ok = ((Invoke-VerifyCandidate) -eq 0)
-                    if ($ok) { $cand = Get-CandidateInfo $target; $newState.exeSha256 = $cand.ExeSha; $newState.manifestSha256 = $cand.ManifestSha }
+                    # FAIL-CLOSED: Get-ReleaseStatus.ps1 exits 0 when the candidate is
+                    # merely PENDING (absent) because it is a diagnostic tool. A
+                    # mandatory workflow stage must never pass on a missing candidate.
+                    $cand = Get-CandidateInfo $target
+                    if ($ok -and -not $cand.Exists) { Write-Bad 'No prepared candidate exists on disk - verification cannot pass with a missing candidate.'; $ok = $false }
+                    if ($ok) { $newState.exeSha256 = [string]$cand.ExeSha; $newState.manifestSha256 = [string]$cand.ManifestSha }
                 }
                 'signing-authorize' { Read-Required 'Type AUTHORIZE-SIGN to proceed to signing: ' 'AUTHORIZE-SIGN'; $ok = $true }
                 'sign' { $ok = ((Invoke-SignAction) -eq 0) }
-                'verify-signed' { $ok = ((Invoke-VerifyCandidate) -eq 0) }
-                'staging-authorize' { Read-Required 'Type AUTHORIZE-STAGE to proceed to staging: ' 'AUTHORIZE-STAGE'; $ok = $true }
-                'stage' { $ok = ((Invoke-StageAction) -eq 0) }
-                'server-validation' {
-                    Invoke-RequestValidation | Out-Null
-                    Write-Warn 'Server validation outcome is PENDING - no fabrication. Record the confirmed outcome manually (SERVER-INTEGRATION-CONTRACT.md).'
-                    $ok = $true
+                'verify-signed' {
+                    $ok = ((Invoke-VerifyCandidate) -eq 0)
+                    # FAIL-CLOSED: a missing signature must never cause signed-candidate
+                    # verification to be silently skipped (an unsigned candidate is
+                    # reported PENDING with exit 0 by the diagnostic status tool).
+                    $cand = Get-CandidateInfo $target
+                    if ($ok -and [string]::IsNullOrWhiteSpace([string]$cand.SignatureSha)) { Write-Bad 'No signed candidate exists on disk - verification cannot pass with a missing signature.'; $ok = $false }
+                    if ($ok) { try { $newState.signatureSha256 = [string]$cand.SignatureSha } catch { } }
                 }
-                'rehearsal-request' { $ok = $true; Write-Warn 'Rehearsal request is recorded as PENDING; run action request-rehearsal when staging is confirmed.' }
-                'rehearsal-confirm' { Write-Warn 'Rehearsal outcome is PENDING until independently confirmed on the server. Never assume success.'; $ok = $true }
-                'approval-info' { Show-ApprovalSummary; $ok = $true }
+                'staging-authorize' { Read-Required 'Type AUTHORIZE-STAGE to proceed to staging: ' 'AUTHORIZE-STAGE'; $ok = $true }
+                'stage' {
+                    $ok = ((Invoke-StageAction) -eq 0)
+                    if ($ok) { try { $newState.zipSha256 = [string](Get-CandidateInfo $target).ZipSha } catch { } }
+                }
+                # FAIL-CLOSED EXTERNAL-CONFIRMATION STAGES (Step 69A.1). A successful
+                # SFTP transfer proves TRANSFER ONLY; server validation and rehearsal
+                # outcomes are PENDING until independently confirmed on the server,
+                # and no Windows-side status infrastructure exists yet (Step 69B).
+                # These stages therefore record a de-duplicated PENDING request, state
+                # the integration limitation explicitly, and PAUSE the workflow (exit
+                # code 3). They are never recorded as Verified/Completed and an upload
+                # or trigger is never automatically repeated because a result is
+                # pending. Resume re-enters the same unresolved stage safely.
+                'server-validation' {
+                    Invoke-RequestValidation -Kind 'server-validation' | Out-Null
+                    Write-Warn 'INTEGRATION LIMITATION: no server-to-client status contract exists in this phase (Step 69B). Server validation outcome is PENDING - nothing is fabricated and the workflow PAUSES here (exit code 3). Record the independently confirmed outcome in the validation-requests record once SERVER-INTEGRATION-CONTRACT.md is implemented.'
+                    $ok = $false; $pendingPause = $true
+                }
+                'rehearsal-request' {
+                    Invoke-RequestValidation -Kind 'rehearsal-request' | Out-Null
+                    Write-Warn 'INTEGRATION LIMITATION: the DEPLOY-DRYRUN rehearsal outcome requires independent server confirmation (Step 69B). The trigger upload itself remains a human-invoked standalone action (menu 10); the guided workflow PAUSES here (exit code 3) and never repeats an upload automatically.'
+                    $ok = $false; $pendingPause = $true
+                }
+                'rehearsal-confirm' {
+                    Write-Warn 'INTEGRATION LIMITATION: rehearsal outcome is PENDING until independently confirmed on the server. Never assume success; the workflow PAUSES here (exit code 3).'
+                    $ok = $false; $pendingPause = $true
+                }
+                'approval-info' { $ok = ((Show-ApprovalSummary) -eq 0) }
                 'published-verification' {
                     Write-Info 'Run this AFTER production publication has been performed by explicit human approval.'
                     Read-Required 'Type PUBLISHED only if publication is complete: ' 'PUBLISHED'
-                    $ok = $true
-                    try { Invoke-VerifyPublished | Out-Null } catch { Write-Warn 'Production verification did not complete cleanly.'; $ok = $false }
+                    try { $ok = ((Invoke-VerifyPublished) -eq 0) } catch { Write-Bad 'Production verification did not complete cleanly.'; $ok = $false }
                 }
                 'github-release' { Show-GitHubInfo; $ok = $true }
                 default { Write-Bad ('Unknown stage: ' + $s.Key); $ok = $false }
@@ -709,10 +862,19 @@ function Invoke-GuidedWorkflow {
             $ok = $false
         }
         if (-not $ok) {
-            Write-Bad ("Workflow stopped at stage '{0}'. State saved; re-run to resume (failed stages are re-executed, completed ones revalidated)." -f $s.Key)
             $newState.completedStages = @($newState.completedStages)
             $newState.updatedUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
             Save-WorkflowState $newState
+            if ($pendingPause) {
+                # PENDING external confirmation is NOT success: the workflow pauses,
+                # the stage stays OUT of completedStages, and the exit code is 3
+                # (halted-pending-external-confirmation) so scripts can distinguish
+                # it from a hard failure (1) or an unknown action (2).
+                Write-Bad ("Workflow PAUSED at stage '{0}' - PENDING external confirmation (exit code 3). No success is claimed for an unconfirmed external operation." -f $s.Key)
+                Write-History 'guided-workflow' 'Pending' ("paused at {0}" -f $s.Key)
+                return 3
+            }
+            Write-Bad ("Workflow stopped at stage '{0}'. State saved; re-run to resume (failed stages are re-executed, completed ones revalidated)." -f $s.Key)
             Write-History 'guided-workflow' 'Failed' ("stopped at {0}" -f $s.Key)
             return 1
         }

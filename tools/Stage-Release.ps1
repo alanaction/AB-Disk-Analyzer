@@ -90,7 +90,12 @@ param(
     [string]$SftpPath = 'sftp',
     [string]$TrustKeyPath = '',
     [string]$ProductionManifestUrl = '',
-    [string]$ProductionSignatureUrl = ''
+    [string]$ProductionSignatureUrl = '',
+
+    # Upper bound for the UNCOMPRESSED size of the ZIP's single entry (decompression-
+    # bomb defence). Enforced while streaming the entry; the archive's declared sizes
+    # are never trusted. 0 = use the configured server-side maximum executable size.
+    [long]$MaxEntryBytes = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -171,12 +176,33 @@ if ($IncludeZip) {
         if ($entries.Count -ne 1 -or $entries[0].FullName -ne 'ABDiskAnalyzer.exe') {
             Fail-Stage ("ZIP structure invalid: expected exactly one entry named ABDiskAnalyzer.exe, got {0} entr(ies)." -f (@($entries | ForEach-Object { $_.FullName }) -join ','))
         }
-        $entryBytes = New-Object System.IO.MemoryStream
-        $s = $entries[0].Open(); $s.CopyTo($entryBytes); $s.Dispose()
+        # Bounded streaming verification (Step 69A.1 section 4): count the UNCOMPRESSED
+        # bytes while reading and hash incrementally. Never expand the entry into an
+        # unbounded in-memory buffer; never trust the archive's declared sizes.
+        $entryCap = if ($MaxEntryBytes -gt 0) { $MaxEntryBytes } else { [long]$ReleaseConfig.MaxExecutableBytes }
         $embeddedSha = (Get-Sha256Hex $exeLocal)
         $sha = [System.Security.Cryptography.SHA256]::Create()
-        try { $zipSha = ($sha.ComputeHash($entryBytes.ToArray()) | ForEach-Object { $_.ToString('x2') }) -join '' } finally { $sha.Dispose() }
-        $entryBytes.Dispose()
+        try {
+            $s = $entries[0].Open()
+            try {
+                $buffer = New-Object byte[] 65536
+                $total = [long]0
+                $overLimit = $false
+                while ($true) {
+                    $read = $s.Read($buffer, 0, $buffer.Length)
+                    if ($read -le 0) { break }
+                    $total += $read
+                    if ($total -gt $entryCap) { $overLimit = $true; break }
+                    $null = $sha.TransformBlock($buffer, 0, $read, $null, 0)
+                }
+            } finally { $s.Dispose() }
+            if ($overLimit) {
+                Fail-Stage ("ZIP entry '{0}' exceeds the {1}-byte decompression limit." -f $entries[0].FullName, $entryCap)
+            }
+            $finalInput = New-Object byte[] 0
+            $null = $sha.TransformFinalBlock($finalInput, 0, 0)
+            $zipSha = ($sha.Hash | ForEach-Object { $_.ToString('x2') }) -join ''
+        } finally { $sha.Dispose() }
         if ($zipSha -ne $embeddedSha) {
             Fail-Stage 'ZIP embedded executable is not byte-identical to the standalone signed executable.'
         }

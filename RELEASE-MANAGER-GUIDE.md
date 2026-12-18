@@ -33,7 +33,7 @@ tools\ReleaseConfiguration.ps1.
 | 01 | status | Release status report (Get-ReleaseStatus.ps1 rows, verbatim) |
 | 02 | readiness | Release readiness dashboard (consolidated PASS/FAIL/WARNING/PENDING/NOT RUN/UNKNOWN/NOT APPLICABLE rows) |
 | 03 | app-tests | Run the application test suite (dotnet test harness) |
-| 04 | automation-tests | Run the release-automation self-test harness (96 tests) |
+| 04 | automation-tests | Run the release-automation self-test harness (115 tests) |
 | 05 | prepare | Prepare release candidate (Prepare-Release.ps1: preflight, test gate, mandatory win-x64 profile) |
 | 06 | verify | Verify prepared candidate (Get-ReleaseStatus.ps1 + manifest signature verification) |
 | 07 | sign | Production signing - HUMAN-OPERATOR ONLY (Sign-PreparedRelease.ps1; interactive masked password; refuses non-interactive sessions) |
@@ -41,7 +41,7 @@ tools\ReleaseConfiguration.ps1.
 | 09 | request-validation | Record a server-validation request (local JSON record; manual verification steps printed) |
 | 10 | request-rehearsal | Request deployment rehearsal (Stage-Release.ps1 -Rehearse; requires typed DRYRUN authorization) |
 | 11 | approval | Deployment approval summary (production/proposed version, commit, artifact hashes, signing-receipt cross-check) |
-| 12 | verify-published | Verify the published release over HTTPS (Test-ProductionRelease.ps1, read-only) |
+| 12 | verify-published | Verify the published release over HTTPS (Test-ProductionRelease.ps1, read-only). Resolves the intended target version itself; in strict mode production must equal the intended version (an older or unexpected baseline cannot count as success) |
 | 13 | github-info | GitHub release readiness (read-only: proposed tag/title, asset inventory, collision checks) |
 | 14 | guided | Guided 20-stage release workflow with safe resume |
 | 15 | history | Show the structured release history (last 30 lines) |
@@ -58,7 +58,30 @@ changed. This is by design: production signing and staging are human decisions.
 
 20 stages, executed in order; the workflow halts at the first failure and saves state to
 {workspace}\release-workflow-state.json. Re-running resumes: completed stages are
-revalidated, the failed stage is re-executed. Stages:
+revalidated, the failed stage is re-executed.
+
+FAIL-CLOSED BEHAVIOUR (STEP 69A.1):
+
+- External-confirmation stages (15 server-validation, 16 rehearsal-request, 17
+  rehearsal-confirm) NEVER record success. A successful SFTP transfer proves transfer
+  only; no server-to-client status contract exists yet (Step 69B). These stages record
+  a de-duplicated PENDING request, state the integration limitation explicitly and PAUSE
+  the workflow with EXIT CODE 3 (halted-pending-external-confirmation). The paused stage
+  stays OUT of completedStages, so resume re-enters the same unresolved stage safely; an
+  upload or trigger is never automatically repeated because an external result is pending.
+- A missing candidate or missing signature can never let verify-candidate / verify-signed
+  pass: the diagnostic status tool reports PENDING with exit 0 by design, and the guided
+  stages add their own fail-closed existence checks.
+- Resume never blindly trusts the saved state. Recorded identities (pending version,
+  source commit, authenticated production baseline, EXE / manifest / signature / ZIP
+  SHA-256) are revalidated against current reality; any drift invalidates the affected
+  stage AND every downstream stage - including previously recorded human authorizations -
+  cutting the completed list at the EARLIEST invalidated stage. Corrupt or version-mismatched
+  state is quarantined/restarted rather than trusted.
+- Exit codes: 0 success, 1 failure, 2 unknown action, 3 halted-pending-external-
+  confirmation. Standalone CLI actions return the same meaningful codes.
+
+Stages:
 
 1. repo-version-validate (auto) - csproj/manifest/pending-state consistency (Update-Version -VerifyOnly)
 2. production-baseline (auto) - authenticated production manifest over HTTPS
@@ -111,5 +134,14 @@ never as PASS.
 - No Windows-side tool ever creates a DEPLOY trigger; production publication is a
   separate explicit server-side human action.
 - SFTP success proves transfer only; server validation stays PENDING until
-  independently confirmed (SERVER-INTEGRATION-CONTRACT.md, Step 69B).
+  independently confirmed (SERVER-INTEGRATION-CONTRACT.md, Step 69B). The guided
+  workflow pauses (exit code 3) at every stage awaiting external confirmation and never
+  converts a pending outcome into success.
 - The tool never reports success for an operation it did not verify.
+- Post-publication verification is strict: production must equal the intended version;
+  an older or unexpected baseline cannot count as success. Read-only diagnostics may
+  still report an older baseline as PENDING.
+- The v1.2.0 production manifest's checksums authenticate the manifest itself, NOT the
+  portable ZIP; ZIP trust is PROPOSED (SERVER-INTEGRATION-CONTRACT.md §3, Step 69B).
+  Until then, ZIP verification establishes transport integrity and that the embedded exe
+  matches the authenticated standalone executable - nothing more.

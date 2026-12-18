@@ -1,5 +1,64 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
+## Release-tooling corrections (STEP 69A.1) — 2026-12-18 (CURRENT)
+
+Release-tooling correction only: application version remains 1.2.1 (no increment), no
+application source file was modified, work on development only. An independent source
+review of a2d83cc confirmed defects in the release-management tooling; all were fixed
+and covered by NEW behavioral regression tests (end-to-end fixture runs, never
+source-text pattern matching).
+
+- **Claude-executed release-automation self-test (2026-12-18):**
+  `powershell -NoProfile -ExecutionPolicy Bypass -File tools\Test-ReleaseAutomation.ps1` →
+  **115 tests | PASS 115 | FAIL 0 | UNKNOWN 0 | SKIPPED 0.** Suite expanded 96 → 115
+  with WF1–WF14 (fail-closed guided workflow: pending external confirmation pauses the
+  workflow and is never recorded as success; resume never repeats a completed staging
+  upload or duplicates a pending trigger; dependency-aware invalidation for changed
+  EXE / manifest / ZIP / signature identities, changed source commit and changed
+  production baseline; corrupt-state quarantine; readiness FAIL blocking; strict
+  verify-published) and TP8–TP12 (canonical portable-ZIP download URL contract,
+  fail-closed URL-shape rejection, bounded ZIP decompression, embedded-exe mismatch
+  rejection, positive control). All 96 pre-existing tests retained and passing. No
+  production connection, upload, trigger or signing occurred; fixtures use file:/// and
+  dead-port seams only.
+- **Claude-executed application suite (2026-12-18):**
+  `dotnet run --project tests/ABDiskAnalyzer.Tests -c Release` →
+  **Passed: 61 — Failed: 1 — Skipped: 0 — Elapsed: 8.3 s.** The single failure is
+  **T08** ("Access-denied directory is reported, scan continues — ErrorCount >= 1 (was
+  0)"), the documented environment-sensitive test: this session's token was verified
+  ELEVATED (WindowsPrincipal.IsInRole(Administrator) = True) and an elevated session
+  token bypasses a deny ACE, so the test's premise does not hold — the identical failure
+  mode is recorded in earlier elevated-session runs below. No application source file
+  was modified by this task, so the failure cannot originate from these tooling changes.
+  T08 was not modified, weakened or skipped. Build: 0 warnings, 0 errors.
+- **Confirmed defects and their root causes (all corrected):**
+  (1) Guided workflow was NOT fail-closed for external outcomes — the server-validation,
+  rehearsal-request and rehearsal-confirm stages recorded success on PENDING results;
+  they now record a de-duplicated PENDING request, state the Step 69B integration
+  limitation and PAUSE with exit code 3 (WF1/WF2/WF4). (2) Resume trusted saved state —
+  dependency-aware invalidation now revalidates every recorded identity (pending version,
+  source commit, production baseline, EXE/manifest/signature/ZIP SHA-256) and cuts the
+  completed list at the EARLIEST drifted stage, invalidating downstream authorizations
+  (WF5–WF10); corrupt state is quarantined and the workflow restarts fresh (WF11).
+  (3) verify-candidate / verify-signed could pass with a MISSING candidate/signature —
+  root cause: Get-ReleaseStatus.ps1 exits 0 when the candidate is merely PENDING (it is
+  a diagnostic tool by design); the guided stages now add their own fail-closed
+  existence checks (caught by WF8 during this correction cycle). (4) Standalone CLI
+  actions now return meaningful exit codes (0 success / 1 failure / 2 unknown action /
+  3 halted-pending-external-confirmation); readiness FAIL rows block preparation and
+  production-verification failure propagates (WF12). (5) Production ZIP verification had
+  no canonical URL contract — one shared URL builder now produces exactly
+  https://abservers.com/downloads/disk-analyzer/ABDiskAnalyzer-<v>-win-x64.zip and
+  rejects every non-approved shape fail-closed; ZIP decompression is bounded and the
+  embedded exe must match the authenticated standalone executable's size + SHA-256
+  (TP8–TP12). (6) verify-published now resolves the intended target version itself and
+  verifies STRICTLY: an older or unexpected production baseline cannot count as success
+  (WF13/WF14). (7) Child-process stdout buffering could hide interactive prompts —
+  Invoke-ChildTool now streams child output so prompts and exit codes stay separate.
+- **Production state:** unchanged and untouched by this task — the authenticated
+  production manifest reports 1.2.0 over read-only HTTPS; nothing was prepared, signed,
+  staged, validated, deployed, tagged, merged or published.
+
 ## Release-management consolidation (STEP 69A) — 2026-12-18 (CURRENT)
 
 - **Owner-executed application suite (project owner, NON-ELEVATED session — NOT executed

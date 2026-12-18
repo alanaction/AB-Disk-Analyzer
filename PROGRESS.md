@@ -1,6 +1,38 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**Release-tooling corrections — STEP 69A.1 (2026-12-18, COMPLETE).** An independent
+source review of a2d83cc (STEP 69A) confirmed release-management defects; all were
+corrected in tools\ only — application version stays 1.2.1 (no increment), no
+application source modified, development branch only. Corrections: (1) the guided
+workflow now FAILS CLOSED for external outcomes — the server-validation,
+rehearsal-request and rehearsal-confirm stages record a de-duplicated PENDING request,
+state the Step 69B integration limitation and PAUSE with exit code 3
+(halted-pending-external-confirmation); pending outcomes are never recorded as
+Verified/Completed and no upload/trigger is ever repeated automatically. (2) Resume
+never blindly trusts saved state: dependency-aware invalidation revalidates every
+recorded identity (pending version, source commit, authenticated production baseline,
+EXE/manifest/signature/ZIP SHA-256) and cuts the completed list at the EARLIEST
+drifted stage, invalidating downstream authorizations; corrupt state is quarantined.
+(3) verify-candidate/verify-signed gained fail-closed candidate-existence guards — root
+cause of the WF8 failure: Get-ReleaseStatus.ps1 exits 0 when the candidate is merely
+PENDING (diagnostic by design), which let a missing candidate pass a mandatory stage.
+(4) Standalone CLI actions return meaningful exit codes (0/1/2/3); readiness FAIL rows
+block preparation; production-verification failure propagates. (5) Canonical portable-
+ZIP download URL contract (one shared builder; https://abservers.com/downloads/disk-
+analyzer/ABDiskAnalyzer-<v>-win-x64.zip; HTTPS/hostname/exact-path enforcement, no
+ports/query/fragment/userinfo, no redirects) with bounded ZIP decompression and
+embedded-exe size+SHA cross-check against the authenticated standalone executable
+(Test-ProductionRelease.ps1 + Stage-Release.ps1). (6) verify-published resolves the
+target version itself and verifies STRICTLY (older/unexpected baseline cannot count as
+success). (7) Invoke-ChildTool streams child stdout instead of capturing it, so
+interactive prompts stay visible and child output can never pollute return values.
+Harness expanded 96 → 115 tests (WF1–WF14 behavioral guided-workflow tests, TP8–TP12
+ZIP URL contract) — 115/115 PASS. App suite this session: 61 passed / 1 failed — the
+single failure is T08, the documented environment-sensitive elevated-session test
+(session token verified elevated; not modified/weakened/skipped); build 0 warnings /
+0 errors. No production action: nothing prepared, signed, staged, validated, deployed,
+tagged, merged or published; production remains 1.2.0.
 **Windows release-management consolidation — STEP 69A (2026-12-18, COMPLETE).** New
 tools\Manage-Release.ps1: the single central entry point (interactive menu 01–16 +
 `-Action <name>` for individual invocation; colour-coded Green/Yellow/Red/Cyan; ISE and
@@ -399,6 +431,15 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
       docs: SERVER-INTEGRATION-CONTRACT.md (Step 69B, PROPOSED),
       RELEASE-MANAGER-GUIDE.md; owner non-elevated suite run 60/0/0 recorded; pending
       version stays 1.2.1; no production action
+- [x] Release-tooling corrections — STEP 69A.1 (2026-12-18): fail-closed guided
+      workflow (external-confirmation stages pause with exit code 3, never success),
+      dependency-aware resume invalidation, fail-closed candidate/signature existence
+      guards in verify stages, meaningful standalone exit codes, canonical portable-ZIP
+      download URL contract with bounded decompression + embedded-exe authentication,
+      strict verify-published, streaming child-process output; harness 96 → 115 tests
+      (WF1–WF14, TP8–TP12) — 115/115 PASS; docs updated (CLAUDE.md, RELEASE-AUTOMATION
+      .md, RELEASE-MANAGER-GUIDE.md, TEST-RESULTS.md, PROGRESS.md); application version
+      stays 1.2.1; no production action
 - [x] Git/GitHub integration (2026-12-16, user instruction): permanent development-only
       workflow + branch-protection approval rules recorded in CLAUDE.md; project-local Stop
       hook (.claude/settings.local.json, git-ignored) runs tools\Push-ClaudeChanges.ps1,
@@ -436,13 +477,19 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
   manual single-file build crashes at startup)
 
 ## Next action
-**Windows release-management consolidation — STEP 69A (2026-12-18) is COMPLETE:**
-Manage-Release.ps1 + Test-ProductionRelease.ps1 created, Stage-Release.ps1 -IncludeZip
-added, harness 96/96, app suite 62/0/0 (Claude session) + owner-reported 60/0/0
-non-elevated, SERVER-INTEGRATION-CONTRACT.md + RELEASE-MANAGER-GUIDE.md written.
-Pending version remains 1.2.1; production remains 1.2.0; nothing prepared, signed,
-staged, validated, deployed, tagged, merged or published. Next human action when ready:
-run tools\Manage-Release.ps1 (menu 01 status / 15 guided) for the v1.2.1 release cycle.
+**Release-tooling corrections — STEP 69A.1 (2026-12-18) is COMPLETE:** all defects
+confirmed by the independent source review of a2d83cc were corrected in tools\ only
+(fail-closed guided workflow with exit-code-3 pending pauses, dependency-aware resume
+invalidation, fail-closed candidate/signature guards, meaningful CLI exit codes,
+canonical ZIP URL contract + bounded ZIP verification, strict verify-published,
+streaming child output). Harness 115/115 PASS (WF1–WF14, TP8–TP12 added); app suite
+61 passed / 1 failed this session — T08 only, the documented environment-sensitive
+elevated-session test (not modified). Pending version remains 1.2.1; production remains
+1.2.0; nothing prepared, signed, staged, validated, deployed, tagged, merged or
+published. Next human action when ready: run tools\Manage-Release.ps1 (menu 01 status /
+14 guided) for the v1.2.1 release cycle. Step 69B (server-status, ZIP-trust and
+website-metadata contracts — SERVER-INTEGRATION-CONTRACT.md) remains PROPOSED, not
+started, and requires a new explicit authorization.
 **v1.2.1 development (2026-12-18) — see Current phase above.** Implementation, automated
 tests (app suite 59/1 — T08 environmental only; release-automation harness 73/73) and
 documentation are complete on the development branch. Remaining: manual visual verification

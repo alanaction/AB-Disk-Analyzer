@@ -18,9 +18,9 @@ fail closed, and never store credentials.
 | `Sign-PreparedRelease.ps1` | **HUMAN-OPERATOR ONLY.** Interactive masked-password signing of a prepared candidate with the production private key. Refuses non-interactive sessions; requires typed `SIGN` confirmation | NEVER by automation |
 | `Stage-Release.ps1` | uploads the signed trio (exe, latest.json, latest.json.sig) to `/staging/disk-analyzer/` over SFTP (OpenSSH, host-key verification intact); `-IncludeZip` additionally stages the portable ZIP after a strict preflight (exactly one unversioned `ABDiskAnalyzer.exe` entry, byte-identical to the standalone signed exe — mismatch refuses before any upload). The 3-artifact workflow is retained during the transition; the production manifest contract is unchanged (ZIP trust mechanism PROPOSED in SERVER-INTEGRATION-CONTRACT.md §3). Every run: remote pre-inspection of collisions (existing remote finals are backed down to a local backup directory first — backup failure is a hard refusal), upload under unique temporary names, remote size verification AND download-back SHA-256 verification of every temp upload (mismatch = cleanup + refusal), OpenSSH no-clobber rename to finals, finals re-verified by size and download-back hash, trigger content verified by download-back before the run is reported successful. `-Rehearse` uploads NOTHING except the DEPLOY-DRYRUN trigger and refuses unless the artifacts are already staged (verified by download-back hash); never creates VALIDATE or DEPLOY without explicit human action | staging transfer only; the server-side validation outcome stays PENDING |
 | `Get-ReleaseStatus.ps1` | read-only status report (PASS/FAIL/WARNING/PENDING/NOT APPLICABLE/UNKNOWN); never reports unknown as success; exit 1 iff any FAIL row | yes, on request |
-| `Manage-Release.ps1` | CENTRAL ENTRY POINT (STEP 69A): interactive menu (01–16) + individually invocable `-Action <name>`; colour-coded console; guided 20-stage release workflow with safe resume; approval gates (typed SIGN/STAGE/DRYRUN/PUBLISHED) refuse non-interactive sessions; structured release-history.jsonl in the deployment workspace. See RELEASE-MANAGER-GUIDE.md | yes, on request |
-| `Test-ProductionRelease.ps1` | read-only HTTPS production verification: size-capped manifest fetch, RSA-PSS signature verified BEFORE any field is trusted, tamper/redirect fail-closed, isolated temp directory, never executes downloads, `-TrustedHosts` seam for tests | yes, on request |
-| `Test-ReleaseAutomation.ps1` | §16 self-test harness: 96 tests (V1–V10, C1–C5, P1–P6, SG1–SG7, EV1–EV7, S1–S36, MG1–MG8, TP1–TP7, Z1–Z5, PR1–PR3, G1–G2) using fixture repos, disposable in-memory signing keys and a MOCKED sftp stub; production baseline probed read-only over HTTPS or via an offline file:/// mock baseline | yes, on request |
+| `Manage-Release.ps1` | CENTRAL ENTRY POINT (STEP 69A): interactive menu (01–16) + individually invocable `-Action <name>`; colour-coded console; guided 20-stage release workflow with safe resume that FAILS CLOSED (external-confirmation stages pause with exit code 3 and are never recorded as success; dependency-aware state invalidation revalidates every recorded identity before resume); approval gates (typed SIGN/STAGE/DRYRUN/PUBLISHED) refuse non-interactive sessions; structured release-history.jsonl in the deployment workspace. See RELEASE-MANAGER-GUIDE.md | yes, on request |
+| `Test-ProductionRelease.ps1` | read-only HTTPS production verification: size-capped manifest fetch, RSA-PSS signature verified BEFORE any field is trusted, tamper/redirect fail-closed, canonical portable-ZIP download URL contract (HTTPS, approved hostname, exact path/filename, no ports/query/fragment/userinfo, no redirects), bounded ZIP decompression with embedded-exe size+SHA cross-check against the authenticated standalone executable, isolated temp directory, never executes downloads, `-TrustedHosts` seam for tests | yes, on request |
+| `Test-ReleaseAutomation.ps1` | §16 self-test harness: 115 tests (V1–V10, C1–C5, P1–P6, SG1–SG7, EV1–EV7, S1–S36, MG1–MG8, WF1–WF14, TP1–TP12, Z1–Z5, PR1–PR3, G1–G2) using fixture repos, disposable in-memory signing keys and a MOCKED sftp stub; production baseline probed read-only over HTTPS or via an offline file:/// mock baseline | yes, on request |
 | `Test-UpdateManifest.ps1` | verifies a manifest+signature pair against a trust key (one implementation of the crypto contract) | yes |
 | `Test-EndToEndUpdate.ps1` | isolated end-to-end update suite with disposable keys (99.0.0 → 99.0.1) | yes, on request |
 | `Push-ClaudeChanges.ps1` | Stop-hook: pushes ONLY `development` when unpushed commits exist, after verifying remote URL + PRIVATE visibility (fail closed) | via Claude Code Stop hook |
@@ -79,6 +79,33 @@ GitHub Release. Those remain explicit human approvals (CLAUDE.md branch protecti
   reports the validation outcome as PENDING and never claims server success.
 - **No overwrite.** Prepare-Release refuses to overwrite an existing candidate directory;
   Stage-Release's rename step relies on OpenSSH's no-clobber rename.
+- **The guided workflow fails closed (STEP 69A.1).** Pending external outcomes are never
+  recorded as success: the server-validation, rehearsal-request and rehearsal-confirm
+  stages record a de-duplicated PENDING request, state the integration limitation
+  explicitly and PAUSE the workflow (exit code 3 = halted-pending-external-confirmation);
+  they are never written to completedStages and no upload or trigger is ever repeated
+  automatically because an external result is pending. A missing candidate or missing
+  signature can no longer let verify-candidate / verify-signed pass (the diagnostic
+  Get-ReleaseStatus.ps1 reports PENDING with exit 0 by design; the guided stages add
+  their own fail-closed existence checks). Resume never blindly trusts the saved state:
+  recorded identities (pending version, source commit, production baseline, EXE /
+  manifest / signature / ZIP SHA-256) are revalidated against current reality, and any
+  drift invalidates the affected stage AND every downstream stage, including earlier
+  human authorizations. Standalone CLI actions return meaningful exit codes (0 success,
+  1 failure, 2 unknown action, 3 halted-pending-external-confirmation).
+- **Strict post-publication verification.** `verify-published` resolves the intended
+  target version itself (it never depends on the operator remembering `-Version`); in
+  strict mode production must equal the intended version — an older or unexpected
+  baseline cannot count as success, and required checks never silently degrade to NOT RUN.
+  General read-only diagnostics may still report an older production baseline as PENDING.
+- **Canonical ZIP download URL contract.** The portable-ZIP download URL is built from
+  one shared template (HTTPS, abservers.com, exact path/filename
+  `/downloads/disk-analyzer/ABDiskAnalyzer-<v>-win-x64.zip`; no ports, query, fragment
+  or userinfo; no redirects). Verification distinguishes ZIP transport integrity from
+  embedded-exe authentication: the ZIP's embedded `ABDiskAnalyzer.exe` must match the
+  authenticated standalone executable's size and SHA-256, and the v1.2.0 production
+  manifest's checksums are NOT presented as authenticating the ZIP itself (that trust
+  mechanism is PROPOSED in SERVER-INTEGRATION-CONTRACT.md §3, Step 69B).
 - **Remote listings are normalized at a shared boundary.** Windows OpenSSH client output
   (command echoes, masked permissions `-rw-******`, `?` link counts, numeric uid/gid,
   absolute remote paths, timestamp vs year dates) is normalized to exact immediate child
@@ -117,7 +144,7 @@ above. Refusals are reported honestly, never worked around.
 
 ## 5. Self-test harness (§16)
 
-`Test-ReleaseAutomation.ps1` runs 96 tests, all against FIXTURES — never production:
+`Test-ReleaseAutomation.ps1` runs 115 tests, all against FIXTURES — never production:
 
 - **V1–V10** versioning: V1 auto-patch floor retains the pending version; V2 explicit
   target applied consistently (csproj/manifest/pending); V3 downgrade refused; V4 MAJOR
@@ -205,6 +232,21 @@ above. Refusals are reported honestly, never worked around.
   version/operation/result) and contains no secret-like strings; MG8 the guided workflow
   halts at the failing stage, saves state, and a second run RESUMES (prints "Resuming
   workflow" and revalidates completed stages).
+- **WF1–WF14** fail-closed guided workflow (STEP 69A.1, behavioral — end-to-end guided
+  runs against fixture repos, never source-text pattern matching): WF1 a pending server
+  validation pauses the workflow and is never recorded as success; WF2 a pending rehearsal
+  request pauses without recording success; WF3 resume never repeats a completed staging
+  upload; WF4 repeated server-validation requests are de-duplicated; WF5–WF10 dependency-
+  aware invalidation — a changed EXE identity invalidates every stage from build onward,
+  a changed manifest identity invalidates from prepare-candidate onward, a changed ZIP
+  identity invalidates from staging-authorize onward, a changed signature invalidates from
+  verify-signed onward, a changed source commit invalidates from build onward, and a
+  changed/un-authenticatable production baseline invalidates from production-baseline
+  onward (each check asserts the earliest-cut truncation of completedStages); WF11 corrupt
+  workflow state is quarantined and the workflow restarts fresh; WF12 readiness FAIL rows
+  block the workflow and the standalone readiness action exits non-zero; WF13
+  verify-published resolves the target version and matches a strict production baseline;
+  WF14 strict verification refuses an older production version as success.
 - **TP1–TP7** production HTTPS verification (Test-ProductionRelease.ps1): TP1 dead URLs
   exit non-zero with FAIL Transport rows; TP2 bad signature → "authentication failed -
   no manifest field is trusted"; TP3 tampered signature file rejected the same way;
@@ -212,6 +254,14 @@ above. Refusals are reported honestly, never worked around.
   download-URL trust and executable verification reported with the correct vocabulary
   (PENDING/PASS/FAIL/NOT RUN); TP6 product-page download link PASS on a good page,
   WARNING on a bad one; TP7 isolated temp directories fully cleaned up.
+- **TP8–TP12** canonical portable-ZIP download contract (STEP 69A.1): TP8 the generated
+  ZIP download URL matches the approved template exactly
+  (https://abservers.com/downloads/disk-analyzer/ABDiskAnalyzer-<v>-win-x64.zip);
+  TP9 the URL contract rejects every non-approved shape fail-closed (http, wrong host,
+  wrong path/filename, port, query, fragment, userinfo, redirects); TP10 the production
+  ZIP verification enforces the decompression limit; TP11 an embedded exe that differs
+  from the authenticated standalone executable is rejected; TP12 a correctly formed
+  portable ZIP is accepted (positive control).
 - **Z1–Z5** ZIP staging (Stage-Release.ps1 -IncludeZip): Z1 valid ZIP staged — remote
   has the 4 finals + VALIDATE trigger (no DEPLOY), remote ZIP byte-identical to local;
   Z2 missing ZIP artifact refuses before any upload; Z3 multi-entry ZIP refused

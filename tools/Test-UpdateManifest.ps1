@@ -30,7 +30,12 @@ param(
 
     [string]$ExpectedApplication = 'AB Disk Analyzer',
 
-    [string[]]$TrustedHosts = @('abservers.com')
+    [string[]]$TrustedHosts = @('abservers.com'),
+
+    # SEAM-ONLY switch (Step 69A.1): allows file:/// URLs for downloadUrl /
+    # releaseNotesUrl so the automated test harness can exercise the full contract
+    # offline. Defaults to OFF; production callers must never pass it.
+    [switch]$AllowFileScheme
 )
 
 $ErrorActionPreference = 'Stop'
@@ -126,19 +131,27 @@ foreach ($urlField in 'downloadUrl', 'releaseNotesUrl') {
         $failures.Add("$urlField is not an absolute URL.")
         continue
     }
-    if ($parsed.Scheme -ne 'https') {
+    if ($parsed.Scheme -eq 'file') {
+        if (-not $AllowFileScheme) {
+            $failures.Add("$urlField must be HTTPS.")
+        }
+        # file:/// URLs are seam-only fixtures; the trusted-host rule does not apply.
+    }
+    elseif ($parsed.Scheme -ne 'https') {
         $failures.Add("$urlField must be HTTPS.")
     }
-    $hostTrusted = $false
-    foreach ($trusted in $TrustedHosts) {
-        if ($parsed.Host.Equals($trusted, [System.StringComparison]::OrdinalIgnoreCase) -or
-            $parsed.Host.EndsWith('.' + $trusted, [System.StringComparison]::OrdinalIgnoreCase)) {
-            $hostTrusted = $true
-            break
+    else {
+        $hostTrusted = $false
+        foreach ($trusted in $TrustedHosts) {
+            if ($parsed.Host.Equals($trusted, [System.StringComparison]::OrdinalIgnoreCase) -or
+                $parsed.Host.EndsWith('.' + $trusted, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $hostTrusted = $true
+                break
+            }
         }
-    }
-    if (-not $hostTrusted) {
-        $failures.Add("$urlField host '$($parsed.Host)' is not a trusted host.")
+        if (-not $hostTrusted) {
+            $failures.Add("$urlField host '$($parsed.Host)' is not a trusted host.")
+        }
     }
 }
 
