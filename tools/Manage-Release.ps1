@@ -256,7 +256,7 @@ function Get-ChangelogReadiness {
 # ---------------------------------------------------------------------------
 function Get-CandidateInfo([string]$TargetVersion) {
     $dir = Join-Path $script:Workspace $TargetVersion
-    $info = [ordered]@{ Exists = $false; Dir = $dir; Files = @(); ExeSha = ''; ZipSha = ''; ManifestSha = ''; SignatureSha = ''; SignatureValid = 'NOT RUN' }
+    $info = [ordered]@{ Exists = $false; Dir = $dir; Files = @(); ExeSha = ''; ZipSha = ''; ManifestSha = ''; SignatureSha = ''; ReceiptSha = ''; SignatureValid = 'NOT RUN' }
     if (-not (Test-Path -LiteralPath $dir)) { return $info }
     $info.Exists = $true
     $exeName = '{0}-{1}.exe' -f $ReleaseConfig.ExecutableBaseName, $TargetVersion
@@ -269,24 +269,86 @@ function Get-CandidateInfo([string]$TargetVersion) {
     try { if (Test-Path -LiteralPath (Join-Path $dir $zipName)) { $info.ZipSha = Get-Sha256Hex (Join-Path $dir $zipName) } } catch { }
     try { if (Test-Path -LiteralPath (Join-Path $dir 'latest.json')) { $info.ManifestSha = Get-Sha256Hex (Join-Path $dir 'latest.json') } } catch { }
     try { if (Test-Path -LiteralPath (Join-Path $dir 'latest.json.sig')) { $info.SignatureSha = Get-Sha256Hex (Join-Path $dir 'latest.json.sig') } } catch { }
+    try { if (Test-Path -LiteralPath (Join-Path $dir 'SIGNING-RECEIPT.txt')) { $info.ReceiptSha = Get-Sha256Hex (Join-Path $dir 'SIGNING-RECEIPT.txt') } } catch { }
     # Signature verification is delegated to the ONE crypto contract tool.
+    # STEP 69A.2: -TrustKeyPath is MANDATORY for Test-UpdateManifest.ps1; without
+    # it the child always fails parameter binding, which silently turned every
+    # candidate signature check into 'FAIL' (approval always blocked, readiness
+    # row always FAIL). Pass the manager's seam-resolved trust key so both the
+    # production default and the -TrustKeyPath override work.
     if ((Test-Path -LiteralPath (Join-Path $dir 'latest.json')) -and (Test-Path -LiteralPath (Join-Path $dir 'latest.json.sig'))) {
-        $code = Invoke-ChildTool 'Test-UpdateManifest.ps1' @('-ManifestPath', (Join-Path $dir 'latest.json'), '-SignaturePath', (Join-Path $dir 'latest.json.sig'))
+        $code = Invoke-ChildTool 'Test-UpdateManifest.ps1' @('-ManifestPath', (Join-Path $dir 'latest.json'), '-SignaturePath', (Join-Path $dir 'latest.json.sig'), '-TrustKeyPath', $script:TrustKeyPath, '-ExpectedApplication', $ReleaseConfig.AppName, '-TrustedHosts', $ReleaseConfig.TrustedHosts)
         $info.SignatureValid = if ($code -eq 0) { 'PASS' } else { 'FAIL' }
     }
     return $info
 }
 
 function Get-SigningReceipt([string]$TargetVersion) {
+    <#
+        Step 69A.2 section 2: parses SIGNING-RECEIPT.txt in the EXACT format
+        written by Sign-PreparedRelease.ps1. The production signing tool appends
+        the explanatory annotation '<-- production deployment authorization value'
+        to the Manifest SHA-256 line; the OLD parser kept that annotation inside
+        the checksum value, so every legitimate production receipt reported a
+        spurious MISMATCH. This parser recognises the supported format and fails
+        CLOSED (returns $null) unless:
+          - every required hash field (Manifest / Executable / ZIP / Signature
+            SHA-256) is present EXACTLY ONCE (duplicate = ambiguous = reject),
+          - every hash value is EXACTLY 64 hexadecimal characters (the trailing
+            annotation / byte-count suffix is stripped, never retained),
+          - the 'Signature verification against the production public trust key'
+            field is present and reports PASS.
+        Unknown extra lines are tolerated (the format may gain fields); the
+        required fields above are the enforced contract.
+    #>
     $dir = Join-Path $script:Workspace $TargetVersion
     $p = Join-Path $dir 'SIGNING-RECEIPT.txt'
     if (-not (Test-Path -LiteralPath $p)) { return $null }
-    $receipt = [ordered]@{}
-    foreach ($line in [System.IO.File]::ReadAllLines($p)) {
-        $idx = $line.IndexOf(':')
-        if ($idx -gt 0) { $receipt[$line.Substring(0, $idx).Trim()] = $line.Substring($idx + 1).Trim() }
+    try {
+        $seen = @{}          # normalized key -> occurrence count
+        $firstValue = @{}    # normalized key -> first raw value
+        $order = New-Object System.Collections.ArrayList
+        foreach ($line in [System.IO.File]::ReadAllLines($p)) {
+            $idx = $line.IndexOf(':')
+            if ($idx -le 0) { continue }
+            $key = $line.Substring(0, $idx).Trim()
+            $val = $line.Substring($idx + 1).Trim()
+            $nk = $key.ToLowerInvariant()
+            if ($seen.ContainsKey($nk)) { $seen[$nk] = $seen[$nk] + 1 }
+            else { $seen[$nk] = 1; $firstValue[$nk] = $val; $null = $order.Add($nk) }
+        }
+        # Required hash fields: exactly one occurrence each, exactly 64 hex chars.
+        $required = @('manifest sha-256', 'executable sha-256', 'zip sha-256', 'signature sha-256')
+        $hashes = [ordered]@{}
+        foreach ($rk in $required) {
+            if (-not $seen.ContainsKey($rk)) { return $null }
+            if ($seen[$rk] -ne 1) { return $null }
+            $val = [string]$firstValue[$rk]
+            $m = [regex]::Match($val, '^([0-9a-fA-F]{64})(\s|$)')
+            if (-not $m.Success) { return $null }
+            $hashes[$rk] = $m.Groups[1].Value
+        }
+        # The receipt's own verification line must be present and PASS.
+        $verKey = 'signature verification against the production public trust key'
+        if (-not $seen.ContainsKey($verKey)) { return $null }
+        if ($seen[$verKey] -ne 1) { return $null }
+        if (([string]$firstValue[$verKey]).Trim() -ine 'PASS') { return $null }
+        # Informational fields (tolerated when absent; duplicated = reject).
+        $receipt = [ordered]@{
+            ManifestSha256    = $hashes['manifest sha-256']
+            ExecutableSha256  = $hashes['executable sha-256']
+            ZipSha256         = $hashes['zip sha-256']
+            SignatureSha256   = $hashes['signature sha-256']
+            SignatureVerification = ([string]$firstValue[$verKey]).Trim()
+        }
+        foreach ($opt in @('signed (utc)', 'candidate dir', 'trust anchor', 'production baseline')) {
+            if ($seen.ContainsKey($opt) -and ($seen[$opt] -ne 1)) { return $null }
+            $receipt[$opt] = if ($seen.ContainsKey($opt)) { [string]$firstValue[$opt] } else { '' }
+        }
+        return $receipt
+    } catch {
+        return $null
     }
-    return $receipt
 }
 
 # ---------------------------------------------------------------------------
@@ -444,6 +506,23 @@ function Invoke-VerifyCandidate {
 }
 
 function Invoke-SignAction {
+    # Step 69A.2 section 4: Windows PowerShell ISE 5.1 cannot reliably deliver an
+    # interactive password prompt to a child console process (ISE hosts its own
+    # script pane; the child's Read-Host does not attach to a real console the way
+    # a normal powershell.exe window does). Fail CLOSED here rather than risk an
+    # apparently-hung signing process or an insecure workaround. The ABDA_SIMULATE_ISE_HOST
+    # seam lets the automated test harness exercise this refusal offline; faking it
+    # can only ever cause a refusal, never bypass one.
+    $isIseHost = ($Host.Name -eq 'Windows PowerShell ISE Host') -or ($env:ABDA_SIMULATE_ISE_HOST -eq '1')
+    if ($isIseHost) {
+        Write-Bad 'Windows PowerShell ISE detected - interactive production signing is REFUSED in ISE.'
+        Write-Info 'Production signing requires a real interactive console so Sign-PreparedRelease.ps1 can prompt for the key password securely.'
+        Write-Info 'Open a NORMAL Windows PowerShell console (powershell.exe, not ISE) and run:'
+        Write-Info ("  powershell.exe -NoProfile -ExecutionPolicy Bypass -File ""{0}"" -Action sign" -f (Join-Path $script:ToolsDir 'Manage-Release.ps1'))
+        Write-Info 'Never pass the signing password on the command line and never store it in plaintext; the prompt is the only supported channel.'
+        Write-History 'sign' 'Failed' 'ISE host refused - interactive password prompting is not supported inside ISE; use a normal Windows PowerShell console'
+        return 1
+    }
     Write-Heading 'Production signing - HUMAN OPERATOR ONLY'
     Write-Bad 'This action signs the prepared candidate for production deployment.'
     Write-Info 'The private signing key never leaves this workstation; the password is prompted by Sign-PreparedRelease.ps1 itself.'
@@ -551,16 +630,29 @@ function Show-ApprovalSummary {
     if ($receipt) {
         Write-Info '--- SIGNING-RECEIPT.txt (independent authorization source) ---'
         foreach ($k in $receipt.Keys) { Write-Info ("  {0}: {1}" -f $k, $receipt[$k]) }
-        # Cross-check: the receipt's manifest hash must equal the file on disk NOW.
-        $manifestKey = $receipt.Keys | Where-Object { $_ -match 'Manifest SHA-256' } | Select-Object -First 1
-        if ($manifestKey -and $cand.ManifestSha -and ($receipt[$manifestKey] -ne $cand.ManifestSha)) {
-            Write-Bad 'MISMATCH: signing receipt manifest hash differs from the manifest on disk - candidate changed after signing. Do NOT stage.'
-            $blocking = 1
-        } elseif ($manifestKey) {
-            Write-Ok 'Signing receipt manifest hash matches the manifest currently on disk.'
+        # Step 69A.2 section 2: cross-check EVERY applicable receipt hash against the
+        # artifact actually on disk now (case-insensitive). An empty candidate hash
+        # (artifact missing/changed) is a MISMATCH, never a pass.
+        $checks = @(
+            @('Manifest SHA-256',    $receipt.ManifestSha256,   $cand.ManifestSha,   'latest.json'),
+            @('Executable SHA-256',  $receipt.ExecutableSha256,  $cand.ExeSha,        'executable'),
+            @('ZIP SHA-256',         $receipt.ZipSha256,          $cand.ZipSha,        'portable ZIP'),
+            @('Signature SHA-256',   $receipt.SignatureSha256,   $cand.SignatureSha,  'detached signature')
+        )
+        foreach ($chk in $checks) {
+            $name = $chk[0]; $want = $chk[1]; $have = [string]$chk[2]
+            if (-not $have) {
+                Write-Bad ("MISMATCH: signing receipt {0} field is present but the {1} is missing from the candidate directory - do NOT stage." -f $name, $chk[3])
+                $blocking = 1
+            } elseif ($want -ine $have) {
+                Write-Bad ("MISMATCH: signing receipt {0} differs from the {1} on disk - candidate changed after signing. Do NOT stage." -f $name, $chk[3])
+                $blocking = 1
+            } else {
+                Write-Ok ("Signing receipt {0} matches the {1} currently on disk." -f $name, $chk[3])
+            }
         }
     } else {
-        Write-Warn 'No SIGNING-RECEIPT.txt - candidate is NOT signed. Staging must not proceed.'
+        Write-Warn 'No SIGNING-RECEIPT.txt (or the receipt does not match the supported format) - candidate is NOT signed or evidence is invalid. Staging must not proceed.'
         $blocking = 1
     }
     $git = Get-GitInfo
@@ -587,7 +679,13 @@ function Invoke-VerifyPublished {
     # mandatory gate must never silently become NOT RUN.
     $effVersion = $Version
     if (-not $effVersion) { try { $effVersion = Get-TargetVersion } catch { $effVersion = '' } }
-    if ($effVersion) { $args += @('-ExpectedVersion', $effVersion) }
+    if ($effVersion) {
+        $args += @('-ExpectedVersion', $effVersion)
+        # Step 69A.2 section 3: pass the candidate directory derived from the resolved
+        # workspace + target version so the strict candidate evidence rows compare the
+        # INTENDED candidate byte-for-byte (missing candidate fails closed under -Strict).
+        $args += @('-CandidateDir', (Join-Path $script:Workspace $effVersion))
+    }
     $code = Invoke-ChildTool 'Test-ProductionRelease.ps1' $args
     Write-History 'verify-published' $(if ($code -eq 0) { 'Verified' } else { 'Failed' }) ("exit {0}; expected {1}" -f $code, $(if ($effVersion) { $effVersion } else { '(unresolved)' }))
     return $code
@@ -699,6 +797,11 @@ function Invoke-GuidedWorkflow {
     $state = Read-WorkflowState
     $completed = @()
     $pendingPause = $false
+    # Step 69A.2 §1: identity fields recorded in a PREVIOUS session must survive
+    # this run's state rebuild. The flag is set only for a structurally valid resume
+    # of the SAME target version; a fresh start or a version-mismatch restart never
+    # trusts prior state.
+    $trustedResume = $false
     if ($state -and $state.schemaVersion -eq 1) {
         # SAFE RESUME: never blindly trust prior records - revalidate identity.
         if ($state.pendingVersion -ne $target) {
@@ -715,13 +818,51 @@ function Invoke-GuidedWorkflow {
             $dropped = @($raw | Where-Object { $sanitized -notcontains $_ })
             if ($dropped.Count -gt 0) { Write-Warn ("Workflow state gap detected; stages from '{0}' onward will re-execute." -f $dropped[0]) }
             $completed = $sanitized
+            $trustedResume = $true
             Write-Info ("Resuming workflow. Completed stages: {0}" -f ($completed -join ', '))
+            # STEP 69A.2 §1: external-confirmation stages are NEVER trusted from
+            # recorded state, even when the completedStages array is contiguous and
+            # well-formed. Server validation, rehearsal request and rehearsal
+            # confirmation require independent server-side evidence that does not
+            # exist on this workstation until Step 69B, so any claimed completion
+            # is truncated at the first external stage and re-executed (pausing the
+            # workflow for independent confirmation).
+            $externalKeys = @('server-validation', 'rehearsal-request', 'rehearsal-confirm')
+            $firstExternal = -1
+            for ($i = 0; $i -lt $completed.Count; $i++) { if ($externalKeys -contains $completed[$i]) { $firstExternal = $i; break } }
+            if ($firstExternal -ge 0) {
+                Write-Warn ("Workflow state claimed completion of external-confirmation stage(s) starting at '{0}'. External outcomes are never trusted from local state - that stage re-executes and PAUSES the workflow for independent confirmation." -f $completed[$firstExternal])
+                $completed = @($completed | Select-Object -First $firstExternal)
+            }
             # DEPENDENCY-AWARE INVALIDATION: a recorded identity value that is
             # non-empty and no longer matches current reality invalidates that
             # dependency's stage AND every downstream stage - including previously
             # recorded human authorizations. Empty recorded values mean 'not
             # recorded yet' and never trigger invalidation.
             $driftStages = @()
+            # STEP 69A.2 §1: EVIDENCE REQUIREMENT. A stage claimed completed in the
+            # state file must carry its corresponding identity evidence; a missing
+            # field invalidates that stage and every downstream stage (earliest-cut
+            # truncation below). An editable completedStages array alone can never
+            # establish signing, verification or staging success.
+            $evidenceMap = [ordered]@{
+                'production-baseline' = @('baselineVersion')
+                'build'               = @('sourceCommit')
+                'verify-candidate'     = @('exeSha256', 'manifestSha256')
+                'sign'                 = @('signingReceiptSha256')
+                'verify-signed'         = @('signatureSha256')
+                'stage'                 = @('zipSha256')
+            }
+            foreach ($k in $completed) {
+                if ($evidenceMap.Contains($k)) {
+                    foreach ($f in $evidenceMap[$k]) {
+                        if ([string]::IsNullOrWhiteSpace([string]$state.$f)) {
+                            Write-Bad ("Completed stage '{0}' is claimed but its required identity evidence '{1}' is missing from workflow state - the stage and all downstream stages are invalidated." -f $k, $f)
+                            $driftStages += $k
+                        }
+                    }
+                }
+            }
             $cand = $null
             $needCand = (-not [string]::IsNullOrWhiteSpace([string]$state.exeSha256)) -or
                         (-not [string]::IsNullOrWhiteSpace([string]$state.manifestSha256)) -or
@@ -743,6 +884,26 @@ function Invoke-GuidedWorkflow {
             if (-not [string]::IsNullOrWhiteSpace([string]$state.zipSha256)) {
                 $cur = if ($cand -and $cand.Exists) { [string]$cand.ZipSha } else { '' }
                 if ([string]$state.zipSha256 -ne $cur) { $driftStages += 'staging-authorize'; Write-Bad 'Recorded ZIP SHA-256 no longer matches the candidate on disk (ZIP changed or missing) - stages from staging-authorize onward are invalidated.' }
+            }
+            # STEP 69A.2 §1: the signing receipt is independent authorization
+            # evidence. A recorded receipt identity that no longer matches the
+            # receipt file on disk (changed, replaced or deleted) invalidates the
+            # sign stage and everything downstream.
+            if (-not [string]::IsNullOrWhiteSpace([string]$state.signingReceiptSha256)) {
+                $cur = ''
+                try {
+                    $rcpt = Join-Path (Join-Path $script:Workspace $target) 'SIGNING-RECEIPT.txt'
+                    if (Test-Path -LiteralPath $rcpt) { $cur = Get-Sha256Hex $rcpt }
+                } catch { }
+                if ([string]$state.signingReceiptSha256 -ne $cur) { $driftStages += 'sign'; Write-Bad 'Recorded signing-receipt identity no longer matches the receipt on disk (receipt changed or missing) - stages from sign onward are invalidated.' }
+            }
+            # STEP 69A.2 §1: the IncludeZip preference is part of the staging
+            # decision. A recorded preference that differs from the current
+            # invocation invalidates staging-authorize and everything downstream -
+            # a staging authorization must never carry over to a different ZIP policy.
+            if (-not [string]::IsNullOrWhiteSpace([string]$state.includeZip)) {
+                $cur = if ($IncludeZip) { 'true' } else { 'false' }
+                if ([string]$state.includeZip -ne $cur) { $driftStages += 'staging-authorize'; Write-Bad ("Recorded IncludeZip preference ('{0}') differs from the current invocation ('{1}') - stages from staging-authorize onward are invalidated." -f [string]$state.includeZip, $cur) }
             }
             if (-not [string]::IsNullOrWhiteSpace([string]$state.sourceCommit)) {
                 $cur = ''
@@ -768,7 +929,19 @@ function Invoke-GuidedWorkflow {
             }
         }
     }
-    $newState = [ordered]@{ schemaVersion = 1; pendingVersion = $target; completedStages = @(); baselineVersion = ''; sourceCommit = ''; exeSha256 = ''; manifestSha256 = ''; signatureSha256 = ''; zipSha256 = ''; updatedUtc = '' }
+    # STEP 69A.2 §1: the rebuilt state MUST preserve previously validated identity
+    # fields across successive resumes. The old code rebuilt every identity field
+    # empty, so the FIRST resume silently destroyed the drift-detection evidence
+    # (all downstream invalidation checks saw empty values and could never fire).
+    # Preservation is one-way per field: a recorded value is carried forward only
+    # when it was non-empty; re-executing stages overwrite it with fresh reality.
+    $newState = [ordered]@{ schemaVersion = 1; pendingVersion = $target; completedStages = @(); baselineVersion = ''; sourceCommit = ''; exeSha256 = ''; manifestSha256 = ''; signatureSha256 = ''; zipSha256 = ''; signingReceiptSha256 = ''; includeZip = ''; updatedUtc = '' }
+    if ($trustedResume) {
+        foreach ($f in @('baselineVersion', 'sourceCommit', 'exeSha256', 'manifestSha256', 'signatureSha256', 'zipSha256', 'signingReceiptSha256', 'includeZip')) {
+            $v = [string]$state.$f
+            if (-not [string]::IsNullOrWhiteSpace($v)) { $newState[$f] = $v }
+        }
+    }
     foreach ($s in $stages) {
         if ($completed -contains $s.Key) { Write-Info ("[done]   {0}" -f $s.Label); $newState.completedStages += $s.Key; continue }
         Write-Heading ("Stage: {0}  [{1}]" -f $s.Label, $s.Key)
@@ -810,7 +983,17 @@ function Invoke-GuidedWorkflow {
                     if ($ok) { $newState.exeSha256 = [string]$cand.ExeSha; $newState.manifestSha256 = [string]$cand.ManifestSha }
                 }
                 'signing-authorize' { Read-Required 'Type AUTHORIZE-SIGN to proceed to signing: ' 'AUTHORIZE-SIGN'; $ok = $true }
-                'sign' { $ok = ((Invoke-SignAction) -eq 0) }
+                'sign' {
+                    $ok = ((Invoke-SignAction) -eq 0)
+                    # STEP 69A.2 §1: record the signing receipt's identity so a
+                    # later resume can revalidate it against the file on disk.
+                    if ($ok) {
+                        try {
+                            $rcpt = Join-Path (Join-Path $script:Workspace $target) 'SIGNING-RECEIPT.txt'
+                            if (Test-Path -LiteralPath $rcpt) { $newState.signingReceiptSha256 = Get-Sha256Hex $rcpt }
+                        } catch { }
+                    }
+                }
                 'verify-signed' {
                     $ok = ((Invoke-VerifyCandidate) -eq 0)
                     # FAIL-CLOSED: a missing signature must never cause signed-candidate
@@ -823,7 +1006,15 @@ function Invoke-GuidedWorkflow {
                 'staging-authorize' { Read-Required 'Type AUTHORIZE-STAGE to proceed to staging: ' 'AUTHORIZE-STAGE'; $ok = $true }
                 'stage' {
                     $ok = ((Invoke-StageAction) -eq 0)
-                    if ($ok) { try { $newState.zipSha256 = [string](Get-CandidateInfo $target).ZipSha } catch { } }
+                    if ($ok) {
+                        try {
+                            $newState.zipSha256 = [string](Get-CandidateInfo $target).ZipSha
+                            # STEP 69A.2 §1: the ZIP policy in effect is part of the
+                            # staging decision; record it so a resume with a different
+                            # -IncludeZip preference invalidates staging onward.
+                            $newState.includeZip = if ($IncludeZip) { 'true' } else { 'false' }
+                        } catch { }
+                    }
                 }
                 # FAIL-CLOSED EXTERNAL-CONFIRMATION STAGES (Step 69A.1). A successful
                 # SFTP transfer proves TRANSFER ONLY; server validation and rehearsal

@@ -1,6 +1,8 @@
 # RELEASE-MANAGER-GUIDE.md - operator guide (tools\Manage-Release.ps1)
 
-Windows PowerShell 5.1 / ISE compatible. ASCII-only. No module dependencies.
+Windows PowerShell 5.1 compatible (the interactive menu also runs in the ISE, but
+production SIGNING is REFUSED inside ISE - use a real console; see §3). ASCII-only.
+No module dependencies.
 Manage-Release.ps1 is the single central entry point for the AB Disk Analyzer release
 cycle; it consolidates the existing toolchain (it never replaces it - every action runs
 the existing tools as separate child processes, so no child can terminate the session).
@@ -33,7 +35,7 @@ tools\ReleaseConfiguration.ps1.
 | 01 | status | Release status report (Get-ReleaseStatus.ps1 rows, verbatim) |
 | 02 | readiness | Release readiness dashboard (consolidated PASS/FAIL/WARNING/PENDING/NOT RUN/UNKNOWN/NOT APPLICABLE rows) |
 | 03 | app-tests | Run the application test suite (dotnet test harness) |
-| 04 | automation-tests | Run the release-automation self-test harness (115 tests) |
+| 04 | automation-tests | Run the release-automation self-test harness (138 tests) |
 | 05 | prepare | Prepare release candidate (Prepare-Release.ps1: preflight, test gate, mandatory win-x64 profile) |
 | 06 | verify | Verify prepared candidate (Get-ReleaseStatus.ps1 + manifest signature verification) |
 | 07 | sign | Production signing - HUMAN-OPERATOR ONLY (Sign-PreparedRelease.ps1; interactive masked password; refuses non-interactive sessions) |
@@ -60,7 +62,7 @@ changed. This is by design: production signing and staging are human decisions.
 {workspace}\release-workflow-state.json. Re-running resumes: completed stages are
 revalidated, the failed stage is re-executed.
 
-FAIL-CLOSED BEHAVIOUR (STEP 69A.1):
+FAIL-CLOSED BEHAVIOUR (STEP 69A.1 + 69A.2):
 
 - External-confirmation stages (15 server-validation, 16 rehearsal-request, 17
   rehearsal-confirm) NEVER record success. A successful SFTP transfer proves transfer
@@ -78,6 +80,20 @@ FAIL-CLOSED BEHAVIOUR (STEP 69A.1):
   stage AND every downstream stage - including previously recorded human authorizations -
   cutting the completed list at the EARLIEST invalidated stage. Corrupt or version-mismatched
   state is quarantined/restarted rather than trusted.
+- Resume hardening (STEP 69A.2): identity fields recorded in an EARLIER session survive
+  every state rebuild on a structurally valid resume of the same target version (a fresh
+  start or version-mismatch restart never trusts prior state); an EVIDENCE MAP makes each
+  identity-bearing stage (production-baseline, build, verify-candidate, sign,
+  verify-signed, stage) require its own identity field in the workflow state - a claimed
+  stage without its evidence is invalidated along with everything downstream, so an
+  editable completedStages array alone can never establish success; external-confirmation
+  stages are stripped from claimed completions on EVERY resume (local state can never
+  attest a server outcome); drift of the signing-receipt identity (changed/replaced/
+  deleted SIGNING-RECEIPT.txt) invalidates the sign stage onward, and an -IncludeZip
+  preference drift invalidates staging-authorize onward.
+- Signing is refused inside the Windows PowerShell ISE host (its script pane cannot
+  reliably deliver an interactive masked password to the child signing process); the
+  refusal is recorded in release-history.jsonl. Use a normal powershell.exe console.
 - Exit codes: 0 success, 1 failure, 2 unknown action, 3 halted-pending-external-
   confirmation. Standalone CLI actions return the same meaningful codes.
 

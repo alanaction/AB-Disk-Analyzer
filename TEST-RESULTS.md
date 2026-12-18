@@ -1,6 +1,78 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
-## Release-tooling corrections (STEP 69A.1) — 2026-12-18 (CURRENT)
+## Release-tooling hardening (STEP 69A.2) — 2026-12-18 (CURRENT)
+
+Release-tooling hardening only: application version remains 1.2.1 (no increment), no
+application source file was modified, work on development only. Every change below is
+covered by NEW behavioral regression tests run end-to-end against fixture repos with
+disposable in-memory signing keys and mocked sftp; no security assertion was weakened
+and every pre-existing test was retained.
+
+- **Claude-executed release-automation self-test (2026-12-18):**
+  `powershell -NoProfile -ExecutionPolicy Bypass -File tools\Test-ReleaseAutomation.ps1` →
+  **138 tests | PASS 138 | FAIL 0 | UNKNOWN 0 | SKIPPED 0.** Suite expanded 115 → 138
+  with WF15–WF20 (resume identity-evidence preservation across consecutive resumes;
+  candidate-exe replacement invalidating build onward; evidence-map enforcement — a
+  claimed stage without its identity evidence is invalidated; IncludeZip-preference drift
+  invalidating staging onward; a fully forged state file cannot establish success; the
+  staging gate refusing a non-interactive session), RS1–RS9 (signing-receipt parser
+  fail-closed battery — deleted / missing-field / duplicated-field / non-64-hex /
+  failed-verification receipts all rejected; uppercase-hash cross-check; post-signing
+  candidate change blocking; ISE-host signing refusal) and TP13–TP20 (`-Strict`
+  production verification: full-positive control, tampered candidate manifest/signature
+  escalating WARNING→FAIL, absent candidate escalating four NOT RUN evidence rows→FAIL,
+  product-page links outside the disk-analyzer directory and missing links escalating
+  WARNING→FAIL, bare relative href resolution, expected-version PENDING/FAIL semantics).
+  All 115 pre-existing tests retained and passing. No production connection, upload,
+  trigger or signing occurred; fixtures use file:/// and dead-port seams only.
+- **Harness-fixture defect found and fixed during this cycle (not a product defect):**
+  the first harness run failed 22 WF/RS tests because the new
+  `New-EvidenceWorkflowFixture` helper did not return its `Args` property, so every
+  managed-run test invoked Manage-Release.ps1 without -ProjectRoot/-Workspace/
+  -PendingStatePath. Fixed in tools\Test-ReleaseAutomation.ps1; the re-run above is the
+  authoritative result.
+- **Claude-executed application suite (2026-12-18):**
+  `dotnet run --project tests/ABDiskAnalyzer.Tests -c Release` →
+  **Passed: 62 — Failed: 0 — Skipped: 0 — Elapsed: 9.9 s** (T08 PASSED in this session).
+  Build: `dotnet build ABDiskAnalyzer.slnx -c Release` — 0 warnings, 0 errors. No
+  application source file was modified by this task.
+- **Confirmed defects and their root causes (all corrected):**
+  (1) Get-CandidateInfo invoked Test-UpdateManifest.ps1 WITHOUT -TrustKeyPath, so the
+  child always failed parameter binding and EVERY candidate signature check silently
+  reported FAIL (approval always blocked, readiness row always FAIL) — the trust key is
+  now passed explicitly (seam-resolved), so both the production default and the
+  -TrustKeyPath override work. (2) The old Get-SigningReceipt parser kept the production
+  signing tool's "<-- production deployment authorization value" annotation inside the
+  checksum value, so every legitimate production receipt reported a spurious MISMATCH —
+  the parser now recognises the supported format exactly and fails closed (null) unless
+  every required hash field appears exactly once with exactly 64 hex characters and the
+  receipt's own verification line reports PASS. (3) The approval summary cross-checked
+  only the manifest hash — it now cross-checks ALL FOUR receipt hashes (manifest,
+  executable, ZIP, detached signature) against the artifacts on disk NOW; a missing
+  artifact is a blocking MISMATCH, never a pass. (4) Test-ProductionRelease.ps1 accepted
+  any well-shaped manifest ZIP URL and only filename-matched product-page links — in
+  production mode the manifest ZIP URL must now BE the canonical production ZIP URL
+  (exact match) and product-page links must resolve EXACTLY to the canonical EXE/ZIP
+  URLs (userinfo/query/fragment/non-default-port rejected); both candidate manifest and
+  candidate detached signature are now compared byte-for-byte against the downloaded
+  production bytes, and all four candidate evidence rows are MANDATORY under -Strict
+  (missing evidence escalates to FAIL, never silently successful). (5) Guided-workflow
+  resume destroyed its own drift-detection evidence — the state rebuild zeroed every
+  identity field, so the FIRST resume could never fire an invalidation check; recorded
+  identity fields now survive structurally valid resumes of the same target version, an
+  evidence map makes each identity-bearing stage require its identity field, external-
+  confirmation stages are stripped from claimed completions on EVERY resume, and
+  signing-receipt identity drift plus -IncludeZip preference drift now invalidate the
+  affected stages and everything downstream. (6) Invoke-SignAction now refuses to run
+  inside the Windows PowerShell ISE host (the ISE script pane cannot reliably deliver an
+  interactive masked password to the child signing process) — fail closed, refusal
+  recorded in release-history.jsonl, with an ABDA_SIMULATE_ISE_HOST seam exercised by
+  RS9.
+- **Production state:** unchanged and untouched by this task — nothing was prepared,
+  signed, staged, validated, deployed, tagged, merged or published; production remains
+  1.2.0.
+
+## Release-tooling corrections (STEP 69A.1) — 2026-12-18
 
 Release-tooling correction only: application version remains 1.2.1 (no increment), no
 application source file was modified, work on development only. An independent source

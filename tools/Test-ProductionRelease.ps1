@@ -121,7 +121,8 @@ $script:StrictRows = @(
     'ZIP URL contract', 'Portable ZIP verification', 'ZIP structure (single unversioned entry)',
     'ZIP decompression limit', 'ZIP embedded exe size', 'ZIP embedded exe identity',
     'Product page availability', 'Product page download link', 'Product page ZIP download link',
-    'Local candidate vs production', 'Local candidate ZIP vs production'
+    'Local candidate vs production', 'Local candidate ZIP vs production',
+    'Local candidate manifest vs production', 'Local candidate signature vs production'
 )
 
 $script:Failures = 0
@@ -345,13 +346,27 @@ try {
         }
         $expectedZipName = '{0}-{1}-win-x64.zip' -f $ReleaseConfig.ExecutableBaseName, $ver
         $zipShapeOk = Test-ApprovedDownloadUrl -Url $zipUrl -TrustedHosts $trustedHosts -ExpectedFileName $expectedZipName -AllowFileScheme:$script:SeamMode
+        # Step 69A.2 section 3: in PRODUCTION mode a ZIP URL supplied through the
+        # manifest must BE the canonical production ZIP URL (exact string match),
+        # never merely a well-shaped URL on an approved host or path.
+        $zipCanonicalOk = $true
+        $zipCanonicalDetail = ''
+        if ($zipUrl -and -not $script:SeamMode) {
+            $canonicalZipUrl = Get-ReleaseDownloadUrl -Version $ver -Kind Zip
+            if ($zipUrl -cne $canonicalZipUrl) {
+                $zipCanonicalOk = $false
+                $zipCanonicalDetail = ("manifest zipDownloadUrl '{0}' is not the canonical ZIP URL '{1}'" -f $zipUrl, $canonicalZipUrl)
+            }
+        }
         $zipPath = Join-Path $tmp 'downloaded-win-x64.zip'
         $entryCap = if ($MaxEntryBytes -gt 0) { $MaxEntryBytes } else { $MaxArtifactBytes }
         $downloadedZipSha = ''
         if ($zipUrl) {
-            if (-not $zipShapeOk) {
-                Report 'FAIL' 'ZIP URL contract' ("'{0}' does not satisfy the ZIP URL contract (expected filename '{1}'; origin: {2})" -f $zipUrl, $expectedZipName, $zipUrlOrigin)
-                Report 'NOT RUN' 'Portable ZIP verification' 'ZIP URL failed the shape contract - nothing fetched'
+            if (-not $zipShapeOk -or -not $zipCanonicalOk) {
+                $zipFailDetail = ("'{0}' does not satisfy the ZIP URL contract (expected filename '{1}'; origin: {2})" -f $zipUrl, $expectedZipName, $zipUrlOrigin)
+                if (-not $zipCanonicalOk) { $zipFailDetail += '; ' + $zipCanonicalDetail }
+                Report 'FAIL' 'ZIP URL contract' $zipFailDetail
+                Report 'NOT RUN' 'Portable ZIP verification' 'ZIP URL failed the shape/canonical contract - nothing fetched'
             } elseif (-not $exeHashOk) {
                 Report 'NOT RUN' 'Portable ZIP verification' 'executable download verification failed'
             } else {
@@ -391,6 +406,10 @@ try {
         }
 
         # --- 5. Local candidate comparison (when a candidate exists) --------------------------
+        # Step 69A.2 section 3: under -Strict ALL FOUR candidate evidence pieces
+        # (executable, portable ZIP, manifest, detached signature) are MANDATORY -
+        # missing evidence escalates to FAIL (StrictRows) and must never silently
+        # result in successful verification. Outside -Strict the rows stay diagnostic.
         $candDir = $CandidateDir
         if (-not $candDir) {
             try {
@@ -420,7 +439,32 @@ try {
                     else { Report 'WARNING' 'Local candidate ZIP vs production' ("local candidate ZIP differs from the downloaded production ZIP ({0} vs {1})" -f $localZipSha, $downloadedZipSha) }
                 } else { Report 'NOT RUN' 'Local candidate ZIP vs production' 'production ZIP was not downloaded' }
             } else { Report 'NOT RUN' 'Local candidate ZIP vs production' 'candidate ZIP not present' }
-        } else { Report 'NOT RUN' 'Local candidate comparison' 'no prepared candidate found' }
+            # Step 69A.2 section 3: byte-for-byte SHA-256 comparison of the
+            # candidate's update manifest and detached signature against the
+            # DOWNLOADED production bytes. A different-but-validly-signed manifest
+            # for the same version is therefore caught, not just accepted.
+            $localManifestFile = Join-Path $candDir 'latest.json'
+            if (Test-Path -LiteralPath $localManifestFile) {
+                $localManifestSha = Get-Sha256Hex $localManifestFile
+                $prodManifestSha = Get-Sha256Hex $manifestPath
+                if ($localManifestSha -eq $prodManifestSha) { Report 'PASS' 'Local candidate manifest vs production' 'candidate latest.json is byte-identical to the authenticated production manifest' }
+                else { Report 'WARNING' 'Local candidate manifest vs production' ("candidate latest.json differs from the production manifest ({0} vs {1})" -f $localManifestSha, $prodManifestSha) }
+            } else { Report 'NOT RUN' 'Local candidate manifest vs production' 'candidate latest.json not present' }
+            $localSigFile = Join-Path $candDir 'latest.json.sig'
+            if (Test-Path -LiteralPath $localSigFile) {
+                $localSigSha = Get-Sha256Hex $localSigFile
+                $prodSigSha = Get-Sha256Hex $sigPath
+                if ($localSigSha -eq $prodSigSha) { Report 'PASS' 'Local candidate signature vs production' 'candidate latest.json.sig is byte-identical to the production detached signature' }
+                else { Report 'WARNING' 'Local candidate signature vs production' ("candidate latest.json.sig differs from the production signature ({0} vs {1})" -f $localSigSha, $prodSigSha) }
+            } else { Report 'NOT RUN' 'Local candidate signature vs production' 'candidate latest.json.sig not present' }
+        } else {
+            # No prepared candidate: under -Strict every mandatory candidate row
+            # escalates to FAIL (StrictRows) - missing evidence is never success.
+            Report 'NOT RUN' 'Local candidate vs production' 'no prepared candidate found'
+            Report 'NOT RUN' 'Local candidate ZIP vs production' 'no prepared candidate found'
+            Report 'NOT RUN' 'Local candidate manifest vs production' 'no prepared candidate found'
+            Report 'NOT RUN' 'Local candidate signature vs production' 'no prepared candidate found'
+        }
     } else {
         Report 'NOT RUN' 'Manifest contract checks' 'manifest not authenticated'
     }
@@ -442,17 +486,37 @@ try {
             $baseUri = New-Object System.Uri($productPageUrl)
             $exeLinkOk = $false
             $zipLinkOk = $false
+            # Step 69A.2 section 3: destination-exact validation. A filename occurrence
+            # alone never counts. Production mode requires EXACT equality with the
+            # canonical EXE/ZIP download URLs (wrong directory, wrong host, port,
+            # userinfo, query or fragment all fail closed). Seam mode (offline harness)
+            # requires the approved 'disk-analyzer' directory plus the exact filename.
+            # Relative hrefs are resolved against the approved product-page URL first.
+            $canonicalExeUrl = ''
+            $canonicalZipUrl = ''
+            if (-not $script:SeamMode) {
+                $canonicalExeUrl = Get-ReleaseDownloadUrl -Version $pageVer -Kind Exe
+                $canonicalZipUrl = Get-ReleaseDownloadUrl -Version $pageVer -Kind Zip
+            }
             foreach ($m in [regex]::Matches($html, '(?i)<a\b[^>]*?\bhref\s*=\s*"([^"]*)"')) {
                 $href = $m.Groups[1].Value
                 if (-not $href) { continue }
                 $dest = $null
                 try { $dest = New-Object System.Uri($baseUri, $href) } catch { continue }
+                # Reject credentials, query strings, fragments and non-default ports outright.
+                if ($dest.UserInfo -or $dest.Query -or $dest.Fragment -or (-not $dest.IsDefaultPort)) { continue }
                 $schemeOk = ($dest.Scheme -eq 'file' -and $script:SeamMode) -or
                             ($dest.Scheme -eq 'https' -and ($trustedHosts -contains $dest.Host))
                 if (-not $schemeOk) { continue }
-                $seg = $dest.AbsolutePath.TrimEnd('/').Split('/')[-1]
-                if ($seg -eq $exeName) { $exeLinkOk = $true }
-                if ($seg -eq $zipName) { $zipLinkOk = $true }
+                if ($script:SeamMode) {
+                    $segs = @($dest.AbsolutePath.Split('/') | Where-Object { $_ })
+                    if ($segs.Count -lt 2 -or $segs[$segs.Count - 2] -ne 'disk-analyzer') { continue }
+                    if ($segs[$segs.Count - 1] -ceq $exeName) { $exeLinkOk = $true }
+                    elseif ($segs[$segs.Count - 1] -ceq $zipName) { $zipLinkOk = $true }
+                } else {
+                    if ($canonicalExeUrl -and ($dest.AbsoluteUri -ceq $canonicalExeUrl)) { $exeLinkOk = $true }
+                    elseif ($canonicalZipUrl -and ($dest.AbsoluteUri -ceq $canonicalZipUrl)) { $zipLinkOk = $true }
+                }
             }
             if ($exeLinkOk) { Report 'PASS' 'Product page download link' ("an <a href> resolves to {0}" -f $exeName) }
             else { Report 'WARNING' 'Product page download link' ("page fetched but no link resolves to {0}" -f $exeName) }

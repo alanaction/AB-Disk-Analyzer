@@ -150,13 +150,16 @@ map, VERSIONING.md for the versioning policy, DEPLOYMENT.md for the production t
   never executes downloads). See RELEASE-MANAGER-GUIDE.md; the server-status,
   ZIP-trust and website-metadata contracts are PROPOSED (not implemented) in
   SERVER-INTEGRATION-CONTRACT.md (Step 69B).
-- Self-test: tools\Test-ReleaseAutomation.ps1 (115 tests — V1–V10, C1–C5, P1–P6, SG1–SG7,
+- Self-test: tools\Test-ReleaseAutomation.ps1 (138 tests — V1–V10, C1–C5, P1–P6, SG1–SG7,
   EV1–EV7 executable-version comparison, S1–S36 staging incl. failure-recovery,
   fail-closed listing, trigger preservation and Windows OpenSSH client listing shapes
-  + final size-verification recovery routing, MG1–MG8 release manager, WF1–WF14
+  + final size-verification recovery routing, MG1–MG8 release manager, WF1–WF20
   fail-closed guided workflow (pending external stages, dependency invalidation,
-  corrupt-state quarantine, strict verification), TP1–TP12 production HTTPS
-  verification + canonical ZIP URL contract, Z1–Z5 ZIP staging, PR1–PR3 path/CWD
+  corrupt-state quarantine, strict verification, identity-evidence preservation across
+  resumes, forged-state refusal), RS1–RS9 signing-receipt parser fail-closed battery +
+  ISE signing refusal, TP1–TP20 production HTTPS
+  verification + canonical ZIP URL contract + strict-mode candidate/product-page
+  evidence escalation, Z1–Z5 ZIP staging, PR1–PR3 path/CWD
   compatibility, G1–G2;
   fixture repos + disposable in-memory signing keys + mocked sftp + offline
   file:/// mock production baseline). Run it after any change to the release tooling;

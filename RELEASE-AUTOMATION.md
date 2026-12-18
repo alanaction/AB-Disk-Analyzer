@@ -20,7 +20,7 @@ fail closed, and never store credentials.
 | `Get-ReleaseStatus.ps1` | read-only status report (PASS/FAIL/WARNING/PENDING/NOT APPLICABLE/UNKNOWN); never reports unknown as success; exit 1 iff any FAIL row | yes, on request |
 | `Manage-Release.ps1` | CENTRAL ENTRY POINT (STEP 69A): interactive menu (01–16) + individually invocable `-Action <name>`; colour-coded console; guided 20-stage release workflow with safe resume that FAILS CLOSED (external-confirmation stages pause with exit code 3 and are never recorded as success; dependency-aware state invalidation revalidates every recorded identity before resume); approval gates (typed SIGN/STAGE/DRYRUN/PUBLISHED) refuse non-interactive sessions; structured release-history.jsonl in the deployment workspace. See RELEASE-MANAGER-GUIDE.md | yes, on request |
 | `Test-ProductionRelease.ps1` | read-only HTTPS production verification: size-capped manifest fetch, RSA-PSS signature verified BEFORE any field is trusted, tamper/redirect fail-closed, canonical portable-ZIP download URL contract (HTTPS, approved hostname, exact path/filename, no ports/query/fragment/userinfo, no redirects), bounded ZIP decompression with embedded-exe size+SHA cross-check against the authenticated standalone executable, isolated temp directory, never executes downloads, `-TrustedHosts` seam for tests | yes, on request |
-| `Test-ReleaseAutomation.ps1` | §16 self-test harness: 115 tests (V1–V10, C1–C5, P1–P6, SG1–SG7, EV1–EV7, S1–S36, MG1–MG8, WF1–WF14, TP1–TP12, Z1–Z5, PR1–PR3, G1–G2) using fixture repos, disposable in-memory signing keys and a MOCKED sftp stub; production baseline probed read-only over HTTPS or via an offline file:/// mock baseline | yes, on request |
+| `Test-ReleaseAutomation.ps1` | §16 self-test harness: 138 tests (V1–V10, C1–C5, P1–P6, SG1–SG7, EV1–EV7, S1–S36, MG1–MG8, WF1–WF20, RS1–RS9, TP1–TP20, Z1–Z5, PR1–PR3, G1–G2) using fixture repos, disposable in-memory signing keys and a MOCKED sftp stub; production baseline probed read-only over HTTPS or via an offline file:/// mock baseline | yes, on request |
 | `Test-UpdateManifest.ps1` | verifies a manifest+signature pair against a trust key (one implementation of the crypto contract) | yes |
 | `Test-EndToEndUpdate.ps1` | isolated end-to-end update suite with disposable keys (99.0.0 → 99.0.1) | yes, on request |
 | `Push-ClaudeChanges.ps1` | Stop-hook: pushes ONLY `development` when unpushed commits exist, after verifying remote URL + PRIVATE visibility (fail closed) | via Claude Code Stop hook |
@@ -144,7 +144,7 @@ above. Refusals are reported honestly, never worked around.
 
 ## 5. Self-test harness (§16)
 
-`Test-ReleaseAutomation.ps1` runs 115 tests, all against FIXTURES — never production:
+`Test-ReleaseAutomation.ps1` runs 138 tests, all against FIXTURES — never production:
 
 - **V1–V10** versioning: V1 auto-patch floor retains the pending version; V2 explicit
   target applied consistently (csproj/manifest/pending); V3 downgrade refused; V4 MAJOR
@@ -247,6 +247,22 @@ above. Refusals are reported honestly, never worked around.
   block the workflow and the standalone readiness action exits non-zero; WF13
   verify-published resolves the target version and matches a strict production baseline;
   WF14 strict verification refuses an older production version as success.
+- **WF15–WF20** guided-workflow resume hardening (STEP 69A.2): WF15 three consecutive
+  resumes preserve identity evidence and halt identically (state identity fields survive
+  every rebuild); WF16 replacing the candidate executable after a pause invalidates build
+  onward; WF17 a claimed stage without its identity evidence is invalidated (evidence-map
+  requirement — an editable completedStages array alone can never establish success);
+  WF18 an IncludeZip preference drift invalidates staging onward; WF19 a fully forged
+  state file cannot establish success; WF20 the staging gate refuses a non-interactive
+  session.
+- **RS1–RS9** signing-receipt fail-closed battery (STEP 69A.2): RS1 a valid synthetic
+  receipt passes the approval summary cross-check (all four hashes vs disk) and records
+  Pending; RS2–RS8 the parser REJECTS (null → "not signed / evidence invalid") a receipt
+  that is deleted (RS2), omits a required hash field (RS3), duplicates a required field
+  (RS4), carries a non-64-hex value (RS5) or reports a failed verification (RS6);
+  RS7 uppercase receipt hashes still cross-check (case-insensitive); RS8 a candidate
+  changed after signing blocks staging; RS9 the sign action refuses a simulated ISE host
+  and records the refusal.
 - **TP1–TP7** production HTTPS verification (Test-ProductionRelease.ps1): TP1 dead URLs
   exit non-zero with FAIL Transport rows; TP2 bad signature → "authentication failed -
   no manifest field is trusted"; TP3 tampered signature file rejected the same way;
@@ -262,6 +278,19 @@ above. Refusals are reported honestly, never worked around.
   ZIP verification enforces the decompression limit; TP11 an embedded exe that differs
   from the authenticated standalone executable is rejected; TP12 a correctly formed
   portable ZIP is accepted (positive control).
+- **TP13–TP20** strict-mode evidence escalation (STEP 69A.2): TP13 `-Strict`
+  verification passes end-to-end on a fully consistent offline fixture (positive control
+  — every mandatory row PASSes, exit 0); TP14 a tampered candidate latest.json is a
+  WARNING diagnostic without `-Strict` and FAILs under it; TP15 a tampered candidate
+  latest.json.sig same; TP16 an absent candidate yields four NOT RUN local-candidate
+  evidence rows (exe / ZIP / manifest / signature) that `-Strict` escalates to FAIL;
+  TP17 a product-page link resolving outside the disk-analyzer directory is WARNING
+  non-strict, FAIL under `-Strict`; TP18 a bare relative href on a page inside the
+  approved directory resolves against the page URL and PASSes both link rows; TP19 a
+  product page without download links is WARNING non-strict, FAIL under `-Strict`;
+  TP20 `-ExpectedVersion` drives the expected-version row — a newer production than
+  expected is PENDING (non-strict exit 0 / `-Strict` FAIL), an older one is FAIL in both
+  modes.
 - **Z1–Z5** ZIP staging (Stage-Release.ps1 -IncludeZip): Z1 valid ZIP staged — remote
   has the 4 finals + VALIDATE trigger (no DEPLOY), remote ZIP byte-identical to local;
   Z2 missing ZIP artifact refuses before any upload; Z3 multi-entry ZIP refused

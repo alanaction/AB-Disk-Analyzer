@@ -1,6 +1,38 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**Release-tooling hardening — STEP 69A.2 (2026-12-18, COMPLETE).** Resume/drift and
+evidence hardening, all in tools\ only — application version stays 1.2.1 (no increment),
+no application source modified, development branch only. Corrections: (1) Guided-workflow
+resume now PRESERVES recorded identity fields across resumes (the state rebuild used to
+zero them, so the first resume destroyed the drift-detection evidence); an evidence map
+makes each identity-bearing stage (production-baseline, build, verify-candidate, sign,
+verify-signed, stage) require its own identity field in workflow state — a claimed stage
+without evidence is invalidated along with everything downstream, so an editable
+completedStages array alone can never establish success; external-confirmation stages are
+stripped from claimed completions on EVERY resume; signing-receipt identity drift
+(changed/replaced/deleted SIGNING-RECEIPT.txt) invalidates sign onward; an -IncludeZip
+preference drift invalidates staging-authorize onward. (2) The signing-receipt parser
+now recognises the EXACT production format (Sign-PreparedRelease.ps1 appends an
+annotation to the Manifest SHA-256 line) and fails closed unless every required hash
+field appears exactly once with exactly 64 hex characters and the verification line
+reports PASS; the approval summary now cross-checks ALL FOUR receipt hashes against the
+artifacts on disk now (missing artifact = blocking MISMATCH). (3) Get-CandidateInfo
+passed no -TrustKeyPath to Test-UpdateManifest.ps1 — the child always failed parameter
+binding, silently turning every candidate signature check into FAIL; the trust key is
+now passed explicitly. (4) Test-ProductionRelease.ps1 production mode now requires the
+manifest ZIP URL to BE the canonical production ZIP URL (exact match, not merely
+well-shaped) and product-page links to resolve EXACTLY to the canonical EXE/ZIP URLs
+(userinfo/query/fragment/non-default-port rejected); candidate latest.json and
+latest.json.sig are compared byte-for-byte against the downloaded production bytes and
+all four candidate evidence rows are MANDATORY under -Strict (missing evidence → FAIL).
+(5) Invoke-SignAction refuses the Windows PowerShell ISE host (cannot reliably deliver
+an interactive masked password to the child signing process), recording the refusal in
+release-history.jsonl. Harness expanded 115 → 138 tests (WF15–WF20, RS1–RS9,
+TP13–TP20) — 138/138 PASS. App suite: 62 passed / 0 failed / 0 skipped (9.9 s; T08
+PASSED this session); build 0 warnings / 0 errors. No production action: nothing
+prepared, signed, staged, validated, deployed, tagged, merged or published; production
+remains 1.2.0.
 **Release-tooling corrections — STEP 69A.1 (2026-12-18, COMPLETE).** An independent
 source review of a2d83cc (STEP 69A) confirmed release-management defects; all were
 corrected in tools\ only — application version stays 1.2.1 (no increment), no
@@ -440,6 +472,14 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
       (WF1–WF14, TP8–TP12) — 115/115 PASS; docs updated (CLAUDE.md, RELEASE-AUTOMATION
       .md, RELEASE-MANAGER-GUIDE.md, TEST-RESULTS.md, PROGRESS.md); application version
       stays 1.2.1; no production action
+- [x] Release-tooling hardening — STEP 69A.2 (2026-12-18): resume identity-evidence
+      preservation, evidence-map enforcement (claimed stages require identity evidence),
+      external-confirmation stages never trusted from state, signing-receipt fail-closed
+      parser + four-hash approval cross-check, Get-CandidateInfo trust-key fix, canonical
+      ZIP-URL exact match + strict candidate/product-page evidence escalation in
+      Test-ProductionRelease.ps1, ISE signing refusal; harness 115 → 138 tests (WF15–
+      WF20, RS1–RS9, TP13–TP20) — 138/138 PASS; app suite 62/0; build 0/0; application
+      version stays 1.2.1; no production action
 - [x] Git/GitHub integration (2026-12-16, user instruction): permanent development-only
       workflow + branch-protection approval rules recorded in CLAUDE.md; project-local Stop
       hook (.claude/settings.local.json, git-ignored) runs tools\Push-ClaudeChanges.ps1,
@@ -477,6 +517,17 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
   manual single-file build crashes at startup)
 
 ## Next action
+**Release-tooling hardening — STEP 69A.2 (2026-12-18) is COMPLETE:** resume identity-
+evidence preservation, evidence-map enforcement, external-stage distrust on every resume,
+signing-receipt fail-closed parser + four-hash approval cross-check, Get-CandidateInfo
+trust-key fix, canonical ZIP-URL exact match + strict candidate/product-page evidence
+escalation, ISE signing refusal. Harness 138/138 PASS (WF15–WF20, RS1–RS9, TP13–TP20
+added); app suite 62/0/0; build 0 warnings / 0 errors. Pending version remains 1.2.1;
+production remains 1.2.0; nothing prepared, signed, staged, validated, deployed, tagged,
+merged or published. Next human action when ready: run tools\Manage-Release.ps1 (menu 01
+status / 14 guided) for the v1.2.1 release cycle. Step 69B (server-status, ZIP-trust and
+website-metadata contracts — SERVER-INTEGRATION-CONTRACT.md) remains PROPOSED, not
+started, and requires a new explicit authorization.
 **Release-tooling corrections — STEP 69A.1 (2026-12-18) is COMPLETE:** all defects
 confirmed by the independent source review of a2d83cc were corrected in tools\ only
 (fail-closed guided workflow with exit-code-3 pending pauses, dependency-aware resume
