@@ -1,6 +1,38 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**v1.2.1 IN DEVELOPMENT (2026-12-18): Directory Explorer hierarchy visualization,
+hierarchy-preserving sorting correction, UI defect fixes and usability.** Pending version
+1.2.1 set via tools\Update-Version.ps1 (commit 613ed42); production remains 1.2.0 and the
+signed v1.2.0 candidate was NOT touched. Implemented: (1) tree connector lines left of
+folder names — lightweight per-visible-row OnRender element (Controls\TreeConnectorElement.cs)
+driven by a continuation-flag wrapper (Controls\AncestorFlags.cs, which also resolved the
+WPF MC4102 markup-compiler limitation on array-typed DPs); theme-aware brushes in both
+themes, ~1 DIP guides, ~18 DIP indent/level, no Unicode line characters, scales 100–200%.
+(2) Hierarchy-preserving sorting in DirectoryExplorerViewModel.Rebuild: each sibling group
+sorted independently by the selected column with a deterministic name-then-path tie-break;
+root at top, children beneath actual parents, expanded subtrees contiguous; actual
+parent-child node references used (never indentation inference); identical-name folders under
+different parents stay distinct. Fixed a product defect the new tests exposed: the unfiltered
+view previously flattened the entire tree regardless of expansion state — descent is now
+governed by expansion state (plus ancestor-of-match context while filtering, spec §8).
+(3) Keyboard hierarchy navigation (Right expands / first-child selection, Left collapses /
+parent selection) and chevron toggles that do not double-trigger row double-click.
+(4) New setting "Show folder connection lines" (Directory Explorer section, default ENABLED,
+portable settings, backward compatible, applies without restart, reset by Restore Defaults).
+(5) Created/LastModified dates: real metadata for the scan root (ScanEngine) and an em-dash
+(—) placeholder instead of DateTime.MinValue sentinel dates. (6) About-window Check for
+updates button fixed (initialization-order defect) with duplicate-concurrent-check prevention.
+(7) Update-check frequency shown as friendly labels (UpdateFrequencyLabelConverter); enum
+values, serialization and scheduling unchanged. New regression tests T47–T56
+(tests\ABDiskAnalyzer.Tests\TestsHierarchy.cs) covering §16 A–V. Verification: build 0
+warnings/0 errors; application suite 58 passed / 1 failed (T08 — the documented
+environment-sensitive elevated-session issue, not weakened); release-automation self-test
+73/73 PASS. Unsigned local dev test build for manual verification:
+artifacts\dev-1.2.1\ABDiskAnalyzer.exe (git-ignored, isolated from Release\ and from the
+signed candidate directory; portable settings/state are created beside it only). Manual
+E:\DiskAnalyzer-Demo verification is READ-ONLY (no content modification). Nothing published,
+tagged, merged or deployed in this cycle.
 **v1.2.0 OFFICIALLY RELEASED to production (2026-12-18, COMPLETE).** GitHub release
 finalization executed under explicit project-owner authorization: (1) development
 (a9d83c874833dba4d0bd15b4cc80413501e7f0d8) fast-forward-merged into main
@@ -324,6 +356,11 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
       7085a12; main fast-forwarded to a9d83c8; known issue (missing About-window
       Check-for-updates button) recorded for v1.2.1 in ROADMAP.md
 - [ ] Post-1.1 roadmap candidates (ROADMAP.md) — none committed
+- [ ] v1.2.1 (user authorization 2026-12-18): implementation, automated tests and
+      documentation COMPLETE on development; remaining — manual visual verification of the
+      dev build against E:\DiskAnalyzer-Demo (read-only), then logical conventional commits
+      and Stop-hook synchronization. NOT published, tagged, merged or deployed; production
+      stays 1.2.0
 
 ## Release artifacts (Release\, 2026-12-16 — v1.1.0 + treemap crash hotfix + dark-menu legibility fix + Directory Explorer folder deletion + dark-theme bar-track fix + percent-bar column padding + dark-theme checkbox legibility + toolbar location-picker drop-down + treemap geometry fix + settings label spelling fix, local only)
 - ABDiskAnalyzer.exe — 66,062,134 bytes, SHA-256 5F603071B73563AAF93D8E081EA72C07F4B8D4962E028BFEF684C2131632E8FB
@@ -332,11 +369,20 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
 - (superseded 1.1.0 builds: exe SHA-256 B3A9FB6E… / zip 413D517F… — treemap-geometry build; exe SHA-256 22E04B7C… / zip 6AC0E419… — location-picker drop-down build; exe SHA-256 E5134338… / zip 7F5E208E… — checkbox-legibility build; exe SHA-256 0D156E3F… / zip 82EE29FE… — padding build; exe SHA-256 8DF56325… / zip 06547247… — bar-track-fix build; exe SHA-256 4897E1ED… / zip F0B49FA8… — folder-deletion build, 42/42 UIA; exe SHA-256 E026671F… / zip BAD0C2C2… — menu-legibility build; exe SHA-256 88D68F16… / zip 3C4D4EE8… — treemap-fix build; exe SHA-256 B0FDD15E… — first 1.1.0 build; v1.0.0 artifacts deleted — all hashes remain recorded in TEST-RESULTS.md history)
 
 ## Last successful build
-- 2026-12-16 — `dotnet build ABDiskAnalyzer.slnx -c Release` — 0 warnings, 0 errors (app + tests)
+- 2026-12-18 — `dotnet build ABDiskAnalyzer.slnx -c Release` — 0 warnings, 0 errors (app + tests)
 - Published with `-p:PublishProfile=win-x64` (mandatory — see CLAUDE.md; the uncompressed
   manual single-file build crashes at startup)
 
 ## Next action
+**v1.2.1 development (2026-12-18) — see Current phase above.** Implementation, automated
+tests (app suite 58/1 — T08 environmental only; release-automation harness 73/73) and
+documentation are complete on the development branch. Remaining: manual visual verification
+of artifacts\dev-1.2.1\ABDiskAnalyzer.exe (launch it, scan E:\DiskAnalyzer-Demo READ-ONLY,
+check connector lines in both themes, hierarchy sorting, chevrons/keyboard nav, Created
+column em dash, About Check-for-updates button, frequency labels), then commit the logical
+conventional-commit set and let the Stop hook push development. Do NOT publish, tag, merge
+to main or deploy; do not modify the signed v1.2.0 candidate at
+E:\ABServers\Deployment\DiskAnalyzer\1.2.0\.
 **v1.2.0 is officially released (2026-12-18) — see Current phase above. No v1.2.0
 action remains.** The release candidate at E:\ABServers\Deployment\DiskAnalyzer\1.2.0\
 is SIGNED and remains immutable (do not modify, regenerate or delete; hashes recorded in

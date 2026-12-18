@@ -1,6 +1,6 @@
 # AB Disk Analyzer
 
-**Version:** 1.2.0 · **Publisher:** ABServers · <https://abservers.com> · **Platform:** Windows x64 · **License:** Freeware
+**Version:** 1.2.1 in development (production release: 1.2.0) · **Publisher:** ABServers · <https://abservers.com> · **Platform:** Windows x64 · **License:** Freeware
 
 AB Disk Analyzer is a portable disk space analysis utility. It shows you where disk space
 is actually going — per folder, per file type, per age — and, since v1.1.0, it can delete
@@ -14,7 +14,11 @@ It never modifies, moves or re-protects anything on your own.
 
 - **Directory Explorer** — flattened, virtualized grid of the whole scanned tree with
   logical size, allocated size, % of parent, % of total, file/folder counts and timestamps.
-  Handles millions of rows without creating a UI element per file.
+  Handles millions of rows without creating a UI element per file. Since v1.2.1 the grid
+  draws hierarchy-preserving tree connector lines next to folder names (theme-aware,
+  toggleable via the "Show folder connection lines" setting), sorting keeps every child
+  beneath its actual parent, and Right/Left arrow keys expand, collapse and move between
+  parents and children.
 - **Treemap** — squarified treemap of the scan, drawn with a single custom control.
 - **Largest Files / Largest Folders** — ranked lists with percentage bars.
 - **File Types** — files grouped by extension category (count, total size, largest file).

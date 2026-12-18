@@ -3,18 +3,25 @@
 ## [Unreleased]
 
 ### Added
+- Directory Explorer: keyboard hierarchy navigation — Right arrow expands a collapsed folder or selects the first visible child of an expanded folder; Left arrow collapses an expanded folder or selects the parent of a collapsed child.
+- Directory Explorer: refined tree connector lines left of folder names — thin theme-aware vertical guides, T-junctions and L-elbows for the last sibling, aligned to row centres and working at 100–200% scaling. Toggled by the new 'Show folder connection lines' setting (Directory Explorer section, default enabled, applies without restart, reset by Restore Defaults).
 - Documentation: VERSIONING.md (semantic versioning policy and synchronization), RELEASE-AUTOMATION.md (toolchain, pipeline and natural-language commands), DEPLOYMENT.md (production deployment architecture and the human-only boundary). Documents that 1.1.0 predates the update system, so the first 1.2.0 installation must be obtained manually.
 - Release-management toolchain (tools\): semantic version management (Update-Version.ps1), changelog management (Update-Changelog.ps1), candidate preparation with full test-suite gate and mandatory win-x64 publish (Prepare-Release.ps1), human-operated production signing (Sign-PreparedRelease.ps1), SFTP staging with unique temp names, remote size verification and no-clobber rename (Stage-Release.ps1), read-only status reporting (Get-ReleaseStatus.ps1), self-test harness (Test-ReleaseAutomation.ps1) and shared configuration (ReleaseConfiguration.ps1). Pending version state is tracked in tools\pending-release.json (committed; stays 1.2.0 until a human approves the next increment). See VERSIONING.md, RELEASE-AUTOMATION.md and DEPLOYMENT.md.
 
 ### Changed
+- Directory Explorer sorting is now hierarchy-preserving: the root stays at the top, every child sits directly beneath its actual parent, expanded subtrees stay contiguous, and each sibling group is sorted independently by the selected column with a deterministic name-then-path tie-break. Expansion state is respected — collapsed folders hide their descendants and Collapse All works. Filtering keeps ancestor context for matching folders and clearing the filter restores the exact pre-filter view.
 - Known issue recorded 2026-12-18 (v1.2.1 backlog): the shipped v1.2.0 About window does not display a Check for updates button; manual update checking is Settings > Updates > Check for updates now. The About button will be restored in the next cycle.
 - Update E2E channel gate hardened: test T46 added - the gate now also rejects structurally weak or malformed test-origin key material (update-system hardening; production trust key untouched).
 
 ### Fixed
+- Update-check frequency now displays friendly labels (Every launch / Every 24 hours / Every 7 days / Every 30 days) instead of raw enum names. Stored values and settings-file compatibility are unchanged.
+- About window Check for updates button is visible again (initialization-order defect: the button's visibility was evaluated before the update action was assigned). Duplicate concurrent update checks are prevented.
+- Root directory no longer shows 0001-01-01 in the Created column: creation dates come from real metadata, and dates that are genuinely unknown render as an em dash (—) instead of a sentinel date. Other date fields use the same placeholder.
 
 ### Security
 
 ### Performance
+- Directory Explorer row rebuilds stay virtualization-friendly: per-visible-row hierarchy metadata, lightweight connector rendering, no per-directory visuals and no filesystem access during scroll — verified against synthetic structures of thousands of directories.
 
 ### Removed
 

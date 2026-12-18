@@ -1,6 +1,37 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
-## v1.2.0 update system — unit suite (2026-12-18, CURRENT)
+## v1.2.1 hierarchy, connector lines and UI fixes — unit suite (2026-12-18, CURRENT)
+
+- **Command:** `dotnet build ABDiskAnalyzer.slnx -c Release` → **0 warnings, 0 errors.**
+- **Command:** `dotnet run --project tests/ABDiskAnalyzer.Tests -c Release` →
+  **Passed: 58 — Failed: 1 — Skipped: 0 — Elapsed: 8.8 s.**
+- The single failure is **T08** ("Access-denied directory is reported, scan continues —
+  ErrorCount >= 1 (was 0)"), the documented environment-sensitive test: an elevated
+  session token bypasses a deny ACE, so the test's premise does not hold. T08 was not
+  modified, weakened or skipped.
+- New hierarchy regression tests added in this cycle (tests\ABDiskAnalyzer.Tests\TestsHierarchy.cs):
+  - **T47** Hierarchy-preserving sorting (§16 A–E, H, J, U): root stays at top, children
+    under actual parents, sibling groups sorted independently, duplicate names under
+    different parents stay distinct, node identity stable across sorts. PASS
+  - **T48** Continuation-flag invariant (§16 F, G) across default/expanded/filtered/
+    collapsed/depth-limited/descending states. PASS
+  - **T49** Collapsed folders hide descendants; expanding restores exactly them (§16 I). PASS
+  - **T50** Filtering keeps ancestor context; clearing restores expansion state (§16 K, L). PASS
+  - **T51** Folder removal updates the live tree in place (§16 M). PASS
+  - **T52** Root creation timestamp real; unknown dates render as em dash (§16 N, O). PASS
+  - **T53** Connection-line setting persists; legacy settings default to enabled (§16 P, Q). PASS
+  - **T54** Update-frequency friendly labels; enum serialization stays numeric (§16 R). PASS
+  - **T55** About window Check-for-updates action initialization (§12/§16 S). PASS
+  - **T56** Large deep synthetic structure (8 801 nodes): invariants hold, rebuilds stay
+    responsive (§16 T). PASS
+- A product defect found by the new tests and fixed: DirectoryExplorerViewModel.Rebuild
+  treated the unfiltered view as fully expanded, flattening the whole tree regardless of
+  expansion state. Descent is now governed by expansion state (plus ancestor-of-match
+  while filtering), so collapsed folders hide descendants and Collapse All works.
+- **Release-automation self-test:** `tools\Test-ReleaseAutomation.ps1` →
+  **73 tests | PASS 73 | FAIL 0 | UNKNOWN 0 | SKIPPED 0** (2026-12-18).
+
+## v1.2.0 update system — unit suite (2026-12-18)
 
 - **Command:** `dotnet run --project tests/ABDiskAnalyzer.Tests -c Release`
 - **Result (2026-12-18, staging-automation correction task):**
