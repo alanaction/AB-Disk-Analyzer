@@ -1,6 +1,31 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**Windows release-management consolidation — STEP 69A (2026-12-18, COMPLETE).** New
+tools\Manage-Release.ps1: the single central entry point (interactive menu 01–16 +
+`-Action <name>` for individual invocation; colour-coded Green/Yellow/Red/Cyan; ISE and
+PS 5.1 compatible; child tools run as separate processes so no child can terminate the
+session). New tools\Test-ProductionRelease.ps1: read-only HTTPS production verification
+(size-capped manifest fetch, RSA-PSS signature verified before any field is trusted,
+tamper/redirect fail-closed, isolated temp dir, never executes downloads, -TrustedHosts
+seam). Stage-Release.ps1 gained -IncludeZip (ZIP preflight: exactly one unversioned
+entry, byte-identical to the standalone signed exe; the 3-artifact workflow is retained
+during the transition — the ZIP is uploaded only when the switch is given; the production
+manifest contract is UNCHANGED; the proposed backward-compatible ZIP trust mechanism is
+documented in SERVER-INTEGRATION-CONTRACT.md as PROPOSED, not implemented). Release
+Configuration library now honors a caller-provided $script:RepoRoot (isolation-seam fix).
+Test harness expanded 73 → 96 tests (MG1–MG8, TP1–TP7, Z1–Z5, PR1–PR3) — 96/96 PASS.
+Three real infrastructure bugs found and fixed (child-stdout leak in Invoke-ChildTool;
+-ListActions showing menu keys instead of action names; unconditional $script:RepoRoot
+overwrite defeating -ProjectRoot). Test banner drift fixed: the test harness now derives
+its version from the authoritative assembly (BuildInfo.cs, T58 regression coverage;
+banner showed 1.2.0 while the app was 1.2.1). Pending version stays 1.2.1 (no increment
+to 1.2.2). Owner validation recorded (TEST-RESULTS.md): the project owner independently
+ran the full application suite NON-ELEVATED — Passed: 60, Failed: 0, Skipped: 0, 8.2 s —
+and confirmed 13 feature areas; the Claude-session run after T58 was added: 62/0/0.
+Server-status contract and website metadata contract are DESIGNED, not implemented
+(SERVER-INTEGRATION-CONTRACT.md — Step 69B). No production action taken: nothing
+prepared, signed, staged, validated, deployed, tagged, merged or published.
 **v1.2.1 IN DEVELOPMENT (2026-12-18): Directory Explorer hierarchy visualization,
 hierarchy-preserving sorting correction, UI defect fixes and usability.** Pending version
 1.2.1 set via tools\Update-Version.ps1 (commit 613ed42); production remains 1.2.0 and the
@@ -363,6 +388,17 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
       review); docs VERSIONING.md,
       RELEASE-AUTOMATION.md, DEPLOYMENT.md; C# suite 49/0/0 with new T46 (E2E channel
       gate key-strength hardening)
+- [x] Windows release-management consolidation — STEP 69A (2026-12-18): central
+      manager tools\Manage-Release.ps1 (menu 01–16 + -Action; guided 20-stage workflow
+      with safe resume; approval gates refuse non-interactive sessions; structured
+      release-history.jsonl), read-only production verifier
+      tools\Test-ProductionRelease.ps1, Stage-Release.ps1 -IncludeZip (ZIP preflight:
+      single unversioned byte-identical entry; 3-artifact workflow retained during
+      transition), ReleaseConfiguration isolation-seam fix, dynamic test-harness version
+      banner (BuildInfo.cs + T58), harness 73 → 96 tests (MG/TP/Z/PR groups) — 96/96;
+      docs: SERVER-INTEGRATION-CONTRACT.md (Step 69B, PROPOSED),
+      RELEASE-MANAGER-GUIDE.md; owner non-elevated suite run 60/0/0 recorded; pending
+      version stays 1.2.1; no production action
 - [x] Git/GitHub integration (2026-12-16, user instruction): permanent development-only
       workflow + branch-protection approval rules recorded in CLAUDE.md; project-local Stop
       hook (.claude/settings.local.json, git-ignored) runs tools\Push-ClaudeChanges.ps1,
@@ -400,6 +436,13 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
   manual single-file build crashes at startup)
 
 ## Next action
+**Windows release-management consolidation — STEP 69A (2026-12-18) is COMPLETE:**
+Manage-Release.ps1 + Test-ProductionRelease.ps1 created, Stage-Release.ps1 -IncludeZip
+added, harness 96/96, app suite 62/0/0 (Claude session) + owner-reported 60/0/0
+non-elevated, SERVER-INTEGRATION-CONTRACT.md + RELEASE-MANAGER-GUIDE.md written.
+Pending version remains 1.2.1; production remains 1.2.0; nothing prepared, signed,
+staged, validated, deployed, tagged, merged or published. Next human action when ready:
+run tools\Manage-Release.ps1 (menu 01 status / 15 guided) for the v1.2.1 release cycle.
 **v1.2.1 development (2026-12-18) — see Current phase above.** Implementation, automated
 tests (app suite 59/1 — T08 environmental only; release-automation harness 73/73) and
 documentation are complete on the development branch. Remaining: manual visual verification

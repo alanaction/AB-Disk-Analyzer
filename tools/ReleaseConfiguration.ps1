@@ -70,7 +70,12 @@ $ReleaseConfig = [ordered]@{
 }
 
 # Resolve repo-relative paths against the actual project root (parent of tools\).
-$script:RepoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+# HONOR a caller-provided root first: isolation-seam tools (Manage-Release.ps1,
+# Test-ProductionRelease.ps1) set $script:RepoRoot from their -ProjectRoot parameter
+# BEFORE dot-sourcing this library; overwriting it here would silently defeat the seam.
+if (-not $script:RepoRoot) {
+    $script:RepoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+}
 $ReleaseConfig['ProjectRoot']       = $script:RepoRoot
 $ReleaseConfig['TrustKeyPath']      = [System.IO.Path]::GetFullPath((Join-Path $script:RepoRoot 'src\ABDiskAnalyzer\Resources\UpdateTrust\update-trust-key.xml'))
 $ReleaseConfig['SigningKeysDir']    = [System.IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'ABServers\SigningKeys\DiskAnalyzer'))

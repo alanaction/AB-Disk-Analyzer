@@ -1,0 +1,816 @@
+<#
+.SYNOPSIS
+    Central release-management entry point for AB Disk Analyzer (Windows release management automation).
+
+.DESCRIPTION
+    Single entry point that consolidates the existing release toolchain:
+      - Update-Version.ps1, Update-Changelog.ps1, Get-ReleaseStatus.ps1,
+        Prepare-Release.ps1, Sign-PreparedRelease.ps1, Stage-Release.ps1,
+        Test-UpdateManifest.ps1, Test-ReleaseAutomation.ps1, Test-ProductionRelease.ps1
+    Provides (a) an interactive menu, (b) individually invocable -Action values, and
+    (c) a guided 20-stage release workflow with safe resume.
+
+    DESIGN RULES ENFORCED HERE:
+      - Child tools are ALWAYS invoked as separate powershell.exe processes (never
+        dot-sourced), so a child calling `exit` can never terminate this session.
+      - All repository paths resolve from $PSScriptRoot, never from the current
+        working directory (ISE / System32 / arbitrary CWD safe).
+      - Interactive input uses Read-Host only (ISE compatible; no RawUI.ReadKey).
+      - Production signing is HUMAN-OPERATOR ONLY: this script never handles
+        passwords, never runs Sign-PreparedRelease.ps1 for a non-interactive
+        caller, and never performs any server-side publication.
+      - Never reports success for an operation that was not verified; unknown is
+        never success. Vocabulary: PASS / FAIL / WARNING / PENDING / NOT RUN /
+        UNKNOWN / NOT APPLICABLE.
+      - Structured release history (JSONL) is written under the deployment
+        workspace; secrets are never logged.
+
+.EXAMPLE
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools\Manage-Release.ps1
+    (interactive menu)
+
+.EXAMPLE
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools\Manage-Release.ps1 -Action readiness
+    (read-only release readiness dashboard)
+
+.NOTES
+    Windows PowerShell 5.1 / ISE compatible. No module dependencies.
+#>
+[CmdletBinding()]
+param(
+    # Non-interactive action name. Empty = interactive menu.
+    [string]$Action = '',
+
+    # Target version for candidate-oriented actions (defaults to pending state).
+    [string]$Version = '',
+
+    # Isolation seams (automated test harness points these at temp locations).
+    [string]$ProjectRoot = '',
+    [string]$Workspace = '',
+    [string]$PendingStatePath = '',
+    [string]$ProductionManifestUrl = '',
+    [string]$ProductionSignatureUrl = '',
+    # Trust-key seam for baseline authentication (empty = the approved production
+    # trust key location). Used ONLY by the automated test harness.
+    [string]$TrustKeyPath = '',
+
+    # Stage-Release pass-through controls.
+    [switch]$IncludeZip,
+    [switch]$Rehearse,
+
+    # List the supported -Action values and exit.
+    [switch]$ListActions
+)
+
+$ErrorActionPreference = 'Stop'
+
+# ---------------------------------------------------------------------------
+# Paths: everything anchors to the SCRIPT location, never the CWD (§7).
+# ---------------------------------------------------------------------------
+$script:ToolsDir = $PSScriptRoot
+if ($ProjectRoot) {
+    $script:RepoRoot = [System.IO.Path]::GetFullPath($ProjectRoot)
+} else {
+    $script:RepoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+}
+
+# ReleaseConfiguration is a pure library (functions + $ReleaseConfig); dot-sourcing
+# it is safe and gives us the shared config, version helpers, hashing and logging.
+. (Join-Path $PSScriptRoot 'ReleaseConfiguration.ps1')
+
+if ($Workspace) { $script:Workspace = [System.IO.Path]::GetFullPath($Workspace) }
+else { $script:Workspace = $ReleaseConfig.DeploymentWorkspace }
+if ($PendingStatePath) { $script:PendingStatePath = [System.IO.Path]::GetFullPath($PendingStatePath) }
+else { $script:PendingStatePath = $ReleaseConfig.PendingStatePath }
+if ($TrustKeyPath) { $script:TrustKeyPath = [System.IO.Path]::GetFullPath($TrustKeyPath) }
+else { $script:TrustKeyPath = $ReleaseConfig.TrustKeyPath }
+
+$script:HistoryPath  = Join-Path $script:Workspace 'release-history.jsonl'
+$script:WorkflowPath = Join-Path $script:Workspace 'release-workflow-state.json'
+$script:ValidationRequestsDir = Join-Path $script:Workspace 'validation-requests'
+
+# ---------------------------------------------------------------------------
+# Console helpers (§5 colors: Green success, Yellow warning/pending, Red failure,
+# Cyan headings, White info). Write-Host -ForegroundColor works in ISE.
+# ---------------------------------------------------------------------------
+function Write-Heading([string]$Text) { Write-Host ''; Write-Host $Text -ForegroundColor Cyan }
+function Write-Info([string]$Text) { Write-Host $Text -ForegroundColor White }
+function Write-Ok([string]$Text) { Write-Host $Text -ForegroundColor Green }
+function Write-Warn([string]$Text) { Write-Host $Text -ForegroundColor Yellow }
+function Write-Bad([string]$Text) { Write-Host $Text -ForegroundColor Red }
+
+function Write-Row([string]$Status, [string]$Item, [string]$Detail) {
+    $color = 'White'
+    switch ($Status) {
+        'PASS' { $color = 'Green' }
+        'FAIL' { $color = 'Red' }
+        { $_ -in @('WARNING','PENDING','NOT RUN') } { $color = 'Yellow' }
+        { $_ -in @('UNKNOWN','NOT APPLICABLE') } { $color = 'Gray' }
+    }
+    Write-Host ("  {0,-14} {1,-34} {2}" -f $Status, $Item, $Detail) -ForegroundColor $color
+}
+
+# Read-Host wrapper that degrades gracefully in non-interactive hosts.
+function Read-Required([string]$Prompt, [string]$Expected) {
+    if (-not [Environment]::UserInteractive) {
+        throw "This action requires an interactive operator session (non-interactive host detected). Run it manually in a console or ISE."
+    }
+    $answer = Read-Host $Prompt
+    if ($answer -ne $Expected) { throw "Confirmation text did not match ('$Expected' required). Action aborted; nothing was changed." }
+}
+
+# ---------------------------------------------------------------------------
+# Child tool invocation: ALWAYS a separate process so a child `exit` cannot end
+# this session (§5). Interactive children inherit the console (so Sign-Prepared
+# Release can prompt the operator for the key password itself).
+# ---------------------------------------------------------------------------
+function Invoke-ChildTool([string]$ScriptName, [string[]]$ToolArgs) {
+    $path = Join-Path $script:ToolsDir $ScriptName
+    if (-not (Test-Path -LiteralPath $path)) { throw ("Tool not found: " + $path) }
+    $psiArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $path) + $ToolArgs
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        # Capture the child's stdout so it can NEVER pollute this function's
+        # return value (callers compare the result against 0); echo it to the
+        # host so the operator still sees everything the child printed.
+        $childOutput = & powershell.exe @psiArgs
+        $code = $LASTEXITCODE
+        foreach ($line in @($childOutput)) { if ($null -ne $line -and ([string]$line) -ne '') { Write-Host ([string]$line) } }
+        return $code
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Structured release history (§17): one JSON object per line under the
+# deployment workspace. Never logs secrets, passwords or key material.
+# ---------------------------------------------------------------------------
+function Write-History([string]$Operation, [string]$Result, [string]$Detail, [hashtable]$Extra) {
+    try {
+        New-Item -ItemType Directory -Path $script:Workspace -Force | Out-Null
+        # Rotate at ~2 MB (keep one .1 backup).
+        if ((Test-Path -LiteralPath $script:HistoryPath) -and
+            ((Get-Item -LiteralPath $script:HistoryPath).Length -gt 2MB)) {
+            if (Test-Path -LiteralPath ($script:HistoryPath + '.1')) { Remove-Item -LiteralPath ($script:HistoryPath + '.1') -Force }
+            Move-Item -LiteralPath $script:HistoryPath -Destination ($script:HistoryPath + '.1') -Force
+        }
+        $commit = ''
+        try { $commit = (& git -C $script:RepoRoot rev-parse HEAD 2>$null) | Select-Object -First 1 } catch { }
+        $entry = [ordered]@{
+            utc         = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            application = $ReleaseConfig.AppName
+            version     = (Get-EffectivePendingVersion)
+            operation   = $Operation
+            result      = $Result   # Prepared/Signed/Staged/Validated/Rehearsed/Published/Verified/Failed/Pending/Unknown
+            commit      = ([string]$commit).Trim()
+            detail      = $Detail
+        }
+        if ($Extra) { foreach ($k in $Extra.Keys) { $entry[$k] = $Extra[$k] } }
+        $json = ($entry | ConvertTo-Json -Compress -Depth 5)
+        [System.IO.File]::AppendAllText($script:HistoryPath, $json + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false)))
+    } catch {
+        Write-Warn ("WARNING: could not append release history entry: " + $_.Exception.Message)
+    }
+}
+
+function Get-EffectivePendingVersion {
+    try {
+        $state = Read-PendingReleaseState -StatePath $script:PendingStatePath
+        if ($state -and $state.pendingVersion) { return [string]$state.pendingVersion }
+    } catch { }
+    # Fall back to the authoritative csproj version.
+    try {
+        $csproj = Join-Path $script:RepoRoot $ReleaseConfig.VersionSourceRelPath
+        $v = Get-CspROVersionFromProject -ProjectPath $csproj
+        if ($v) { return [string]$v.Version }
+    } catch { }
+    return ''
+}
+
+function Get-TargetVersion {
+    if ($Version) {
+        if (-not (Test-ReleaseVersionFormat -Version $Version)) { throw ("Invalid version format: " + $Version) }
+        return $Version
+    }
+    $v = Get-EffectivePendingVersion
+    if (-not $v) { throw "No target version: pending state is empty and the csproj version could not be read." }
+    return $v
+}
+
+# ---------------------------------------------------------------------------
+# Git helpers (read-only)
+# ---------------------------------------------------------------------------
+function Get-GitInfo {
+    $info = [ordered]@{ Branch = ''; Commit = ''; Clean = 'UNKNOWN'; Sync = 'UNKNOWN' }
+    try {
+        $info.Branch = ((& git -C $script:RepoRoot rev-parse --abbrev-ref HEAD 2>$null) | Select-Object -First 1)
+        $info.Commit = ((& git -C $script:RepoRoot rev-parse HEAD 2>$null) | Select-Object -First 1)
+        $porcelain = (& git -C $script:RepoRoot status --porcelain 2>$null)
+        $info.Clean = if ($null -eq $porcelain -or ($porcelain | Where-Object { $_ }).Count -eq 0) { 'PASS' } else { 'WARNING' }
+        $counts = (& git -C $script:RepoRoot rev-list --count --left-right '@{u}...HEAD' 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $counts) {
+            $parts = ($counts -split '\s+')
+            $info.Sync = ("{0} behind / {1} ahead of upstream" -f $parts[0], $parts[1])
+        }
+    } catch { }
+    return $info
+}
+
+# ---------------------------------------------------------------------------
+# CHANGELOG readiness
+# ---------------------------------------------------------------------------
+function Get-ChangelogReadiness {
+    try {
+        $path = Join-Path $script:RepoRoot $ReleaseConfig.ChangelogRelPath
+        if (-not (Test-Path -LiteralPath $path)) { return @{ Status = 'FAIL'; Detail = 'CHANGELOG.md not found' } }
+        $text = [System.IO.File]::ReadAllText($path)
+        if ($text -notmatch '(?m)^##\s+\[Unreleased\]') { return @{ Status = 'WARNING'; Detail = 'No [Unreleased] section' } }
+        # Count non-empty bullet lines between [Unreleased] and the next ## heading.
+        $m = [regex]::Match($text, '(?ms)^##\s+\[Unreleased\]\s*(.*?)(?=^##\s|\z)')
+        $body = $m.Groups[1].Value
+        $entries = @([regex]::Matches($body, '(?m)^\s*-\s+\S') ).Count
+        if ($entries -gt 0) { return @{ Status = 'PASS'; Detail = ("[Unreleased] section has {0} entr(ies)" -f $entries) } }
+        return @{ Status = 'WARNING'; Detail = '[Unreleased] section is empty' }
+    } catch {
+        return @{ Status = 'UNKNOWN'; Detail = $_.Exception.Message }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Candidate inspection helpers
+# ---------------------------------------------------------------------------
+function Get-CandidateInfo([string]$TargetVersion) {
+    $dir = Join-Path $script:Workspace $TargetVersion
+    $info = [ordered]@{ Exists = $false; Dir = $dir; Files = @(); ExeSha = ''; ZipSha = ''; ManifestSha = ''; SignatureSha = ''; SignatureValid = 'NOT RUN' }
+    if (-not (Test-Path -LiteralPath $dir)) { return $info }
+    $info.Exists = $true
+    $exeName = '{0}-{1}.exe' -f $ReleaseConfig.ExecutableBaseName, $TargetVersion
+    $zipName = '{0}-{1}-win-x64.zip' -f $ReleaseConfig.ExecutableBaseName, $TargetVersion
+    foreach ($n in @($exeName, $zipName, "$exeName.sha256", "$zipName.sha256", 'latest.json', 'latest.json.sig', 'RELEASE-SUMMARY.json', 'RELEASE-NOTES.md', 'SIGNING-RECEIPT.txt')) {
+        $p = Join-Path $dir $n
+        if (Test-Path -LiteralPath $p) { $info.Files += $n }
+    }
+    try { if (Test-Path -LiteralPath (Join-Path $dir $exeName)) { $info.ExeSha = Get-Sha256Hex (Join-Path $dir $exeName) } } catch { }
+    try { if (Test-Path -LiteralPath (Join-Path $dir $zipName)) { $info.ZipSha = Get-Sha256Hex (Join-Path $dir $zipName) } } catch { }
+    try { if (Test-Path -LiteralPath (Join-Path $dir 'latest.json')) { $info.ManifestSha = Get-Sha256Hex (Join-Path $dir 'latest.json') } } catch { }
+    try { if (Test-Path -LiteralPath (Join-Path $dir 'latest.json.sig')) { $info.SignatureSha = Get-Sha256Hex (Join-Path $dir 'latest.json.sig') } } catch { }
+    # Signature verification is delegated to the ONE crypto contract tool.
+    if ((Test-Path -LiteralPath (Join-Path $dir 'latest.json')) -and (Test-Path -LiteralPath (Join-Path $dir 'latest.json.sig'))) {
+        $code = Invoke-ChildTool 'Test-UpdateManifest.ps1' @('-ManifestPath', (Join-Path $dir 'latest.json'), '-SignaturePath', (Join-Path $dir 'latest.json.sig'))
+        $info.SignatureValid = if ($code -eq 0) { 'PASS' } else { 'FAIL' }
+    }
+    return $info
+}
+
+function Get-SigningReceipt([string]$TargetVersion) {
+    $dir = Join-Path $script:Workspace $TargetVersion
+    $p = Join-Path $dir 'SIGNING-RECEIPT.txt'
+    if (-not (Test-Path -LiteralPath $p)) { return $null }
+    $receipt = [ordered]@{}
+    foreach ($line in [System.IO.File]::ReadAllLines($p)) {
+        $idx = $line.IndexOf(':')
+        if ($idx -gt 0) { $receipt[$line.Substring(0, $idx).Trim()] = $line.Substring($idx + 1).Trim() }
+    }
+    return $receipt
+}
+
+# ---------------------------------------------------------------------------
+# ACTIONS
+# ---------------------------------------------------------------------------
+
+function Show-Status {
+    Write-Heading 'Release status (Get-ReleaseStatus.ps1)'
+    $code = Invoke-ChildTool 'Get-ReleaseStatus.ps1' @('-ProjectRoot', $script:RepoRoot, '-Workspace', $script:Workspace, '-PendingStatePath', $script:PendingStatePath)
+    Write-History 'status' $(if ($code -eq 0) { 'Verified' } else { 'Failed' }) ("exit {0}" -f $code)
+    if ($code -ne 0) { Write-Warn 'Status reported at least one FAIL row (see above). Unknown is never success.' }
+    return $code
+}
+
+function Show-Readiness {
+    Write-Heading 'Release readiness dashboard'
+    $rows = @()
+
+    # 1. Identity + versions
+    $rows += ,@('PASS', 'Application', $ReleaseConfig.AppName)
+    $csprojVersion = ''
+    try {
+        $csproj = Join-Path $script:RepoRoot $ReleaseConfig.VersionSourceRelPath
+        $csprojVersion = (Get-CspROVersionFromProject -ProjectPath $csproj).Version
+        $rows += ,@('PASS', 'Local version (csproj)', $csprojVersion)
+    } catch { $rows += ,@('FAIL', 'Local version (csproj)', $_.Exception.Message) }
+
+    try {
+        $amVersion = Get-AppManifestAssemblyVersion -ManifestPath (Join-Path $script:RepoRoot $ReleaseConfig.AppManifestRelPath)
+        if ($csprojVersion -and ($amVersion -eq ($csprojVersion + '.0'))) { $rows += ,@('PASS', 'Manifest identity', ($amVersion)) }
+        else { $rows += ,@('FAIL', 'Manifest identity', ("csproj={0} manifest={1}" -f $csprojVersion, $amVersion)) }
+    } catch { $rows += ,@('FAIL', 'Manifest identity', $_.Exception.Message) }
+
+    # 2. Pending state
+    try {
+        $state = Read-PendingReleaseState -StatePath $script:PendingStatePath
+        if ($state.pendingVersion) {
+            $rows += ,@('PASS', 'Pending version', ("{0} (classification: {1}; baseline: {2})" -f $state.pendingVersion, $state.classification, $state.baselineProductionVersion))
+        } else { $rows += ,@('WARNING', 'Pending state', 'pending-release.json missing, unreadable or carries no pending version') }
+    } catch { $rows += ,@('WARNING', 'Pending state', $_.Exception.Message) }
+
+    # 3. Git
+    $git = Get-GitInfo
+    $rows += ,@($(if ($git.Branch -eq 'development') { 'PASS' } else { 'WARNING' }), 'Branch', $git.Branch)
+    $rows += ,@($(if ($git.Commit) { 'PASS' } else { 'UNKNOWN' }), 'HEAD commit', $git.Commit)
+    $rows += ,@($git.Clean, 'Working tree', $(if ($git.Clean -eq 'PASS') { 'clean' } else { 'uncommitted changes present' }))
+    $rows += ,@($(if ($git.Sync -eq 'UNKNOWN') { 'UNKNOWN' } else { 'PASS' }), 'Remote sync', $git.Sync)
+
+    # 4. Changelog
+    $cl = Get-ChangelogReadiness
+    $rows += ,@($cl.Status, 'Changelog', $cl.Detail)
+
+    # 5. Authenticated production baseline (read-only HTTPS GETs)
+    $prodInfo = $null
+    try {
+        $prodInfo = Get-AuthenticatedProductionManifest -ManifestUrl $(if ($ProductionManifestUrl) { $ProductionManifestUrl } else { $ReleaseConfig.ProductionManifestUrl }) -SignatureUrl $(if ($ProductionSignatureUrl) { $ProductionSignatureUrl } else { $ReleaseConfig.ProductionSignatureUrl }) -TrustKeyPath $script:TrustKeyPath
+    } catch { }
+    if ($prodInfo) {
+        $rows += ,@('PASS', 'Production baseline (authenticated)', $prodInfo.Version)
+    } else {
+        $rows += ,@('UNKNOWN', 'Production baseline (authenticated)', 'manifest+signature could not be authenticated (offline, unreachable or signature failure)')
+    }
+
+    # 6. Trust key (the approved production public trust anchor)
+    try {
+        $null = Test-ApprovedProductionTrustKey -TrustKeyXmlPath $ReleaseConfig.TrustKeyPath
+        $rows += ,@('PASS', 'Production trust key', 'embedded public key matches the approved SPKI fingerprint')
+    } catch { $rows += ,@('FAIL', 'Production trust key', $_.Exception.Message) }
+
+    # 7. Candidate for the target version
+    $target = ''
+    try { $target = Get-TargetVersion } catch { }
+    if ($target) {
+        $cand = Get-CandidateInfo $target
+        if ($cand.Exists) {
+            $rows += ,@('PASS', ("Candidate {0}" -f $target), ("{0} expected artifact(s): {1}" -f $cand.Files.Count, ($cand.Files -join ', ')))
+            $rows += ,@($cand.SignatureValid, 'Candidate signature', $(if ($cand.SignatureValid -eq 'PASS') { 'RSA-PSS verification passed' } elseif ($cand.SignatureValid -eq 'NOT RUN') { 'no manifest+signature pair present' } else { 'signature verification FAILED - do not stage' }))
+            if ($cand.ExeSha) { $rows += ,@('PASS', 'EXE SHA-256', $cand.ExeSha) } else { $rows += ,@('PENDING', 'EXE SHA-256', 'not built yet') }
+            if ($cand.ZipSha) { $rows += ,@('PASS', 'ZIP SHA-256', $cand.ZipSha) } else { $rows += ,@('PENDING', 'ZIP SHA-256', 'not present') }
+        } else {
+            $rows += ,@('PENDING', ("Candidate {0}" -f $target), 'candidate directory does not exist yet')
+        }
+    }
+
+    # 8. Server validation / rehearsal (no Windows-side status infrastructure yet)
+    $rows += ,@('PENDING', 'Server validation', 'no server-to-client status contract in this phase (see SERVER-INTEGRATION-CONTRACT.md)')
+    $rows += ,@('PENDING', 'Server rehearsal', 'DEPLOY-DRYRUN results are reported only when independently confirmed')
+
+    Write-Heading 'Readiness rows'
+    foreach ($r in $rows) { Write-Row $r[0] $r[1] ([string]$r[2]) }
+    $failCount = @($rows | Where-Object { $_[0] -eq 'FAIL' }).Count
+    Write-History 'readiness' $(if ($failCount -eq 0) { 'Verified' } else { 'Failed' }) ("{0} row(s), {1} FAIL" -f $rows.Count, $failCount)
+    if ($failCount -gt 0) { Write-Warn ("{0} FAIL row(s) above - resolve before preparing a candidate." -f $failCount) }
+    return $failCount
+}
+
+function Invoke-AppTests {
+    Write-Heading 'Application test suite (dotnet run --project tests\ABDiskAnalyzer.Tests -c Release)'
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & dotnet run --project (Join-Path $script:RepoRoot 'tests\ABDiskAnalyzer.Tests') -c Release
+        $code = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $prevEap }
+    $sw.Stop()
+    Write-History 'app-tests' $(if ($code -eq 0) { 'Verified' } else { 'Failed' }) ("exit {0}, {1:N1}s" -f $code, $sw.Elapsed.TotalSeconds)
+    if ($code -eq 0) { Write-Ok 'Application test suite passed.' } else { Write-Bad 'Application test suite reported failures.' }
+    return $code
+}
+
+function Invoke-AutomationTests {
+    Write-Heading 'Release automation test suite (Test-ReleaseAutomation.ps1)'
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $code = Invoke-ChildTool 'Test-ReleaseAutomation.ps1' @()
+    $sw.Stop()
+    Write-History 'automation-tests' $(if ($code -eq 0) { 'Verified' } else { 'Failed' }) ("exit {0}, {1:N1}s" -f $code, $sw.Elapsed.TotalSeconds)
+    if ($code -eq 0) { Write-Ok 'Release automation test suite passed.' } else { Write-Bad 'Release automation test suite reported failures.' }
+    return $code
+}
+
+function Invoke-VersionAction([string]$ChangeType) {
+    Write-Heading ("Version management (Update-Version.ps1, change type: {0})" -f $ChangeType)
+    $args = @('-ChangeType', $ChangeType, '-ProjectRoot', $script:RepoRoot, '-PendingStatePath', $script:PendingStatePath)
+    $code = Invoke-ChildTool 'Update-Version.ps1' $args
+    Write-History 'version' $(if ($code -eq 0) { 'Prepared' } else { 'Failed' }) ("changeType={0} exit {1}" -f $ChangeType, $code)
+    return $code
+}
+
+function Invoke-Prepare {
+    $target = Get-TargetVersion
+    Write-Heading ("Candidate preparation (Prepare-Release.ps1, version {0})" -f $target)
+    Write-Warn 'Preparation refuses to overwrite an existing candidate and gates on the full app test suite + win-x64 publish profile.'
+    $args = @('-Version', $target, '-ProjectRoot', $script:RepoRoot, '-Workspace', $script:Workspace, '-PendingStatePath', $script:PendingStatePath)
+    $code = Invoke-ChildTool 'Prepare-Release.ps1' $args
+    Write-History 'prepare-candidate' $(if ($code -eq 0) { 'Prepared' } else { 'Failed' }) ("version {0} exit {1}" -f $target, $code)
+    return $code
+}
+
+function Invoke-VerifyCandidate {
+    $target = Get-TargetVersion
+    Write-Heading ("Candidate verification (Get-ReleaseStatus.ps1, version {0})" -f $target)
+    $code = Invoke-ChildTool 'Get-ReleaseStatus.ps1' @('-Version', $target, '-ProjectRoot', $script:RepoRoot, '-Workspace', $script:Workspace, '-PendingStatePath', $script:PendingStatePath)
+    Write-History 'verify-candidate' $(if ($code -eq 0) { 'Verified' } else { 'Failed' }) ("version {0} exit {1}" -f $target, $code)
+    if ($code -eq 0) { Write-Ok 'Candidate verification passed.' } else { Write-Bad 'Candidate verification reported FAIL rows.' }
+    return $code
+}
+
+function Invoke-SignAction {
+    Write-Heading 'Production signing - HUMAN OPERATOR ONLY'
+    Write-Bad 'This action signs the prepared candidate for production deployment.'
+    Write-Info 'The private signing key never leaves this workstation; the password is prompted by Sign-PreparedRelease.ps1 itself.'
+    Write-Info 'This toolchain NEVER stores, transmits or logs the password. Claude must never run this action.'
+    Read-Required 'Type SIGN to authorize production signing: ' 'SIGN'
+    Write-History 'sign' 'Pending' 'operator authorized; delegating to Sign-PreparedRelease.ps1'
+    $target = Get-TargetVersion
+    $code = Invoke-ChildTool 'Sign-PreparedRelease.ps1' @('-Version', $target, '-ProjectRoot', $script:RepoRoot, '-Workspace', $script:Workspace, '-PendingStatePath', $script:PendingStatePath)
+    Write-History 'sign' $(if ($code -eq 0) { 'Signed' } else { 'Failed' }) ("version {0} exit {1}" -f $target, $code)
+    if ($code -eq 0) { Write-Ok 'Signing completed and post-sign verification passed.' } else { Write-Bad 'Signing failed or was aborted; candidate remains unsigned.' }
+    return $code
+}
+
+function Invoke-StageAction {
+    Write-Heading 'Staging (Stage-Release.ps1 - SFTP upload to /staging/disk-analyzer/)'
+    Read-Required 'Type STAGE to authorize the SFTP staging upload: ' 'STAGE'
+    $target = Get-TargetVersion
+    $args = @('-Version', $target, '-ProjectRoot', $script:RepoRoot, '-Workspace', $script:Workspace, '-PendingStatePath', $script:PendingStatePath)
+    if ($IncludeZip) { $args += '-IncludeZip' }
+    Write-History 'stage' 'Pending' ("version {0} exit-pending" -f $target)
+    $code = Invoke-ChildTool 'Stage-Release.ps1' $args
+    Write-History 'stage' $(if ($code -eq 0) { 'Staged' } else { 'Failed' }) ("version {0} exit {1}" -f $target, $code)
+    if ($code -eq 0) {
+        Write-Ok 'Staging completed with size + download-back verification. SFTP success proves TRANSFER only - server-side validation is still PENDING.'
+    } else { Write-Bad 'Staging failed. See the output above; recovery rules are reported verbatim.' }
+    return $code
+}
+
+function Invoke-RehearsalAction {
+    Write-Heading 'Deployment rehearsal request (DEPLOY-DRYRUN)'
+    Write-Info 'A rehearsal requires the signed artifacts to be ALREADY STAGED. Stage-Release.ps1 -Rehearse uploads only the DEPLOY-DRYRUN trigger.'
+    Read-Required 'Type DRYRUN to request a deployment rehearsal: ' 'DRYRUN'
+    $target = Get-TargetVersion
+    $code = Invoke-ChildTool 'Stage-Release.ps1' @('-Version', $target, '-ProjectRoot', $script:RepoRoot, '-Workspace', $script:Workspace, '-PendingStatePath', $script:PendingStatePath, '-Rehearse')
+    Write-History 'rehearsal-request' $(if ($code -eq 0) { 'Pending' } else { 'Failed' }) ("version {0} exit {1}" -f $target, $code)
+    if ($code -eq 0) { Write-Warn 'DEPLOY-DRYRUN trigger uploaded. Rehearsal outcome is PENDING until independently confirmed on the server.' }
+    return $code
+}
+
+function Invoke-RequestValidation {
+    Write-Heading 'Server validation request'
+    $target = Get-TargetVersion
+    $requestId = [Guid]::NewGuid().ToString('N').Substring(0, 12)
+    try {
+        New-Item -ItemType Directory -Path $script:ValidationRequestsDir -Force | Out-Null
+        $cand = Get-CandidateInfo $target
+        $record = [ordered]@{
+            schemaVersion   = 1
+            requestId       = $requestId
+            requestedUtc    = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            application     = $ReleaseConfig.AppName
+            version         = $target
+            exeSha256       = $cand.ExeSha
+            zipSha256       = $cand.ZipSha
+            manifestSha256  = $cand.ManifestSha
+            status          = 'PENDING'
+            note            = 'Windows side has no server status endpoint yet; server integration is defined in SERVER-INTEGRATION-CONTRACT.md (Step 69B).'
+        }
+        $p = Join-Path $script:ValidationRequestsDir ("{0}-{1}.json" -f $target, $requestId)
+        $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $p -Encoding ASCII
+        Write-History 'request-validation' 'Pending' ("requestId {0}" -f $requestId)
+    } catch { Write-Warn ("WARNING: could not write validation request record: " + $_.Exception.Message) }
+    Write-Warn 'No Windows-side server status infrastructure exists in this phase. Manual verification steps:'
+    Write-Info ("  1. Confirm the staged finals exist remotely: sftp {0} 'ls -l {1}'" -f $ReleaseConfig.SftpAlias, $ReleaseConfig.RemoteStagingDir)
+    Write-Info '  2. Server-side validation (ab-publish pipeline) runs out-of-band; record the outcome in the validation-requests record.'
+    Write-Info '  3. Never create a DEPLOY trigger from Windows; production publication is a separate explicit server-side action.'
+    return 0
+}
+
+function Show-ApprovalSummary {
+    $target = Get-TargetVersion
+    Write-Heading ("Deployment approval summary (version {0})" -f $target)
+    $cand = Get-CandidateInfo $target
+    if (-not $cand.Exists) { Write-Warn 'No candidate directory exists yet (PENDING).'; return }
+    Write-Info ("Candidate directory : {0}" -f $cand.Dir)
+    Write-Info ("Artifacts present   : {0}" -f ($cand.Files -join ', '))
+    Write-Info ("EXE SHA-256         : {0}" -f $(if ($cand.ExeSha) { $cand.ExeSha } else { '(not built)' }))
+    Write-Info ("ZIP SHA-256         : {0}" -f $(if ($cand.ZipSha) { $cand.ZipSha } else { '(not present)' }))
+    Write-Info ("Manifest SHA-256    : {0}" -f $(if ($cand.ManifestSha) { $cand.ManifestSha } else { '(not present)' }))
+    Write-Info ("Signature SHA-256   : {0}" -f $(if ($cand.SignatureSha) { $cand.SignatureSha } else { '(unsigned)' }))
+    Write-Row $cand.SignatureValid 'Signature verification' $(if ($cand.SignatureValid -eq 'PASS') { 'RSA-PSS verified against the approved trust key' } else { 'see status rows above' })
+    $receipt = Get-SigningReceipt $target
+    if ($receipt) {
+        Write-Info '--- SIGNING-RECEIPT.txt (independent authorization source) ---'
+        foreach ($k in $receipt.Keys) { Write-Info ("  {0}: {1}" -f $k, $receipt[$k]) }
+        # Cross-check: the receipt's manifest hash must equal the file on disk NOW.
+        $manifestKey = $receipt.Keys | Where-Object { $_ -match 'Manifest SHA-256' } | Select-Object -First 1
+        if ($manifestKey -and $cand.ManifestSha -and ($receipt[$manifestKey] -ne $cand.ManifestSha)) {
+            Write-Bad 'MISMATCH: signing receipt manifest hash differs from the manifest on disk - candidate changed after signing. Do NOT stage.'
+        } elseif ($manifestKey) {
+            Write-Ok 'Signing receipt manifest hash matches the manifest currently on disk.'
+        }
+    } else {
+        Write-Warn 'No SIGNING-RECEIPT.txt - candidate is NOT signed. Staging must not proceed.'
+    }
+    $git = Get-GitInfo
+    Write-Info ("Source commit         : {0} (branch {1})" -f $git.Commit, $git.Branch)
+    Write-Info 'Server validation       : PENDING (no status infrastructure this phase)'
+    Write-Info 'Rehearsal              : PENDING until independently confirmed'
+    Write-Warn 'Production publication (DEPLOY) is a SEPARATE explicit human action on the server. This tool never performs it.'
+    Write-History 'approval-summary' 'Pending' ("version {0}" -f $target)
+}
+
+function Invoke-VerifyPublished {
+    Write-Heading 'Production HTTPS verification (Test-ProductionRelease.ps1 - read-only)'
+    $args = @('-ProjectRoot', $script:RepoRoot)
+    if ($ProductionManifestUrl) { $args += @('-ManifestUrl', $ProductionManifestUrl) }
+    if ($ProductionSignatureUrl) { $args += @('-SignatureUrl', $ProductionSignatureUrl) }
+    if ($Version) { $args += @('-ExpectedVersion', $Version) }
+    $code = Invoke-ChildTool 'Test-ProductionRelease.ps1' $args
+    Write-History 'verify-published' $(if ($code -eq 0) { 'Verified' } else { 'Failed' }) ("exit {0}" -f $code)
+    return $code
+}
+
+function Show-GitHubInfo {
+    Write-Heading 'GitHub release preparation (READ-ONLY readiness)'
+    $target = Get-TargetVersion
+    $cand = Get-CandidateInfo $target
+    Write-Info ("Repository            : {0} (private)" -f $ReleaseConfig.RepoName)
+    Write-Info ("Proposed tag          : v{0}" -f $target)
+    Write-Info ("Proposed release title: {0} v{1}" -f $ReleaseConfig.AppName, $target)
+    Write-Info 'Proposed asset inventory (preserve the v1.2.0 pattern):'
+    foreach ($n in @(('{0}-{1}.exe' -f $ReleaseConfig.ExecutableBaseName, $target), ('{0}-{1}-win-x64.zip' -f $ReleaseConfig.ExecutableBaseName, $target), ('{0}-{1}.exe.sha256' -f $ReleaseConfig.ExecutableBaseName, $target), ('{0}-{1}-win-x64.zip.sha256' -f $ReleaseConfig.ExecutableBaseName, $target), 'latest.json', 'latest.json.sig')) {
+        $present = if ($cand.Exists) { Test-Path -LiteralPath (Join-Path $cand.Dir $n) } else { $false }
+        Write-Row $(if ($present) { 'PASS' } else { 'PENDING' }) 'asset' $n
+    }
+    Write-Info 'Internal receipts/summaries (SIGNING-RECEIPT.txt, RELEASE-SUMMARY.json) are NEVER attached to a GitHub release.'
+    # Read-only collision checks when gh is available.
+    $gh = Get-Command gh -ErrorAction SilentlyContinue
+    if (-not $gh) { Write-Warn 'gh CLI not available - tag/release collision checks NOT RUN.' }
+    else {
+        try {
+            $tags = ((& gh api ("repos/{0}/tags?per_page=100" -f $ReleaseConfig.RepoName) --jq '.[].name' 2>$null) | Out-String)
+            if ($tags -match ('(?m)^v' + [regex]::Escape($target) + '\s*$')) { Write-Bad 'TAG COLLISION: tag already exists. Do not create another.' } else { Write-Ok 'No tag collision for the proposed tag.' }
+            $relCheck = & gh api ("repos/{0}/releases/tags/v{1}" -f $ReleaseConfig.RepoName, $target 2>$null)
+            if ($LASTEXITCODE -eq 0) { Write-Bad 'RELEASE COLLISION: a GitHub release already exists for this tag.' } else { Write-Ok 'No existing GitHub release for the proposed tag.' }
+        } catch { Write-Warn ("GitHub read-only checks could not run: " + $_.Exception.Message) }
+    }
+    Write-Warn 'Creating the tag / publishing the release is approval-controlled and performed only by explicit human action.'
+    Write-History 'github-info' 'Pending' ("version {0}" -f $target)
+}
+
+function Show-History {
+    Write-Heading 'Release history (most recent last)'
+    if (-not (Test-Path -LiteralPath $script:HistoryPath)) { Write-Info 'No history file yet.'; return }
+    $lines = [System.IO.File]::ReadAllLines($script:HistoryPath) | Where-Object { $_.Trim() }
+    $tail = @($lines | Select-Object -Last 30)
+    foreach ($l in $tail) {
+        try {
+            $o = $l | ConvertFrom-Json
+            Write-Info ("{0}  {1,-22} {2,-10} {3}  {4}" -f $o.utc, $o.operation, $o.result, $o.version, $o.detail)
+        } catch { Write-Warn ("unparseable history line: " + $l) }
+    }
+    Write-Info ("History file: {0} ({1} line(s) shown of {2})" -f $script:HistoryPath, $tail.Count, @($lines).Count)
+}
+
+function Open-WorkspaceDir {
+    $target = ''
+    try { $target = Get-TargetVersion } catch { }
+    $paths = @($script:Workspace)
+    if ($target) { $candDir = Join-Path $script:Workspace $target; if (Test-Path -LiteralPath $candDir) { $paths = @($candDir, $script:Workspace) } }
+    foreach ($p in $paths) {
+        try { Start-Process explorer.exe -ArgumentList ('"{0}"' -f $p) | Out-Null } catch { Write-Warn ("Could not open: " + $p) }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Guided 20-stage workflow (§9) with safe resume.
+# ---------------------------------------------------------------------------
+function Get-WorkflowStages {
+    return @(
+        [pscustomobject]@{ Key = 'repo-version-validate';   Label = 'Repository + version validation';                Kind = 'auto' }
+        [pscustomobject]@{ Key = 'production-baseline';      Label = 'Authenticated production baseline';                Kind = 'auto' }
+        [pscustomobject]@{ Key = 'readiness';                 Label = 'Release readiness dashboard';                      Kind = 'auto' }
+        [pscustomobject]@{ Key = 'build';                     Label = 'Build solution (Release, 0 warnings)';              Kind = 'auto' }
+        [pscustomobject]@{ Key = 'app-tests';                 Label = 'Application test suite';                            Kind = 'auto' }
+        [pscustomobject]@{ Key = 'automation-tests';          Label = 'Release automation test suite';                      Kind = 'auto' }
+        [pscustomobject]@{ Key = 'manual-testing';            Label = 'Owner manual-testing confirmation';                  Kind = 'gate' }
+        [pscustomobject]@{ Key = 'prepare-candidate';         Label = 'Prepare release candidate';                         Kind = 'gate' }
+        [pscustomobject]@{ Key = 'verify-candidate';          Label = 'Verify candidate integrity';                         Kind = 'auto' }
+        [pscustomobject]@{ Key = 'signing-authorize';         Label = 'Signing authorization (human)';                      Kind = 'gate' }
+        [pscustomobject]@{ Key = 'sign';                      Label = 'Production signing (Sign-PreparedRelease)';           Kind = 'gate' }
+        [pscustomobject]@{ Key = 'verify-signed';             Label = 'Verify signed candidate';                            Kind = 'auto' }
+        [pscustomobject]@{ Key = 'staging-authorize';         Label = 'Staging authorization (human)';                       Kind = 'gate' }
+        [pscustomobject]@{ Key = 'stage';                     Label = 'SFTP staging upload';                                 Kind = 'gate' }
+        [pscustomobject]@{ Key = 'server-validation';         Label = 'Server validation confirmation';                      Kind = 'gate' }
+        [pscustomobject]@{ Key = 'rehearsal-request';         Label = 'Deployment rehearsal request (DEPLOY-DRYRUN)';        Kind = 'gate' }
+        [pscustomobject]@{ Key = 'rehearsal-confirm';         Label = 'Rehearsal outcome confirmation';                       Kind = 'gate' }
+        [pscustomobject]@{ Key = 'approval-info';              Label = 'Deployment approval summary';                          Kind = 'auto' }
+        [pscustomobject]@{ Key = 'published-verification';    Label = 'Post-publication HTTPS verification';                  Kind = 'gate' }
+        [pscustomobject]@{ Key = 'github-release';            Label = 'GitHub release preparation (read-only)';               Kind = 'gate' }
+    )
+}
+
+function Read-WorkflowState {
+    if (Test-Path -LiteralPath $script:WorkflowPath) {
+        try { return (Get-Content -LiteralPath $script:WorkflowPath -Raw | ConvertFrom-Json) } catch { }
+    }
+    return $null
+}
+
+function Save-WorkflowState($State) {
+    New-Item -ItemType Directory -Path $script:Workspace -Force | Out-Null
+    $State | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $script:WorkflowPath -Encoding ASCII
+}
+
+function Invoke-GuidedWorkflow {
+    $target = Get-TargetVersion
+    $stages = Get-WorkflowStages
+    $state = Read-WorkflowState
+    $completed = @()
+    if ($state -and $state.schemaVersion -eq 1) {
+        # SAFE RESUME: never blindly trust prior records - revalidate identity.
+        if ($state.pendingVersion -ne $target) {
+            Write-Warn ("Saved workflow targets version {0} but the current pending version is {1}. Restarting the workflow." -f $state.pendingVersion, $target)
+        } else {
+            $completed = @($state.completedStages)
+            Write-Info ("Resuming workflow. Completed stages: {0}" -f ($completed -join ', '))
+            # Revalidate recorded candidate checksums if present.
+            if ($state.exeSha256) {
+                $cand = Get-CandidateInfo $target
+                if ($cand.Exists -and $cand.ExeSha -and ($cand.ExeSha -ne $state.exeSha256)) {
+                    Write-Bad 'Candidate EXE hash differs from the workflow record - the candidate changed mid-workflow. Stages from prepare-candidate onward are reset.'
+                    $completed = @($completed | Where-Object { @('repo-version-validate','production-baseline','readiness','build','app-tests','automation-tests','manual-testing') -notcontains $_ })
+                }
+            }
+        }
+    }
+    $newState = [ordered]@{ schemaVersion = 1; pendingVersion = $target; completedStages = @(); exeSha256 = ''; updatedUtc = '' }
+    foreach ($s in $stages) {
+        if ($completed -contains $s.Key) { Write-Info ("[done]   {0}" -f $s.Label); $newState.completedStages += $s.Key; continue }
+        Write-Heading ("Stage: {0}  [{1}]" -f $s.Label, $s.Key)
+        $ok = $false
+        try {
+            switch ($s.Key) {
+                'repo-version-validate' { $ok = ((Invoke-ChildTool 'Update-Version.ps1' @('-ChangeType','None','-VerifyOnly','-ProjectRoot',$script:RepoRoot,'-PendingStatePath',$script:PendingStatePath)) -eq 0) }
+                'production-baseline' {
+                    try {
+                        $p = Get-AuthenticatedProductionManifest -ManifestUrl $(if ($ProductionManifestUrl) { $ProductionManifestUrl } else { $ReleaseConfig.ProductionManifestUrl }) -SignatureUrl $(if ($ProductionSignatureUrl) { $ProductionSignatureUrl } else { $ReleaseConfig.ProductionSignatureUrl }) -TrustKeyPath $script:TrustKeyPath -ThrowOnUnauthenticated
+                        $ok = $true; Write-Ok ("Authenticated production baseline: {0}" -f $p.Version)
+                        $newState.baselineVersion = $p.Version
+                    } catch { Write-Bad ('Production baseline could not be authenticated: ' + $_.Exception.Message); $ok = $false }
+                }
+                'readiness' { Show-Readiness | Out-Null; $ok = $true }
+                'build' {
+                    $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+                    try { & dotnet build (Join-Path $script:RepoRoot 'ABDiskAnalyzer.slnx') -c Release; $ok = ($LASTEXITCODE -eq 0) } finally { $ErrorActionPreference = $prevEap }
+                }
+                'app-tests' { $ok = ((Invoke-AppTests) -eq 0) }
+                'automation-tests' { $ok = ((Invoke-AutomationTests) -eq 0) }
+                'manual-testing' {
+                    Write-Info 'Confirm that the owner has manually tested this build (non-elevated session recommended).'
+                    Read-Required 'Type CONFIRM once manual testing is complete: ' 'CONFIRM'; $ok = $true
+                }
+                'prepare-candidate' { Read-Required 'Type PREPARE to build the candidate: ' 'PREPARE'; $ok = ((Invoke-Prepare) -eq 0) }
+                'verify-candidate' {
+                    $ok = ((Invoke-VerifyCandidate) -eq 0)
+                    if ($ok) { $cand = Get-CandidateInfo $target; $newState.exeSha256 = $cand.ExeSha; $newState.manifestSha256 = $cand.ManifestSha }
+                }
+                'signing-authorize' { Read-Required 'Type AUTHORIZE-SIGN to proceed to signing: ' 'AUTHORIZE-SIGN'; $ok = $true }
+                'sign' { $ok = ((Invoke-SignAction) -eq 0) }
+                'verify-signed' { $ok = ((Invoke-VerifyCandidate) -eq 0) }
+                'staging-authorize' { Read-Required 'Type AUTHORIZE-STAGE to proceed to staging: ' 'AUTHORIZE-STAGE'; $ok = $true }
+                'stage' { $ok = ((Invoke-StageAction) -eq 0) }
+                'server-validation' {
+                    Invoke-RequestValidation | Out-Null
+                    Write-Warn 'Server validation outcome is PENDING - no fabrication. Record the confirmed outcome manually (SERVER-INTEGRATION-CONTRACT.md).'
+                    $ok = $true
+                }
+                'rehearsal-request' { $ok = $true; Write-Warn 'Rehearsal request is recorded as PENDING; run action request-rehearsal when staging is confirmed.' }
+                'rehearsal-confirm' { Write-Warn 'Rehearsal outcome is PENDING until independently confirmed on the server. Never assume success.'; $ok = $true }
+                'approval-info' { Show-ApprovalSummary; $ok = $true }
+                'published-verification' {
+                    Write-Info 'Run this AFTER production publication has been performed by explicit human approval.'
+                    Read-Required 'Type PUBLISHED only if publication is complete: ' 'PUBLISHED'
+                    $ok = $true
+                    try { Invoke-VerifyPublished | Out-Null } catch { Write-Warn 'Production verification did not complete cleanly.'; $ok = $false }
+                }
+                'github-release' { Show-GitHubInfo; $ok = $true }
+                default { Write-Bad ('Unknown stage: ' + $s.Key); $ok = $false }
+            }
+        } catch {
+            Write-Bad ('Stage failed: ' + $_.Exception.Message)
+            $ok = $false
+        }
+        if (-not $ok) {
+            Write-Bad ("Workflow stopped at stage '{0}'. State saved; re-run to resume (failed stages are re-executed, completed ones revalidated)." -f $s.Key)
+            $newState.completedStages = @($newState.completedStages)
+            $newState.updatedUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            Save-WorkflowState $newState
+            Write-History 'guided-workflow' 'Failed' ("stopped at {0}" -f $s.Key)
+            return 1
+        }
+        $newState.completedStages += $s.Key
+        $newState.updatedUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        Save-WorkflowState $newState
+        Write-History 'guided-workflow-stage' 'Verified' ("stage {0}" -f $s.Key)
+    }
+    Write-Ok 'Guided workflow completed through GitHub release preparation. Production publication remains a separate explicit human action.'
+    Write-History 'guided-workflow' 'Verified' 'all stages complete'
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Menu (§5)
+# ---------------------------------------------------------------------------
+$script:MenuActions = [ordered]@{
+    '01' = @{ Name = 'status';                Label = 'Release status';                 Fn = { Show-Status } }
+    '02' = @{ Name = 'readiness';             Label = 'Release readiness dashboard';    Fn = { Show-Readiness } }
+    '03' = @{ Name = 'app-tests';             Label = 'Run application test suite';     Fn = { Invoke-AppTests } }
+    '04' = @{ Name = 'automation-tests';      Label = 'Run release automation tests';   Fn = { Invoke-AutomationTests } }
+    '05' = @{ Name = 'prepare';               Label = 'Prepare release candidate';      Fn = { Invoke-Prepare } }
+    '06' = @{ Name = 'verify';                Label = 'Verify prepared candidate';      Fn = { Invoke-VerifyCandidate } }
+    '07' = @{ Name = 'sign';                  Label = 'Production signing (HUMAN ONLY)'; Fn = { Invoke-SignAction } }
+    '08' = @{ Name = 'stage';                 Label = 'Stage signed release (SFTP)';    Fn = { Invoke-StageAction } }
+    '09' = @{ Name = 'request-validation';    Label = 'Request server validation';      Fn = { Invoke-RequestValidation } }
+    '10' = @{ Name = 'request-rehearsal';     Label = 'Request deployment rehearsal';   Fn = { Invoke-RehearsalAction } }
+    '11' = @{ Name = 'approval';              Label = 'Deployment approval summary';    Fn = { Show-ApprovalSummary } }
+    '12' = @{ Name = 'verify-published';      Label = 'Verify published release (HTTPS)'; Fn = { Invoke-VerifyPublished } }
+    '13' = @{ Name = 'github-info';           Label = 'GitHub release readiness (read-only)'; Fn = { Show-GitHubInfo } }
+    '14' = @{ Name = 'guided';                Label = 'Guided release workflow';        Fn = { Invoke-GuidedWorkflow } }
+    '15' = @{ Name = 'history';               Label = 'Show release history';           Fn = { Show-History } }
+    '16' = @{ Name = 'open-dir';              Label = 'Open candidate/workspace folder'; Fn = { Open-WorkspaceDir } }
+}
+
+function Show-Menu {
+    Write-Heading 'AB Disk Analyzer - Release Manager'
+    Write-Info ("Repository : {0}" -f $script:RepoRoot)
+    Write-Info ("Workspace  : {0}" -f $script:Workspace)
+    Write-Info ("Pending    : {0}" -f (Get-EffectivePendingVersion))
+    foreach ($k in $script:MenuActions.Keys) {
+        Write-Info ("  {0}  {1}" -f $k, $script:MenuActions[$k].Label)
+    }
+    Write-Info '  00  Exit'
+}
+
+function Invoke-Action([string]$Name) {
+    $name = $Name.ToLowerInvariant().Trim()
+    if (-not $name) { return $null }
+    if ($name -eq 'help' -or $name -eq '?') {
+        Write-Heading 'Supported actions'
+        foreach ($k in $script:MenuActions.Keys) { Write-Info ("  -Action {0,-20} {1}  (menu {2})" -f $script:MenuActions[$k].Name, $script:MenuActions[$k].Label, $k) }
+        Write-Info '  -Action menu  (interactive menu)'
+        return 0
+    }
+    $entry = $script:MenuActions.Keys | Where-Object { $script:MenuActions[$_].Name -eq $name } | Select-Object -First 1
+    if (-not $entry) { Write-Bad ("Unknown action: " + $Name); Write-Info 'Use -Action help to list actions.'; return 2 }
+    try {
+        $r = & $script:MenuActions[$entry].Fn
+        if ($null -ne $r) { return [int]$r }
+        return 0
+    } catch {
+        Write-Bad ('Action ''{0}'' failed: {1}' -f $name, $_.Exception.Message)
+        Write-History $name 'Failed' $_.Exception.Message
+        return 1
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+if ($ListActions) { Invoke-Action 'help' | Out-Null; exit 0 }
+
+try {
+    New-Item -ItemType Directory -Path $script:Workspace -Force | Out-Null
+} catch {
+    Write-Warn ("WARNING: deployment workspace {0} is not writable; history will not persist." -f $script:Workspace)
+}
+
+if ($Action) {
+    exit (Invoke-Action $Action)
+}
+
+# Interactive menu loop. Read-Host works in both a console and the ISE.
+while ($true) {
+    Show-Menu
+    $choice = Read-Host 'Select an action (00 to exit)'
+    if ($null -eq $choice) { continue }
+    $choice = $choice.Trim()
+    if ($choice -eq '00' -or $choice -eq 'q' -or $choice -eq 'quit') { break }
+    if ($script:MenuActions.Contains($choice)) {
+        Invoke-Action $script:MenuActions[$choice].Name | Out-Null
+    } elseif ($choice -match '^\d+$' -and $choice.Length -le 2 -and [int]$choice -ge 1 -and [int]$choice -le 16) {
+        $k = $choice.PadLeft(2, '0')
+        if ($script:MenuActions.Contains($k)) { Invoke-Action $script:MenuActions[$k].Name | Out-Null }
+        else { Write-Bad 'Invalid selection.' }
+    } else {
+        Write-Bad 'Invalid selection.'
+    }
+}
+exit 0

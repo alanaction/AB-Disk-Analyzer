@@ -5,7 +5,8 @@
 
 .DESCRIPTION
     NORMAL STAGING PATH (no -Rehearse):
-        Uploads EXACTLY three artifacts to /staging/disk-analyzer/ under UNIQUE
+        Uploads the release finals (EXE + manifest + signature, plus the portable
+        ZIP with -IncludeZip) to /staging/disk-analyzer/ under UNIQUE
         temporary names, verifies the transfers (remote sizes AND download-back
         SHA-256 comparison against the local files), renames them into their final
         names, and ONLY THEN creates the VALIDATE trigger:
@@ -65,6 +66,7 @@
 
 .EXAMPLE
     .\tools\Stage-Release.ps1                   # NORMAL staging upload (creates VALIDATE)
+    .\tools\Stage-Release.ps1 -IncludeZip       # NORMAL staging upload + portable ZIP final
     .\tools\Stage-Release.ps1 -Rehearse         # SEPARATE rehearsal request (DEPLOY-DRYRUN),
                                                  # only after validation was independently confirmed
 
@@ -74,6 +76,12 @@
 param(
     [string]$Version = '',
     [switch]$Rehearse,
+
+    # Also stage the portable ZIP artifact (ABDiskAnalyzer-{version}-win-x64.zip) as a
+    # fourth remote final. The signed manifest still authenticates the EXE only (the
+    # v1.2.0 contract is unchanged); see ZIP-TRUST note below and SERVER-INTEGRATION-
+    # CONTRACT.md for the proposed ZIP authentication mechanism (Step 69B).
+    [switch]$IncludeZip,
 
     # Isolation seams (tests use a stub sftp and temp workspace).
     [string]$Workspace = '',
@@ -130,6 +138,8 @@ if (-not (Test-ReleaseVersionFormat -Version $targetVersion)) { Fail-Stage "cann
 $candidateDir = Join-Path $workspace $targetVersion
 $exeName = "{0}-{1}.exe" -f $ReleaseConfig.ExecutableBaseName, $targetVersion
 $exeLocal = Join-Path $candidateDir $exeName
+$zipName = "{0}-{1}-win-x64.zip" -f $ReleaseConfig.ExecutableBaseName, $targetVersion
+$zipLocal = Join-Path $candidateDir $zipName
 $manifestLocal = Join-Path $candidateDir 'latest.json'
 $sigLocal = Join-Path $candidateDir 'latest.json.sig'
 $remoteDir = $ReleaseConfig.RemoteStagingDir   # /staging/disk-analyzer/ (trailing slash)
@@ -140,10 +150,38 @@ Write-Host ("Remote    : {0}@{1}:{2}" -f '<ssh-alias>', $ReleaseConfig.SftpAlias
 
 # ---------- preflight: complete, signed, verified candidate -------------------------------------------------
 
-foreach ($f in @($exeLocal, $manifestLocal, $sigLocal)) {
+$requiredLocal = @($exeLocal, $manifestLocal, $sigLocal)
+if ($IncludeZip) { $requiredLocal += $zipLocal }
+foreach ($f in $requiredLocal) {
     if (-not (Test-Path -LiteralPath $f -PathType Leaf)) {
         Fail-Stage "required candidate artifact missing: $f (run Prepare-Release.ps1 then Sign-PreparedRelease.ps1)."
     }
+}
+
+# When staging the ZIP, re-verify its structure locally BEFORE any upload: exactly one
+# entry named ABDiskAnalyzer.exe (unversioned), byte-identical to the standalone exe.
+# The signed manifest authenticates the EXE only; the ZIP travels as an unauthenticated
+# convenience artifact until the Step 69B trust mechanism lands (see docs).
+if ($IncludeZip) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = $null
+    try {
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($zipLocal)
+        $entries = @($zip.Entries)
+        if ($entries.Count -ne 1 -or $entries[0].FullName -ne 'ABDiskAnalyzer.exe') {
+            Fail-Stage ("ZIP structure invalid: expected exactly one entry named ABDiskAnalyzer.exe, got {0} entr(ies)." -f (@($entries | ForEach-Object { $_.FullName }) -join ','))
+        }
+        $entryBytes = New-Object System.IO.MemoryStream
+        $s = $entries[0].Open(); $s.CopyTo($entryBytes); $s.Dispose()
+        $embeddedSha = (Get-Sha256Hex $exeLocal)
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try { $zipSha = ($sha.ComputeHash($entryBytes.ToArray()) | ForEach-Object { $_.ToString('x2') }) -join '' } finally { $sha.Dispose() }
+        $entryBytes.Dispose()
+        if ($zipSha -ne $embeddedSha) {
+            Fail-Stage 'ZIP embedded executable is not byte-identical to the standalone signed executable.'
+        }
+    } finally { if ($zip) { $zip.Dispose() } }
+    Write-Host ("ZIP preflight  : {0} OK (single unversioned entry, byte-identical to the standalone exe)" -f $zipName) -ForegroundColor Green
 }
 
 # Signature must verify against the production public trust key BEFORE anything is uploaded.
@@ -464,6 +502,7 @@ function Get-SftpDownloaded([string]$RemotePath, [string]$LocalDest) {
 # ---------- remote pre-inspection (explicit collision handling) ------------------------------------------------
 
 $finalNames = @($exeName, 'latest.json', 'latest.json.sig')
+if ($IncludeZip) { $finalNames += $zipName }
 $triggerName = if ($Rehearse) { $ReleaseConfig.RehearseTriggerFile } else { $ReleaseConfig.ValidateTriggerFile }
 if ($triggerName -eq 'DEPLOY') { Fail-Stage 'internal error: trigger name must never be DEPLOY.' }
 
@@ -538,6 +577,7 @@ if ($Rehearse) {
             'latest.json'     = (Get-Sha256Hex $manifestLocal)
             'latest.json.sig' = (Get-Sha256Hex $sigLocal)
         }
+        if ($IncludeZip) { $expected[$zipName] = (Get-Sha256Hex $zipLocal) }
         $allMatch = $true
         foreach ($name in $finalNames) {
             $localDest = Join-Path $verifyDir $name
@@ -601,6 +641,9 @@ $artifacts = @(
     [pscustomobject]@{ Local = $manifestLocal; Final = 'latest.json';    Remote = ($remoteDir + 'latest.json') },
     [pscustomobject]@{ Local = $sigLocal;      Final = 'latest.json.sig'; Remote = ($remoteDir + 'latest.json.sig') }
 )
+if ($IncludeZip) {
+    $artifacts += [pscustomobject]@{ Local = $zipLocal; Final = $zipName; Remote = ($remoteDir + $zipName) }
+}
 
 # Step 1: upload each artifact under a UNIQUE temporary name (never clobber finals directly;
 # an interrupted transfer leaves only a uniquely-named temporary file behind).
@@ -617,7 +660,7 @@ foreach ($a in $artifacts) {
     $uploads += [pscustomobject]@{ Local = $a; Tmp = $tmpName }
     $tmpRemotePaths += ($remoteDir + $tmpName)
 }
-Write-Host 'All three artifacts uploaded under unique temporary names.' -ForegroundColor Green
+Write-Host ("All {0} artifact(s) uploaded under unique temporary names." -f @($artifacts).Count) -ForegroundColor Green
 
 # Step 2: verify remote sizes before renaming (UNKNOWN never counts as success).
 $sizes = Get-SftpLsSizes -RemotePaths $tmpRemotePaths
@@ -638,7 +681,7 @@ if (-not $allVerified) {
     Remove-RemotePaths $tmpRemotePaths -Why 'size verification mismatch'
     Fail-Stage 'remote size verification failed or was UNKNOWN; this run''s temporary uploads were removed; no trigger was created.'
 }
-Write-Host 'Remote size verification: PASS (all three artifacts)' -ForegroundColor Green
+Write-Host ("Remote size verification: PASS (all {0} artifact(s))" -f @($artifacts).Count) -ForegroundColor Green
 
 # Step 3: download-back hash verification in an isolated local directory - the strongest
 # practical proof that the transfer completed intact (handles interrupted transfers and
@@ -663,7 +706,7 @@ if (-not $hashesOk) {
     Remove-RemotePaths $tmpRemotePaths -Why 'download-back hash mismatch'
     Fail-Stage 'download-back hash verification failed; this run''s temporary uploads were removed; no final name was touched and no trigger was created.'
 }
-Write-Host 'Download-back hash verification: PASS (all three artifacts)' -ForegroundColor Green
+Write-Host ("Download-back hash verification: PASS (all {0} artifact(s))" -f @($artifacts).Count) -ForegroundColor Green
 
 # Step 4: rename temporary -> final. OpenSSH sftp rename semantics for an EXISTING
 # target are NOT assumed (they vary: some servers refuse, some overwrite). Each rename

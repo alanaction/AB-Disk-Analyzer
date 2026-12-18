@@ -16,9 +16,11 @@ fail closed, and never store credentials.
 | `Prepare-Release.ps1` | preflight (pending state, authenticated production baseline, version must be strictly newer), full test-suite gate, mandatory win-x64 publish, artifact assembly + ZIP + SHA-256 + update manifest under `E:\ABServers\Deployment\DiskAnalyzer\<version>\` | yes; never overwrites an existing candidate |
 | `New-UpdateManifest.ps1` | builds the signed update manifest (checksum/size computed from the ACTUAL package; UTF-8 no BOM) | reused by Prepare-Release |
 | `Sign-PreparedRelease.ps1` | **HUMAN-OPERATOR ONLY.** Interactive masked-password signing of a prepared candidate with the production private key. Refuses non-interactive sessions; requires typed `SIGN` confirmation | NEVER by automation |
-| `Stage-Release.ps1` | uploads the signed trio (exe, latest.json, latest.json.sig) to `/staging/disk-analyzer/` over SFTP (OpenSSH, host-key verification intact). Every run: remote pre-inspection of collisions (existing remote finals are backed down to a local backup directory first — backup failure is a hard refusal), upload under unique temporary names, remote size verification AND download-back SHA-256 verification of every temp upload (mismatch = cleanup + refusal), OpenSSH no-clobber rename to finals, finals re-verified by size and download-back hash, trigger content verified by download-back before the run is reported successful. `-Rehearse` uploads NOTHING except the DEPLOY-DRYRUN trigger and refuses unless the artifacts are already staged (verified by download-back hash); never creates VALIDATE or DEPLOY without explicit human action | staging transfer only; the server-side validation outcome stays PENDING |
+| `Stage-Release.ps1` | uploads the signed trio (exe, latest.json, latest.json.sig) to `/staging/disk-analyzer/` over SFTP (OpenSSH, host-key verification intact); `-IncludeZip` additionally stages the portable ZIP after a strict preflight (exactly one unversioned `ABDiskAnalyzer.exe` entry, byte-identical to the standalone signed exe — mismatch refuses before any upload). The 3-artifact workflow is retained during the transition; the production manifest contract is unchanged (ZIP trust mechanism PROPOSED in SERVER-INTEGRATION-CONTRACT.md §3). Every run: remote pre-inspection of collisions (existing remote finals are backed down to a local backup directory first — backup failure is a hard refusal), upload under unique temporary names, remote size verification AND download-back SHA-256 verification of every temp upload (mismatch = cleanup + refusal), OpenSSH no-clobber rename to finals, finals re-verified by size and download-back hash, trigger content verified by download-back before the run is reported successful. `-Rehearse` uploads NOTHING except the DEPLOY-DRYRUN trigger and refuses unless the artifacts are already staged (verified by download-back hash); never creates VALIDATE or DEPLOY without explicit human action | staging transfer only; the server-side validation outcome stays PENDING |
 | `Get-ReleaseStatus.ps1` | read-only status report (PASS/FAIL/WARNING/PENDING/NOT APPLICABLE/UNKNOWN); never reports unknown as success; exit 1 iff any FAIL row | yes, on request |
-| `Test-ReleaseAutomation.ps1` | §16 self-test harness: 73 tests (V1–V10, C1–C5, P1–P6, SG1–SG7, EV1–EV7, S1–S36, G1–G2) using fixture repos, disposable in-memory signing keys and a MOCKED sftp stub; production baseline probed read-only over HTTPS or via an offline file:/// mock baseline | yes, on request |
+| `Manage-Release.ps1` | CENTRAL ENTRY POINT (STEP 69A): interactive menu (01–16) + individually invocable `-Action <name>`; colour-coded console; guided 20-stage release workflow with safe resume; approval gates (typed SIGN/STAGE/DRYRUN/PUBLISHED) refuse non-interactive sessions; structured release-history.jsonl in the deployment workspace. See RELEASE-MANAGER-GUIDE.md | yes, on request |
+| `Test-ProductionRelease.ps1` | read-only HTTPS production verification: size-capped manifest fetch, RSA-PSS signature verified BEFORE any field is trusted, tamper/redirect fail-closed, isolated temp directory, never executes downloads, `-TrustedHosts` seam for tests | yes, on request |
+| `Test-ReleaseAutomation.ps1` | §16 self-test harness: 96 tests (V1–V10, C1–C5, P1–P6, SG1–SG7, EV1–EV7, S1–S36, MG1–MG8, TP1–TP7, Z1–Z5, PR1–PR3, G1–G2) using fixture repos, disposable in-memory signing keys and a MOCKED sftp stub; production baseline probed read-only over HTTPS or via an offline file:/// mock baseline | yes, on request |
 | `Test-UpdateManifest.ps1` | verifies a manifest+signature pair against a trust key (one implementation of the crypto contract) | yes |
 | `Test-EndToEndUpdate.ps1` | isolated end-to-end update suite with disposable keys (99.0.0 → 99.0.1) | yes, on request |
 | `Push-ClaudeChanges.ps1` | Stop-hook: pushes ONLY `development` when unpushed commits exist, after verifying remote URL + PRIVATE visibility (fail closed) | via Claude Code Stop hook |
@@ -99,7 +101,9 @@ above. Refusals are reported honestly, never worked around.
 
 | Request | Action |
 |---------|--------|
-| "Check the release status" | `Get-ReleaseStatus.ps1`; report rows verbatim; unknowns stay UNKNOWN |
+| "Check the release status" | `Manage-Release.ps1 -Action status` (or `Get-ReleaseStatus.ps1`); report rows verbatim; unknowns stay UNKNOWN |
+| "Show me the release readiness dashboard" | `Manage-Release.ps1 -Action readiness` |
+| "Open the release manager" | `Manage-Release.ps1` (interactive menu) |
 | "Update the version appropriately" | `Update-Version.ps1 -ChangeType Auto` (Patch/Minor; MAJOR requires explicit approval; never a downgrade) |
 | "Prepare the next release" | Auto-classify via Update-Version, changelog entry, then `Prepare-Release.ps1` |
 | "Prepare release 1.2.0" | `Update-Version.ps1 -TargetVersion 1.2.0` → changelog → `Prepare-Release.ps1 -Version 1.2.0` |
@@ -113,7 +117,7 @@ above. Refusals are reported honestly, never worked around.
 
 ## 5. Self-test harness (§16)
 
-`Test-ReleaseAutomation.ps1` runs 73 tests, all against FIXTURES — never production:
+`Test-ReleaseAutomation.ps1` runs 96 tests, all against FIXTURES — never production:
 
 - **V1–V10** versioning: V1 auto-patch floor retains the pending version; V2 explicit
   target applied consistently (csproj/manifest/pending); V3 downgrade refused; V4 MAJOR
@@ -192,6 +196,32 @@ above. Refusals are reported honestly, never worked around.
   restores byte-identical finals (S34), an unremovable unexpected final is reported
   verbatim as UNRESOLVED (S35), and a failing restoration put yields an exact UNRESOLVED
   + removed+confirmed-absent report (S36).
+- **MG1–MG8** release manager (STEP 69A): MG1 `-ListActions` exit 0 and every documented
+  `-Action` name listed; MG2 unknown action exits 2; MG3 `-Action status` exit 0 with
+  honest PENDING rows and history written; MG4/MG5 the sign and stage approval gates
+  REFUSE under redirected stdin (nothing changed, Failed history line); MG6
+  request-validation writes exactly one validation-request record (PENDING, correct
+  version/application); MG7 release-history.jsonl is structured (utc/application/
+  version/operation/result) and contains no secret-like strings; MG8 the guided workflow
+  halts at the failing stage, saves state, and a second run RESUMES (prints "Resuming
+  workflow" and revalidates completed stages).
+- **TP1–TP7** production HTTPS verification (Test-ProductionRelease.ps1): TP1 dead URLs
+  exit non-zero with FAIL Transport rows; TP2 bad signature → "authentication failed -
+  no manifest field is trusted"; TP3 tampered signature file rejected the same way;
+  TP4 oversized manifest refused by the size cap; TP5 expected-version mismatch,
+  download-URL trust and executable verification reported with the correct vocabulary
+  (PENDING/PASS/FAIL/NOT RUN); TP6 product-page download link PASS on a good page,
+  WARNING on a bad one; TP7 isolated temp directories fully cleaned up.
+- **Z1–Z5** ZIP staging (Stage-Release.ps1 -IncludeZip): Z1 valid ZIP staged — remote
+  has the 4 finals + VALIDATE trigger (no DEPLOY), remote ZIP byte-identical to local;
+  Z2 missing ZIP artifact refuses before any upload; Z3 multi-entry ZIP refused
+  ("ZIP structure invalid"); Z4 ZIP whose embedded exe is NOT byte-identical to the
+  standalone signed exe refused; Z5 default staging (no switch) still uploads exactly
+  the 3 finals even when a valid ZIP is present (transition behaviour preserved).
+- **PR1–PR3** path/CWD compatibility: PR1 a working directory containing spaces still
+  runs -ListActions; PR2 Test-ProductionRelease.ps1 runs correctly from C:\Windows\
+  System32; PR3 `-Action status` from System32 writes history to the WORKSPACE, never
+  to the system directory.
 - **G1–G2** status: missing candidate reported PENDING (not success); tampered manifest
   reported FAIL with non-zero exit.
 

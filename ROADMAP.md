@@ -45,10 +45,19 @@ the private key is held outside the repository and outside the web server.
   labels (DONE 2026-12-18, T54); root directory creation date shown as 0001-01-01
   (DONE 2026-12-18 — real metadata + em-dash placeholder for genuinely unknown dates,
   T52); update-window layout/usability review (deferred to a later cycle).
-- **Release automation** (deferred — explicitly out of scope for this cycle) — PowerShell
-  ISE relative-path handling; automate portable-ZIP staging; automate ZIP publication;
-  automate website release-metadata updates; automate post-deployment HTTPS verification;
-  preserve semantic version management; improve release-finalization automation.
+- **Release automation consolidation — STEP 69A (DONE 2026-12-18)** — central entry
+  point tools\Manage-Release.ps1 (menu + actions + guided 20-stage workflow); PowerShell
+  ISE / arbitrary-CWD path handling (all tools anchor to $PSScriptRoot; PR1–PR3 tests);
+  automate portable-ZIP staging (Stage-Release.ps1 -IncludeZip with strict preflight);
+  automate post-deployment HTTPS verification (tools\Test-ProductionRelease.ps1,
+  read-only, size-capped, signature verified before any field is trusted); preserve
+  semantic version management (pending stays 1.2.1); dynamic test-banner version (T58).
+  Harness 73 → 96 tests. See RELEASE-MANAGER-GUIDE.md.
+- **Release automation — STEP 69B (PROPOSED, not started)** — server validation status
+  contract, backward-compatible ZIP trust mechanism (optional authenticated zip fields
+  in the existing signed manifest) and website release-metadata updates; contracts
+  designed in SERVER-INTEGRATION-CONTRACT.md. Automate ZIP publication; improve
+  release-finalization automation. Requires explicit user authorization.
 - **Testing** (deferred) — complete production in-place upgrade 1.2.0 → 1.2.1 when ready;
   settings preservation; automatic restart; rollback behavior via controlled testing.
 

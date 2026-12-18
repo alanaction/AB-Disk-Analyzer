@@ -114,7 +114,7 @@ map, VERSIONING.md for the versioning policy, DEPLOYMENT.md for the production t
 - Version changes go through tools\Update-Version.ps1 — never edit versions by hand. It
   enforces numeric per-segment comparison, refuses downgrades and duplicate increments,
   gates MAJOR behind -ConfirmMajor, and keeps csproj/app.manifest/tools\pending-release.json
-  consistent. The pending version stays 1.2.0 until a human approves the next increment.
+  consistent. The pending version stays 1.2.1 until a human approves the next increment.
 - CHANGELOG.md changes go through tools\Update-Changelog.ps1 (entry validation refuses
   drive paths and credential-like strings; never add AI commentary or private paths).
 - Candidate preparation: tools\Prepare-Release.ps1 (preflight + full test-suite gate +
@@ -134,10 +134,19 @@ map, VERSIONING.md for the versioning policy, DEPLOYMENT.md for the production t
   pre-inspection AND every recovery inspection; unrecognized/foreign/traversal output
   always fails closed.
 - Status: tools\Get-ReleaseStatus.ps1 — report rows verbatim; unknown is never success.
-- Self-test: tools\Test-ReleaseAutomation.ps1 (73 tests — V1–V10, C1–C5, P1–P6, SG1–SG7,
+- Central entry point: tools\Manage-Release.ps1 (interactive menu 01–16 + -Action <name>;
+  guided 20-stage workflow with safe resume; approval gates refuse non-interactive
+  sessions; structured release-history.jsonl). Read-only production HTTPS verification:
+  tools\Test-ProductionRelease.ps1 (size caps; signature verified before any field is
+  trusted; never executes downloads). See RELEASE-MANAGER-GUIDE.md; the server-status,
+  ZIP-trust and website-metadata contracts are PROPOSED (not implemented) in
+  SERVER-INTEGRATION-CONTRACT.md (Step 69B).
+- Self-test: tools\Test-ReleaseAutomation.ps1 (96 tests — V1–V10, C1–C5, P1–P6, SG1–SG7,
   EV1–EV7 executable-version comparison, S1–S36 staging incl. failure-recovery,
   fail-closed listing, trigger preservation and Windows OpenSSH client listing shapes
-  + final size-verification recovery routing, G1–G2;
+  + final size-verification recovery routing, MG1–MG8 release manager, TP1–TP7
+  production HTTPS verification, Z1–Z5 ZIP staging, PR1–PR3 path/CWD compatibility,
+  G1–G2;
   fixture repos + disposable in-memory signing keys + mocked sftp + offline
   file:/// mock production baseline). Run it after any change to the release tooling;
   record real results in TEST-RESULTS.md.

@@ -1,6 +1,49 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
-## v1.2.1 hierarchy, connector lines and UI fixes — unit suite (2026-12-18, CURRENT)
+## Release-management consolidation (STEP 69A) — 2026-12-18 (CURRENT)
+
+- **Owner-executed application suite (project owner, NON-ELEVATED session — NOT executed
+  by Claude):** `dotnet run --project tests/ABDiskAnalyzer.Tests -c Release` →
+  **Passed: 60 — Failed: 0 — Skipped: 0 — Elapsed: 8.2 s.** T08 PASSED in the owner's
+  session (the documented environment-sensitive deny-ACE premise holds in a non-elevated
+  session). This run predates the addition of T58 (version-banner regression), which is
+  why it counts 60 rather than 62. Recorded accurately as owner-reported; the historical
+  environment-sensitive runs below are preserved unchanged.
+- **Owner manual validation (project owner):** confirmed 13 feature areas successful —
+  hierarchy display, connector lines, chevrons, hierarchy-preserving sorting, filtering,
+  both themes, root Created column, connection-line preference, settings persistence,
+  About update button, friendly update-frequency labels, update version comparison.
+- **Claude-executed application suite (2026-12-18, after T58 was added):**
+  `dotnet run --project tests/ABDiskAnalyzer.Tests -c Release` →
+  **Passed: 62 — Failed: 0 — Skipped: 0 — Elapsed: 9.2 s.** T58 renders as two PASS
+  lines (banner version matches authoritative assembly + manifest identity; harness banner
+  source contains no hardcoded version literal). Build: 0 warnings, 0 errors.
+- **Claude-executed release-automation self-test (2026-12-18):**
+  `powershell -NoProfile -ExecutionPolicy Bypass -File tools\Test-ReleaseAutomation.ps1` →
+  **96 tests | PASS 96 | FAIL 0 | UNKNOWN 0 | SKIPPED 0.** Suite expanded 73 → 96 with
+  MG1–MG8 (Manage-Release.ps1 manager surface, approval gates, history, guided-workflow
+  resume), TP1–TP7 (Test-ProductionRelease.ps1 HTTPS verification, fail-closed
+  authentication, size caps, temp-dir cleanup), Z1–Z5 (Stage-Release.ps1 -IncludeZip ZIP
+  preflight and upload) and PR1–PR3 (path/CWD compatibility: spaces in path, System32
+  working directory, isolated history). All 73 pre-existing tests retained and passing.
+  No production connection, upload, trigger or signing occurred.
+- **Defects found and fixed by the new tests (all real, all corrected):**
+  (1) Manage-Release.ps1 `Invoke-ChildTool` leaked the child process's stdout into its
+  return value (PowerShell function-output accumulation), so exit-code comparisons and
+  `[int]` casts misbehaved — child stdout is now captured, echoed to the host, and only
+  the exit code is returned; (2) `Manage-Release.ps1 -ListActions` printed menu KEYS
+  (01–16) instead of the working `-Action` NAMES — it now prints both; (3)
+  ReleaseConfiguration.ps1 overwrote `$script:RepoRoot` unconditionally, silently
+  defeating the `-ProjectRoot` isolation seam of callers that pre-set it (Manage-Release,
+  Test-ProductionRelease) — the library now honors a caller-provided root
+  (`if (-not $script:RepoRoot)`). The fixture harness (MG8) caught defect (3) by
+  reporting the REAL repository's version/branch inside a fixture run.
+- **Owner-reported production state cross-checked read-only:** the authenticated
+  production manifest reports version 1.2.0 over HTTPS; the repository csproj version is
+  1.2.1 (pending). No production artifact was modified, staged, signed or deployed by
+  any Step 69A activity.
+
+## v1.2.1 hierarchy, connector lines and UI fixes — unit suite (2026-12-18)
 
 - **Command:** `dotnet build ABDiskAnalyzer.slnx -c Release` → **0 warnings, 0 errors.**
 - **Command:** `dotnet run --project tests/ABDiskAnalyzer.Tests -c Release` →
