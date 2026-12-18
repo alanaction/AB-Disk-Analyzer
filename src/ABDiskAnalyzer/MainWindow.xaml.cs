@@ -5,6 +5,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using ABDiskAnalyzer.Controls;
 using ABDiskAnalyzer.Infrastructure;
 using ABDiskAnalyzer.Models;
 using ABDiskAnalyzer.Services.Deletion;
@@ -122,6 +123,109 @@ public partial class MainWindow : Window
         var column = e.Column.SortMemberPath ?? "LogicalSize";
         var direction = e.Column.SortDirection ?? ListSortDirection.Descending;
         _viewModel.Explorer.SortBy(column, direction);
+        // Suppress the DataGrid's default view sort: sorting is hierarchy-preserving
+        // (each sibling group sorted independently, spec §4), so the default
+        // re-flattening must never run. The column header's direction indicator is
+        // maintained by the click that raised this event.
+        e.Handled = true;
+    }
+
+    // ---------- Keyboard hierarchy navigation (spec §6) ----------
+
+    /// <summary>
+    /// Right arrow: expands a collapsed folder, or selects the first visible child
+    /// of an expanded folder. Navigation is not deletion — it works regardless of
+    /// Read-Only Mode.
+    /// </summary>
+    private bool TryNavigateExplorerRight()
+    {
+        if (SelectedExplorerRow() is not { } row) return false;
+
+        if (row.HasChildren && !_viewModel.Explorer.IsRowExpanded(row))
+        {
+            PreserveExplorerSelection(() => _viewModel.Explorer.ToggleExpand(row));
+            return true;
+        }
+
+        if (row.HasChildren)
+        {
+            // Expanded folder: the pre-order flatten places its first child directly
+            // after it in the row collection.
+            int idx = _viewModel.Explorer.Rows.IndexOf(row);
+            if (idx >= 0 && idx + 1 < _viewModel.Explorer.Rows.Count &&
+                _viewModel.Explorer.Rows[idx + 1].Level == row.Level + 1)
+            {
+                SelectExplorerRow(_viewModel.Explorer.Rows[idx + 1]);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Left arrow: collapses an expanded folder, or moves the selection to the
+    /// parent row (a collapsed folder's parent always has a visible row, because
+    /// the flatten only shows descendants of expanded/visible ancestors).
+    /// </summary>
+    private bool TryNavigateExplorerLeft()
+    {
+        if (SelectedExplorerRow() is not { } row) return false;
+
+        if (row.HasChildren && _viewModel.Explorer.IsRowExpanded(row))
+        {
+            PreserveExplorerSelection(() => _viewModel.Explorer.ToggleExpand(row));
+            return true;
+        }
+
+        if (row.Node.Parent is { } parent)
+        {
+            foreach (var candidate in _viewModel.Explorer.Rows)
+            {
+                if (ReferenceEquals(candidate.Node, parent))
+                {
+                    SelectExplorerRow(candidate);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// <summary>Selects a row and brings it into view (scroll position follows the
+    /// selection — spec §4 "scroll position where practical").</summary>
+    private void SelectExplorerRow(DirectoryRowVM row)
+    {
+        ExplorerGrid.SelectedItem = row;
+        ExplorerGrid.ScrollIntoView(row);
+    }
+
+    /// <summary>
+    /// Runs a row-list rebuild (expand/collapse) while preserving the selected row's
+    /// identity by path: the rebuild creates fresh row objects, so selection is
+    /// restored onto the new object wrapping the same directory node.
+    /// </summary>
+    private void PreserveExplorerSelection(System.Action change)
+    {
+        var first = SelectedExplorerRow()?.FullPath;
+        change();
+        if (first is null) return;
+        foreach (var candidate in _viewModel.Explorer.Rows)
+        {
+            if (string.Equals(candidate.FullPath, first, StringComparison.OrdinalIgnoreCase))
+            {
+                SelectExplorerRow(candidate);
+                return;
+            }
+        }
+    }
+
+    /// <summary>Chevron click on a Name-column row: toggles that row's expansion.
+    /// The element swallows the click (single-toggle on double-click), so the row's
+    /// MouseDoubleClick handler never double-triggers.</summary>
+    private void TreeConnector_ChevronClicked(object sender, EventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: DirectoryRowVM row })
+            PreserveExplorerSelection(() => _viewModel.Explorer.ToggleExpand(row));
     }
 
     private DirectoryRowVM? SelectedExplorerRow() =>
@@ -150,8 +254,18 @@ public partial class MainWindow : Window
 
     private void ExplorerGrid_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
+        // A double-click on the chevron is handled by the chevron element itself
+        // (exactly one toggle, spec §6) — the row handler must never double-toggle.
+        if (e.OriginalSource is DependencyObject src && IsInsideTreeConnector(src)) return;
         if (SelectedExplorerRow() is { } row)
             _viewModel.Explorer.ToggleExpand(row);
+    }
+
+    private static bool IsInsideTreeConnector(DependencyObject source)
+    {
+        for (var current = source; current is not null; current = VisualTreeHelper.GetParent(current))
+            if (current is TreeConnectorElement) return true;
+        return false;
     }
 
     private void ExplorerGrid_ContextMenuOpening(object sender, ContextMenuEventArgs e)
@@ -201,6 +315,11 @@ public partial class MainWindow : Window
 
     private void ExplorerGrid_PreviewKeyDown(object sender, KeyEventArgs e)
     {
+        // Hierarchy navigation (spec §6) is not deletion — Right/Left must work even
+        // in Read-Only Mode, so they are handled before the Read-Only gate below.
+        if (e.Key == Key.Right && TryNavigateExplorerRight()) { e.Handled = true; return; }
+        if (e.Key == Key.Left && TryNavigateExplorerLeft()) { e.Handled = true; return; }
+
         if (_viewModel.ReadOnlyModeEnabled) return;
 
         var folders = SelectedExplorerRows().Select(ToDeletionEntry).ToList();

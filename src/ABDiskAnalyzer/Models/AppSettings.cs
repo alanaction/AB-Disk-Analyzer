@@ -49,6 +49,15 @@ public sealed class AppSettings
     public string DateTimeFormat { get; set; } = "auto";    // "auto" = short date pattern
     public bool ShowPercentageBars { get; set; } = true;
     public bool AlternatingRowColors { get; set; } = true;
+
+    /// <summary>
+    /// Directory Explorer: draw subtle connector lines between parent folders and their
+    /// subfolders (v1.2.1). Enabled by default; settings files written by older versions
+    /// lack this property and deserialize to the initializer default (enabled), so the
+    /// setting is backward compatible. Disabling hides only the lines — indentation,
+    /// expand/collapse chevrons and hierarchy-preserving sorting are unaffected.
+    /// </summary>
+    public bool ShowFolderConnectionLines { get; set; } = true;
     public TreemapColorMode TreemapColorMode { get; set; } = TreemapColorMode.ByFileType;
 
     // ---- Updates (v1.2.0) ----

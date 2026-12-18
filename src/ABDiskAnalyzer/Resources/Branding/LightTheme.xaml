@@ -30,6 +30,12 @@
     <SolidColorBrush x:Key="Brush.Danger"           Color="#DC2626"/>
     <SolidColorBrush x:Key="Brush.DangerHover"      Color="#B91C1C"/>
     <SolidColorBrush x:Key="Brush.DangerSoft"       Color="#FEE2E2"/>
+    <!-- Directory Explorer tree connector lines (v1.2.1): deliberately subtle —
+         slate #94A3B8 at 65% opacity so the hierarchy reads without competing
+         with row selection or text. -->
+    <SolidColorBrush x:Key="Brush.TreeConnector"    Color="#A694A3B8"/>
+    <SolidColorBrush x:Key="Brush.TreeConnectorHover" Color="#B394A3B8"/>
+
     <SolidColorBrush x:Key="Brush.GraphGrid"        Color="#E2E8F0"/>
     <SolidColorBrush x:Key="Brush.GraphLine"        Color="#2563EB"/>
     <SolidColorBrush x:Key="Brush.GraphFill"        Color="#222563EB"/>

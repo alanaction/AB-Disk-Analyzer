@@ -445,7 +445,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public bool ReadOnlyModeEnabled => AppServices.Settings.Current.ReadOnlyMode;
 
     /// <summary>Re-raises settings-dependent bindings (called after the Settings dialog closes).</summary>
-    public void NotifySettingsChanged() => OnPropertyChanged(nameof(ReadOnlyModeEnabled));
+    public void NotifySettingsChanged()
+    {
+        OnPropertyChanged(nameof(ReadOnlyModeEnabled));
+        // v1.2.1: "Show folder connection lines" applies without a restart — the
+        // explorer rebuilds its rows so every row captures the new value (spec §9).
+        Explorer.NotifyConnectorLinesSettingChanged();
+    }
 
     /// <summary>
     /// Orchestrates a deletion request from any file- or folder-bearing view:
@@ -1062,32 +1068,46 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     /// explicitly — including "you are up to date" — and shows a skipped version too
     /// (spec §6: manual checks are never suppressed).
     /// </summary>
+    private bool _updateCheckInFlight;
+
     public async Task CheckForUpdatesAsync()
     {
-        var vm = new UpdateViewModel { IsWorkInProgress = () => IsScanning };
-        var result = await vm.CheckAsync().ConfigureAwait(true);
-
-        switch (result.Outcome)
+        // Prevent duplicate concurrent checks (spec §12): the About window button is
+        // disabled while a check runs, but the same action is also reachable from the
+        // Settings window — this guard is the authoritative single-flight lock.
+        if (_updateCheckInFlight) return;
+        _updateCheckInFlight = true;
+        try
         {
-            case Services.Updates.UpdateOutcome.UpdateAvailable:
-                NotifyUpdateAvailable(result);
-                break;
-            case Services.Updates.UpdateOutcome.UpToDate:
-                StatusText = "You are running the latest version (" + AppInfo.Version + ").";
-                System.Windows.MessageBox.Show(
-                    "You are running the latest version (" + AppInfo.Version + ").",
-                    "AB Disk Analyzer — Updates", MessageBoxButton.OK, MessageBoxImage.Information);
-                break;
-            case Services.Updates.UpdateOutcome.Failed:
-                StatusText = "Update check failed: " + result.Message;
-                System.Windows.MessageBox.Show(
-                    "The update check failed: " + result.Message +
-                    (string.IsNullOrEmpty(result.Diagnostics) ? "" : "\n\nDetails: " + result.Diagnostics),
-                    "AB Disk Analyzer — Updates", MessageBoxButton.OK, MessageBoxImage.Warning);
-                break;
-            default:
-                StatusText = result.Message;
-                break;
+            var vm = new UpdateViewModel { IsWorkInProgress = () => IsScanning };
+            var result = await vm.CheckAsync().ConfigureAwait(true);
+
+            switch (result.Outcome)
+            {
+                case Services.Updates.UpdateOutcome.UpdateAvailable:
+                    NotifyUpdateAvailable(result);
+                    break;
+                case Services.Updates.UpdateOutcome.UpToDate:
+                    StatusText = "You are running the latest version (" + AppInfo.Version + ").";
+                    System.Windows.MessageBox.Show(
+                        "You are running the latest version (" + AppInfo.Version + ").",
+                        "AB Disk Analyzer — Updates", MessageBoxButton.OK, MessageBoxImage.Information);
+                    break;
+                case Services.Updates.UpdateOutcome.Failed:
+                    StatusText = "Update check failed: " + result.Message;
+                    System.Windows.MessageBox.Show(
+                        "The update check failed: " + result.Message +
+                        (string.IsNullOrEmpty(result.Diagnostics) ? "" : "\n\nDetails: " + result.Diagnostics),
+                        "AB Disk Analyzer — Updates", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    break;
+                default:
+                    StatusText = result.Message;
+                    break;
+            }
+        }
+        finally
+        {
+            _updateCheckInFlight = false;
         }
     }
 

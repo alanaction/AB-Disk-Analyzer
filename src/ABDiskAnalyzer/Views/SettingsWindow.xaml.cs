@@ -146,6 +146,7 @@ public partial class SettingsWindow : Window
         s.DateTimeFormat = string.IsNullOrWhiteSpace(_draft.DateTimeFormat) ? "auto" : _draft.DateTimeFormat.Trim();
         s.ShowPercentageBars = _draft.ShowPercentageBars;
         s.AlternatingRowColors = _draft.AlternatingRowColors;
+        s.ShowFolderConnectionLines = _draft.ShowFolderConnectionLines;
         s.TreemapColorMode = _draft.TreemapColorMode;
         s.RememberRecentLocations = _draft.RememberRecentLocations;
         s.DiagnosticLogging = _draft.DiagnosticLogging;

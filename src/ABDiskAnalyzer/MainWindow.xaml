@@ -173,13 +173,26 @@
                             <DataGridTemplateColumn Header="Name" Width="2.2*" SortMemberPath="Name">
                                 <DataGridTemplateColumn.CellTemplate>
                                     <DataTemplate>
-                                        <StackPanel Orientation="Horizontal" Margin="{Binding IndentThickness}">
-                                            <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis"
-                                                       ToolTip="{Binding FullPath}"/>
-                                            <TextBlock Text=" *" Foreground="{DynamicResource Brush.Warning}"
-                                                       ToolTip="Incomplete or estimated (access denied while scanning)"
-                                                       Visibility="{Binding Incomplete, Converter={StaticResource BoolToVis}}"/>
-                                        </StackPanel>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                            </Grid.ColumnDefinitions>
+                                            <controls:TreeConnectorElement Grid.Column="0"
+                                                                          Level="{Binding Level}"
+                                                                          HasChildren="{Binding HasChildren}"
+                                                                          IsExpanded="{Binding IsExpanded}"
+                                                                          ContinuationFlags="{Binding AncestorContinuation}"
+                                                                          ConnectorsVisible="{Binding ConnectorsVisible}"
+                                                                          ChevronClicked="TreeConnector_ChevronClicked"/>
+                                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis"
+                                                           ToolTip="{Binding FullPath}"/>
+                                                <TextBlock Text=" *" Foreground="{DynamicResource Brush.Warning}"
+                                                           ToolTip="Incomplete or estimated (access denied while scanning)"
+                                                           Visibility="{Binding Incomplete, Converter={StaticResource BoolToVis}}"/>
+                                            </StackPanel>
+                                        </Grid>
                                     </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
                             </DataGridTemplateColumn>
@@ -201,8 +214,11 @@
                             </DataGridTemplateColumn>
                             <DataGridTextColumn Header="Files" Binding="{Binding FileCount, StringFormat={}{0:N0}}" Width="90" SortMemberPath="FileCount"/>
                             <DataGridTextColumn Header="Folders" Binding="{Binding FolderCount, StringFormat={}{0:N0}}" Width="90" SortMemberPath="FolderCount"/>
-                            <DataGridTextColumn Header="Last modified" Binding="{Binding LastModifiedUtc, StringFormat={}{0:yyyy-MM-dd HH:mm}}" Width="140" SortMemberPath="LastModifiedUtc"/>
-                            <DataGridTextColumn Header="Created" Binding="{Binding CreatedUtc, StringFormat={}{0:yyyy-MM-dd HH:mm}}" Width="140" SortMemberPath="CreatedUtc"/>
+                            <!-- Date columns display LastModifiedText/CreatedText: unknown timestamps
+                                 (DateTime.MinValue sentinel) render as an em dash, never as a real date
+                                 (spec §11). Sorting still uses the underlying DateTime via SortMemberPath. -->
+                            <DataGridTextColumn Header="Last modified" Binding="{Binding LastModifiedText}" Width="140" SortMemberPath="LastModifiedUtc"/>
+                            <DataGridTextColumn Header="Created" Binding="{Binding CreatedText}" Width="140" SortMemberPath="CreatedUtc"/>
                             <DataGridTextColumn Header="Full path" Binding="{Binding FullPath}" Width="1.6*"/>
                         </DataGrid.Columns>
                     </DataGrid>
