@@ -86,3 +86,29 @@ public class StringEmptyToVisibilityConverter : IValueConverter
     public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
         => throw new NotSupportedException();
 }
+
+/// <summary>
+/// Display-only mapping for <see cref="UpdateCheckFrequency"/> (spec §13): the
+/// Settings window must show friendly labels ("Every 24 hours"), never the raw
+/// enum identifiers ("Every24Hours"). Enum values, serialization and scheduling
+/// behaviour are untouched — this converter only affects what the combo displays.
+/// </summary>
+public class UpdateFrequencyLabelConverter : IValueConverter
+{
+    public static readonly UpdateFrequencyLabelConverter Instance = new();
+
+    public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
+        => value is UpdateCheckFrequency frequency ? LabelFor(frequency) : value?.ToString() ?? "";
+
+    public static string LabelFor(UpdateCheckFrequency frequency) => frequency switch
+    {
+        UpdateCheckFrequency.EveryLaunch => "Every launch",
+        UpdateCheckFrequency.Every24Hours => "Every 24 hours",
+        UpdateCheckFrequency.Every7Days => "Every 7 days",
+        UpdateCheckFrequency.Every30Days => "Every 30 days",
+        _ => frequency.ToString()
+    };
+
+    public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
+        => throw new NotSupportedException();
+}

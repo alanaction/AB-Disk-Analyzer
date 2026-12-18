@@ -58,6 +58,17 @@
                     </StackPanel>
                 </Border>
 
+                <!-- Directory Explorer -->
+                <Border Style="{StaticResource Panel}" Padding="12" Margin="0,0,0,10">
+                    <StackPanel>
+                        <TextBlock Text="Directory Explorer" Style="{StaticResource HeadingText}" Margin="0,0,0,8"/>
+                        <CheckBox Content="Show folder connection lines"
+                                  IsChecked="{Binding ShowFolderConnectionLines, Mode=TwoWay}" Margin="0,4"/>
+                        <TextBlock Style="{StaticResource LabelSecondary}" TextWrapping="Wrap" Margin="2,4,0,0"
+                                   Text="Display subtle lines connecting parent folders and their subfolders to make the directory hierarchy easier to follow."/>
+                    </StackPanel>
+                </Border>
+
                 <!-- Scanning -->
                 <Border Style="{StaticResource Panel}" Padding="12" Margin="0,0,0,10">
                     <StackPanel>
@@ -154,8 +165,17 @@
                                       IsChecked="{Binding CheckForUpdatesOnStartup, Mode=TwoWay}" Margin="0,4"/>
 
                             <TextBlock Grid.Row="4" Grid.Column="0" Text="Check frequency" Style="{StaticResource LabelSecondary}" VerticalAlignment="Center"/>
+                            <!-- Friendly labels only (spec §13): the ItemsSource stays the raw enum
+                                 (values/serialization/scheduling untouched); the ItemTemplate maps
+                                 each value to its display text. -->
                             <ComboBox x:Name="UpdateFrequencyCombo" Grid.Row="4" Grid.Column="1" Margin="0,3"
-                                      SelectionChanged="UpdateFrequencyCombo_SelectionChanged"/>
+                                      SelectionChanged="UpdateFrequencyCombo_SelectionChanged">
+                                <ComboBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Text="{Binding Converter={StaticResource FrequencyLabel}}"/>
+                                    </DataTemplate>
+                                </ComboBox.ItemTemplate>
+                            </ComboBox>
                         </Grid>
                         <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
                             <Button Content="Check for updates now" Style="{StaticResource ToolButton}" MinWidth="160" Margin="0,0,8,0" Click="CheckForUpdates_Click"/>

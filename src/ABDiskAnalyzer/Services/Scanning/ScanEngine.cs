@@ -64,6 +64,11 @@ public sealed class ScanEngine : IDisposable
             if (normalized.Length == 0) continue;
             var rootNode = new DirectoryNode(GetLeafName(normalized), normalized, null, true);
             rootNode.Enumerated = true;
+            // Root directories never pass through the find-data path that stamps child
+            // nodes' CreatedUtc, so query the root's actual creation timestamp once per
+            // scan root (spec §11). Failure leaves DateTime.MinValue, which the UI
+            // presents as an em dash — never as a real date.
+            rootNode.CreatedUtc = TryGetDirectoryCreatedUtc(normalized);
             result.Root = result.Root.Path.Length == 0 ? rootNode : result.Root;
             nodeByPath[normalized] = rootNode;
             pending.Enqueue(normalized);
@@ -199,6 +204,18 @@ public sealed class ScanEngine : IDisposable
         var trimmed = path.TrimEnd('\\', '/');
         var idx = trimmed.LastIndexOfAny(new[] { '\\', '/' });
         return idx >= 0 && idx < trimmed.Length - 1 ? trimmed.Substring(idx + 1) : trimmed;
+    }
+
+    /// <summary>
+    /// Best-effort actual creation timestamp for a scan root (spec §11). Returns
+    /// DateTime.MinValue when the metadata is inaccessible (permissions, offline
+    /// network locations, reparse targets) — the UI then shows an em dash instead
+    /// of a bogus 0001-01-01 date. Never throws: a scan must not abort on one failure.
+    /// </summary>
+    private static DateTime TryGetDirectoryCreatedUtc(string path)
+    {
+        try { return Directory.GetCreationTimeUtc(path); }
+        catch (Exception) { return default; }
     }
 
     /// <summary>Builds the \\?\ extended path used for enumeration (handles UNC).</summary>

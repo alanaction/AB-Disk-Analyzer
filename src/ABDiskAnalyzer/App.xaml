@@ -19,6 +19,7 @@
             <infra:SizeConverter x:Key="Size"/>
             <infra:PercentTo01Converter x:Key="PercentTo01"/>
             <infra:PercentConverter x:Key="Percent"/>
+            <infra:UpdateFrequencyLabelConverter x:Key="FrequencyLabel"/>
         </ResourceDictionary>
     </Application.Resources>
 </Application>
