@@ -258,6 +258,17 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
   manual single-file build crashes at startup)
 
 ## Next action
+**v1.2.0 UNSIGNED release candidate prepared 2026-12-17/18 (commit 7085a12) at
+E:\ABServers\Deployment\DiskAnalyzer\1.2.0\ via Prepare-Release.ps1 — 7 artifacts,
+all gates PASS: preflight (version 1.2.0 > authenticated production 1.1.0, trust key
+origin=prod fingerprint ffa87ea1…c40e6, changelog 10 entries), app suite 49/49,
+win-x64 publish (66,135,098 bytes, SHA-256 911A5207…05B2), PE x64 + embedded
+production trust key, smoke test, ZIP single unversioned entry byte-identical to the
+standalone exe (zip 60,558,140 bytes, SHA-256 8DBFABD5…61B5), manifest contract OK.
+Get-ReleaseStatus: 11 rows, 0 FAIL, 0 WARNING, 1 PENDING (candidate unsigned —
+human-operated signing is the next step).**
+Awaiting the human operator to manually test the packaged application, then authorize:
+signing (Sign-PreparedRelease.ps1 — HUMAN-OPERATOR ONLY), staging, publication.
 **v1.2.0 update system + release-automation toolchain + final release-readiness
 corrections (public CHANGELOG notes, exact numeric executable-version comparison,
 staging failure recovery) complete on development; automation harness 52/52 PASS;
