@@ -5,6 +5,7 @@ using System.IO;
 using System.Reflection;
 using System.Text.Json;
 using System.Threading;
+using ABDiskAnalyzer.Controls;
 using ABDiskAnalyzer.Infrastructure;
 using ABDiskAnalyzer.Models;
 using ABDiskAnalyzer.Services.Deletion;
@@ -36,6 +37,7 @@ public static partial class Tests
         T54_UpdateFrequencyLabels();
         T55_AboutUpdateActionInit();
         T56_LargeDeepStructure();
+        T57_ConnectorChevronRendering();
     }
 
     // ---------- Shared fixture ----------
@@ -669,5 +671,209 @@ public static partial class Tests
             vm.Filter = "";
             Harness.AssertEqual(8801, vm.Rows.Count, "filter cleared restores all rows");
         });
+    }
+
+    // ---------- T57 ----------
+    /// <summary>
+    /// Rendering regression test for the v1.2.1 connector/chevron refinement.
+    /// The pre-refinement defects were: (1) the chevron geometry was left unfilled
+    /// and drawn with no pen, so nothing was visible at all; (2) the ancestor loop
+    /// painted the own-group guide column twice (opacity accumulation); (3) the
+    /// guide column and the chevron glyph overlapped (1 DIP apart) and the whole
+    /// chevron zone was an expansion hit target. This test renders real pixels via
+    /// RenderTargetBitmap on an STA thread and asserts the corrected contract:
+    /// chevron ink exists (collapsed right-facing / expanded down-facing), absent
+    /// for childless rows, every guide stroke composites to exactly the source
+    /// alpha once (never doubled), guide columns sit on the parent-chevron lattice
+    /// P(k) = k·18 + 10, the guide/glyph bands stay separated, and the expansion
+    /// hit target is restricted to the chevron strip.
+    /// </summary>
+    private static void T57_ConnectorChevronRendering()
+    {
+        Harness.Run("T57", "TreeConnectorElement: chevrons render with a visible stroke, guides paint once, layout stays separated (§1/§2/§3/§4)", () =>
+        {
+            // ---- Pure geometry contract (no rendering needed) ----
+            Harness.AssertEqual(10.0, TreeConnectorElement.ChevronCenterX(0), "lattice P(0)");
+            Harness.AssertEqual(28.0, TreeConnectorElement.ChevronCenterX(1), "lattice P(1)");
+            Harness.AssertEqual(46.0, TreeConnectorElement.ChevronCenterX(2), "lattice P(2)");
+            Harness.AssertEqual(TreeConnectorElement.IndentPerLevel,
+                TreeConnectorElement.ChevronCenterX(3) - TreeConnectorElement.ChevronCenterX(2), "lattice step");
+            // Expansion hit target is restricted to the chevron strip: guide columns
+            // and the name area must NOT be expansion targets (spec §3).
+            Harness.Assert(TreeConnectorElement.IsChevronTargetX(2, 46.0), "chevron centre is a target");
+            Harness.Assert(TreeConnectorElement.IsChevronTargetX(2, 38.0), "hit target left edge inclusive");
+            Harness.Assert(TreeConnectorElement.IsChevronTargetX(2, 54.0), "hit target right edge inclusive");
+            Harness.Assert(!TreeConnectorElement.IsChevronTargetX(2, 37.5), "outside target (left)");
+            Harness.Assert(!TreeConnectorElement.IsChevronTargetX(2, 54.5), "outside target (right)");
+            Harness.Assert(!TreeConnectorElement.IsChevronTargetX(2, 28.0), "own-group guide column is NOT an expansion target");
+            Harness.Assert(!TreeConnectorElement.IsChevronTargetX(2, 10.0), "ancestor guide column is NOT an expansion target");
+            Harness.Assert(!TreeConnectorElement.IsChevronTargetX(2, 56.0), "name area is NOT an expansion target");
+            Harness.Assert(TreeConnectorElement.IsChevronTargetX(0, 10.0), "root chevron is a target");
+
+            Exception? error = null;
+            var thread = new Thread(() =>
+            {
+                try { T57_RenderChecks(); }
+                catch (Exception ex) { error = ex; }
+            });
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.IsBackground = true;
+            thread.Start();
+            thread.Join(TimeSpan.FromSeconds(60));
+            Harness.Assert(!thread.IsAlive, "STA thread completed");
+            if (error is not null) throw error;
+        });
+    }
+
+    /// <summary>Renders TreeConnectorElement rows headlessly and asserts the pixel
+    /// contract. Runs on the T57 STA thread.</summary>
+    private static void T57_RenderChecks()
+    {
+        const int W = 200, H = 26;
+        // Cy = floor(H/2)+0.5 = 13.5 — the y coordinate every horizontal ink sits on.
+        // Device row 13 (y∈[13,14)) carries the elbow; device column X carries any
+        // 1-DIP vertical stroke snapped to X+0.5.
+
+        // Deterministic semi-transparent ink (alpha 64): a stroke painted twice
+        // composites to ~112, so doubled strokes fail the band assertions below.
+        var ink = new System.Windows.Media.SolidColorBrush(
+            System.Windows.Media.Color.FromArgb(64, 128, 128, 128));
+        ink.Freeze();
+
+        byte[] Render(TreeConnectorElement element)
+        {
+            element.Resources["Brush.TreeConnector"] = ink;
+            element.Resources["Brush.TreeConnectorHover"] = ink;
+            element.Resources["Brush.TreeChevron"] = ink;
+            element.Resources["Brush.TreeChevronHover"] = ink;
+            element.Measure(new System.Windows.Size(W, H));
+            element.Arrange(new System.Windows.Rect(0, 0, W, H));
+            var rtb = new System.Windows.Media.Imaging.RenderTargetBitmap(W, H, 96, 96,
+                System.Windows.Media.PixelFormats.Pbgra32);
+            rtb.Render(element);
+            var pixels = new byte[W * H * 4];
+            rtb.CopyPixels(pixels, W * 4, 0);
+            var alpha = new byte[W * H];
+            for (int i = 0; i < alpha.Length; i++) alpha[i] = pixels[i * 4 + 3];
+            return alpha;
+        }
+
+        static byte At(byte[] a, int x, int y) => a[y * W + x];
+        static int InkCount(byte[] a, int x0, int x1, int y0, int y1)
+        {
+            int n = 0;
+            for (int y = y0; y < y1; y++)
+                for (int x = x0; x < x1; x++)
+                    if (At(a, x, y) > 0) n++;
+            return n;
+        }
+
+        // flags[j-1] == true ⇔ the sibling group at level j still continues.
+        var flagsNone = new AncestorFlags(Array.Empty<bool>());
+        var flagsOwnContinues = new AncestorFlags(new[] { false, true }); // L2: own group continues
+        var flagsAllContinue = new AncestorFlags(new[] { true, true });   // L2: ancestor + own continue
+        var flagsL3 = new AncestorFlags(new[] { true, false });           // L3: level-1 group continues, own does not
+
+        // --- Row A: L2, childless, no continuation (L-elbow terminator) ---
+        var a = Render(new TreeConnectorElement
+        {
+            Level = 2, HasChildren = false, IsExpanded = false,
+            ContinuationFlags = flagsNone, ConnectorsVisible = true,
+        });
+        // Own-group guide column P(1)=28: single stroke composites to the source
+        // alpha 64 — never ~112, which is what the doubled old loop produced.
+        for (int y = 1; y <= 12; y++)
+            Harness.Assert(At(a, 28, y) >= 50 && At(a, 28, y) <= 80,
+                $"guide column 28 row {y}: single-stroke alpha (got {At(a, 28, y)})");
+        // L-elbow: the guide terminates at the centre line; nothing below it.
+        for (int y = 15; y < H; y++)
+            Harness.AssertEqual((byte)0, At(a, 28, y), "last-sibling guide terminates at centre");
+        // Childless rows draw no chevron: the strip above the elbow row is empty.
+        Harness.AssertEqual(0, InkCount(a, 38, 54, 0, 12), "childless row draws no chevron");
+        // Childless elbow extends all the way to the name (textX = 56).
+        Harness.Assert(At(a, 55, 13) > 0, "childless elbow reaches the name column");
+
+        // --- Row B: L2, childless, own group continues (T-junction, full height) ---
+        var b = Render(new TreeConnectorElement
+        {
+            Level = 2, HasChildren = false, IsExpanded = false,
+            ContinuationFlags = flagsOwnContinues, ConnectorsVisible = true,
+        });
+        for (int y = 0; y < H; y++)
+        {
+            if (y == 13)
+            {
+                // T-junction row: the vertical guide and the horizontal elbow legitimately
+                // overlap here, compositing to ~88 — still far below the ~112 a doubled
+                // stroke of the same guide would produce.
+                Harness.Assert(At(b, 28, y) > 0 && At(b, 28, y) <= 100,
+                    $"T-junction row composites once (got {At(b, 28, y)})");
+                continue;
+            }
+            Harness.Assert(At(b, 28, y) >= 50 && At(b, 28, y) <= 80,
+                $"continuing guide runs full height, row {y} (got {At(b, 28, y)})");
+        }
+
+        // --- Row C: L2, expandable, collapsed (right-facing chevron) ---
+        var c = Render(new TreeConnectorElement
+        {
+            Level = 2, HasChildren = true, IsExpanded = false,
+            ContinuationFlags = flagsAllContinue, ConnectorsVisible = true,
+        });
+        // The v1.2.1 defect: unfilled geometry + null pen rendered NOTHING.
+        Harness.Assert(InkCount(c, 42, 50, 8, 19) > 0, "collapsed chevron has visible stroke ink");
+        // Right-facing apex at (P(2)+3, cy) → glyph right edge, middle row.
+        Harness.Assert(At(c, 49, 13) > 0, "right-facing apex at glyph right edge, row centre");
+        // Separation (§3): guide column (28) and glyph (≥42) never overlap — the
+        // band between them is empty except on the elbow row itself.
+        Harness.AssertEqual(0, InkCount(c, 30, 42, 0, 13), "gap above elbow empty (no guide/chevron overlap)");
+        Harness.AssertEqual(0, InkCount(c, 30, 42, 14, H), "gap below elbow empty");
+        // Horizontal elbow drawn on the centre row, spanning guide → glyph.
+        Harness.Assert(InkCount(c, 29, 40, 13, 14) > 0, "horizontal elbow drawn at row centre");
+        // Ancestor guide column P(0)=10 (= the root chevron's x) runs full height.
+        for (int y = 0; y < H; y++)
+            Harness.Assert(At(c, 10, y) >= 50 && At(c, 10, y) <= 80,
+                $"ancestor guide column 10 row {y} (got {At(c, 10, y)})");
+
+        // --- Row D: same row, expanded (down-facing chevron) — glyph must differ ---
+        var d = Render(new TreeConnectorElement
+        {
+            Level = 2, HasChildren = true, IsExpanded = true,
+            ContinuationFlags = flagsAllContinue, ConnectorsVisible = true,
+        });
+        Harness.Assert(InkCount(d, 42, 50, 8, 19) > 0, "expanded chevron has visible stroke ink");
+        // Down-facing apex at (P(2), cy+3) → glyph bottom centre.
+        Harness.Assert(At(d, 46, 16) > 0, "down-facing apex at glyph bottom centre");
+        bool differs = false;
+        for (int i = 0; i < c.Length && !differs; i++)
+            if (c[i] != d[i]) differs = true;
+        Harness.Assert(differs, "collapsed and expanded glyphs differ");
+
+        // --- Row E: connectors disabled — chevrons remain, guides vanish (§5) ---
+        var e = Render(new TreeConnectorElement
+        {
+            Level = 2, HasChildren = true, IsExpanded = false,
+            ContinuationFlags = flagsAllContinue, ConnectorsVisible = false,
+        });
+        Harness.Assert(InkCount(e, 42, 50, 8, 19) > 0, "chevron still drawn with connectors disabled");
+        Harness.AssertEqual(0, InkCount(e, 0, 42, 0, H), "no guide/elbow ink with connectors disabled");
+
+        // --- Row F: L3 — ancestor guide at P(0)=10 only when its flag is set;
+        //     the level-2 group's column P(1)=28 is absent when that flag is false. ---
+        var f = Render(new TreeConnectorElement
+        {
+            Level = 3, HasChildren = false, IsExpanded = false,
+            ContinuationFlags = flagsL3, ConnectorsVisible = true,
+        });
+        for (int y = 0; y < H; y++)
+            Harness.Assert(At(f, 10, y) >= 50 && At(f, 10, y) <= 80,
+                $"L3 ancestor guide column 10 row {y} (got {At(f, 10, y)})");
+        for (int y = 0; y < H; y++)
+            Harness.AssertEqual((byte)0, At(f, 28, y), "flagged-off ancestor group draws no guide");
+        for (int y = 1; y <= 12; y++)
+            Harness.Assert(At(f, 46, y) >= 50 && At(f, 46, y) <= 80,
+                $"L3 own-group guide column 46 row {y} (got {At(f, 46, y)})");
+        for (int y = 15; y < H; y++)
+            Harness.AssertEqual((byte)0, At(f, 46, y), "L3 own guide terminates at centre");
     }
 }

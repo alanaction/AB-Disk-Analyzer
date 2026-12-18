@@ -171,6 +171,16 @@
                               PreviewKeyDown="ExplorerGrid_PreviewKeyDown">
                         <DataGrid.Columns>
                             <DataGridTemplateColumn Header="Name" Width="2.2*" SortMemberPath="Name">
+                                <!-- Zero vertical cell padding so TreeConnectorElement spans the full
+                                     RowHeight and its vertical guide lines connect seamlessly between
+                                     adjacent rows (the shared DataGridCell style uses 2px vertical
+                                     padding, which would leave 4px gaps). BasedOn preserves the
+                                     shared selection/hover triggers from Controls.xaml. -->
+                                <DataGridTemplateColumn.CellStyle>
+                                    <Style TargetType="DataGridCell" BasedOn="{StaticResource {x:Type DataGridCell}}">
+                                        <Setter Property="Padding" Value="8,0"/>
+                                    </Style>
+                                </DataGridTemplateColumn.CellStyle>
                                 <DataGridTemplateColumn.CellTemplate>
                                     <DataTemplate>
                                         <Grid>

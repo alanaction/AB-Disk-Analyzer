@@ -4,7 +4,9 @@
 
 - **Command:** `dotnet build ABDiskAnalyzer.slnx -c Release` → **0 warnings, 0 errors.**
 - **Command:** `dotnet run --project tests/ABDiskAnalyzer.Tests -c Release` →
-  **Passed: 58 — Failed: 1 — Skipped: 0 — Elapsed: 8.8 s.**
+  **Passed: 59 — Failed: 1 — Skipped: 0 — Elapsed: 8.6 s** (after the connector/chevron
+  visual refinement pass added T57; the earlier same-day run before T57 existed was
+  58/1 with the same single T08 failure).
 - The single failure is **T08** ("Access-denied directory is reported, scan continues —
   ErrorCount >= 1 (was 0)"), the documented environment-sensitive test: an elevated
   session token bypasses a deny ACE, so the test's premise does not hold. T08 was not
@@ -24,6 +26,14 @@
   - **T55** About window Check-for-updates action initialization (§12/§16 S). PASS
   - **T56** Large deep synthetic structure (8 801 nodes): invariants hold, rebuilds stay
     responsive (§16 T). PASS
+  - **T57** Connector/chevron rendering contract (added by the visual refinement pass):
+    real pixels via RenderTargetBitmap on an STA thread — chevron stroke ink present for
+    collapsed (right-facing apex) and expanded (down-facing apex) rows, absent for
+    childless rows; every guide stroke composites to the source alpha once (a doubled
+    stroke would be ~112 vs 64 — the old defect); T-junction row composites once; guide
+    columns sit on the parent-chevron lattice P(k)=k·18+10; guide/glyph separation bands
+    empty; connectors-disabled still draws the chevron; expansion hit target restricted
+    to the chevron strip (IsChevronTargetX contract). PASS
 - A product defect found by the new tests and fixed: DirectoryExplorerViewModel.Rebuild
   treated the unfiltered view as fully expanded, flattening the whole tree regardless of
   expansion state. Descent is now governed by expansion state (plus ancestor-of-match

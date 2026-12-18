@@ -31,10 +31,13 @@
     <SolidColorBrush x:Key="Brush.DangerHover"      Color="#B91C1C"/>
     <SolidColorBrush x:Key="Brush.DangerSoft"       Color="#FEE2E2"/>
     <!-- Directory Explorer tree connector lines (v1.2.1): deliberately subtle —
-         slate #94A3B8 at 65% opacity so the hierarchy reads without competing
-         with row selection or text. -->
-    <SolidColorBrush x:Key="Brush.TreeConnector"    Color="#A694A3B8"/>
-    <SolidColorBrush x:Key="Brush.TreeConnectorHover" Color="#B394A3B8"/>
+         slate #8495A8 at 75% opacity so the hierarchy reads without competing
+         with row selection or text. Chevron glyphs use slightly darker tones
+         so the expand/collapse affordance is clearly visible. -->
+    <SolidColorBrush x:Key="Brush.TreeConnector"    Color="#BF8495A8"/>
+    <SolidColorBrush x:Key="Brush.TreeConnectorHover" Color="#D98495A8"/>
+    <SolidColorBrush x:Key="Brush.TreeChevron"    Color="#475569"/>
+    <SolidColorBrush x:Key="Brush.TreeChevronHover" Color="#334155"/>
 
     <SolidColorBrush x:Key="Brush.GraphGrid"        Color="#E2E8F0"/>
     <SolidColorBrush x:Key="Brush.GraphLine"        Color="#2563EB"/>

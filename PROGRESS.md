@@ -33,6 +33,32 @@ artifacts\dev-1.2.1\ABDiskAnalyzer.exe (git-ignored, isolated from Release\ and 
 signed candidate directory; portable settings/state are created beside it only). Manual
 E:\DiskAnalyzer-Demo verification is READ-ONLY (no content modification). Nothing published,
 tagged, merged or deployed in this cycle.
+**v1.2.1 connector/chevron visual refinement pass (2026-12-18, same dev cycle — project
+owner's manual-test feedback; version stays 1.2.1).** Root cause of invisible expand/collapse
+chevrons: MakeChevron created an OPEN StreamGeometry but OnRender drew it with
+DrawGeometry(fill: null, pen: null) — an unfilled, unstroked geometry renders nothing.
+TreeConnectorElement rewritten: chevrons are open polylines stroked with a dedicated 1.5-DIP
+rounded pen (~8–10 DIP glyph; right = collapsed, down = expanded, absent for childless);
+all hierarchy ink now sits on one lattice P(k) = k·18 + 10 shared by every chevron centre and
+every sibling-group guide column, so a parent's chevron aligns EXACTLY with the vertical
+guides carrying its children (previously misaligned by 19 DIP) and guide column / elbow /
+chevron / name are strictly ordered and non-overlapping within a row; the ancestor loop no
+longer double-paints the own-group column (j < level only — no opacity accumulation);
+coordinates are pixel-snapped (half-integer) so 1-DIP strokes are crisp and continuous
+across adjacent rows; the expansion hit target is restricted to the chevron strip (±8 DIP)
+with a position filter in the click handler, so guide lines can never trigger expansion;
+childless elbows extend to the name, expandable elbows stop a small gap before the glyph.
+Themes: Brush.TreeConnector #B3718096 (dark 70%) / #BF8495A8 (light 75%), hover #D9…;
+new Brush.TreeChevron #A8B8CC (dark) / #475569 (light) + hover variants. The Explorer Name
+column got a column-scoped CellStyle (Padding 8,0, BasedOn the shared style) removing the
+4-DIP inter-row gaps the shared 8,2 cell padding introduced between vertical segments.
+New rendering regression test T57 (RenderTargetBitmap on an STA thread): chevron ink present
+for collapsed/expanded rows and absent for childless rows, single-stroke alpha (doubled
+strokes would composite ~112 vs 64), lattice alignment of guide columns, separation bands,
+connectors-off still shows chevrons, hit-target contract. Verification: build 0 warnings /
+0 errors; app suite 59 passed / 1 failed (T08 environmental only). Dev exe rebuilt at
+artifacts\dev-1.2.1\ABDiskAnalyzer.exe (66,141,657 B, compressed single-file via the
+mandatory win-x64 profile). Production remains 1.2.0; no production action taken.
 **v1.2.0 OFFICIALLY RELEASED to production (2026-12-18, COMPLETE).** GitHub release
 finalization executed under explicit project-owner authorization: (1) development
 (a9d83c874833dba4d0bd15b4cc80413501e7f0d8) fast-forward-merged into main
@@ -375,14 +401,14 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
 
 ## Next action
 **v1.2.1 development (2026-12-18) — see Current phase above.** Implementation, automated
-tests (app suite 58/1 — T08 environmental only; release-automation harness 73/73) and
+tests (app suite 59/1 — T08 environmental only; release-automation harness 73/73) and
 documentation are complete on the development branch. Remaining: manual visual verification
 of artifacts\dev-1.2.1\ABDiskAnalyzer.exe (launch it, scan E:\DiskAnalyzer-Demo READ-ONLY,
-check connector lines in both themes, hierarchy sorting, chevrons/keyboard nav, Created
-column em dash, About Check-for-updates button, frequency labels), then commit the logical
-conventional-commit set and let the Stop hook push development. Do NOT publish, tag, merge
-to main or deploy; do not modify the signed v1.2.0 candidate at
-E:\ABServers\Deployment\DiskAnalyzer\1.2.0\.
+check chevron visibility/visibility-in-both-themes and connector continuity/opacity,
+hierarchy sorting, chevrons/keyboard nav, Created column em dash, About Check-for-updates
+button, frequency labels), then commit the logical conventional-commit set and let the Stop
+hook push development. Do NOT publish, tag, merge to main or deploy; do not modify the
+signed v1.2.0 candidate at E:\ABServers\Deployment\DiskAnalyzer\1.2.0\.
 **v1.2.0 is officially released (2026-12-18) — see Current phase above. No v1.2.0
 action remains.** The release candidate at E:\ABServers\Deployment\DiskAnalyzer\1.2.0\
 is SIGNED and remains immutable (do not modify, regenerate or delete; hashes recorded in
