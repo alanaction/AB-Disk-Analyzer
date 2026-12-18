@@ -21,6 +21,7 @@ Tests.RunCli();
 Tests.RunDeletion();
 Tests.RunTreemap();
 Tests.RunUpdates();
+Tests.RunHierarchy();
 
 TestData.Wipe(); // final cleanup; individual tests recreate what they need
 
