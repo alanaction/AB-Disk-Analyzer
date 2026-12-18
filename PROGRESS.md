@@ -37,6 +37,32 @@ E:\ABServers\Deployment\DiskAnalyzer\1.2.0\ contains a VERSIONED ZIP entry
 (ABDiskAnalyzer-1.2.0.exe) and must be re-prepared with the hardened tooling before it is
 signed or staged; it was left in place untouched (do not delete/overwrite restrictions).
 
+**Final release-readiness corrections (2026-12-17, COMPLETE).** Three corrections before
+the first official v1.2.0 candidate: (1) CHANGELOG.md's finalised 1.2.0 section was
+rewritten to public-facing content only — direct section edit per explicit user
+instruction (Update-Changelog.ps1 manages only the pending section; the tooling rule was
+overridden deliberately). Internal development history (spec amendment, signing-tool
+implementation, test identifiers, trust-key installation history, the DPAPI password fix)
+remains recorded in PROGRESS.md / TEST-RESULTS.md / UPDATE-SYSTEM.md; the stale
+"empty placeholder" trust-key statement was removed with the rewrite. Generated release
+notes are now 10 user-facing bullets (Added + Security) plus Prepare-Release's fixed
+Installation block. (2) Executable version comparisons are now exact numeric: the shared
+helper Test-ExecutableVersionMatch (ReleaseConfiguration.ps1) replaces the StartsWith
+checks in Prepare-Release.ps1 and Sign-PreparedRelease.ps1 — three-component app vs
+four-component file versions are normalised to 1–4 numeric segments; malformed/empty/
+over-long input fails closed (EV1–EV7 regression tests, incl. an EV7 source guard).
+(3) Staging failure recovery: Stage-Release.ps1 now automatically restores replaced
+remote finals from the verified local backup on rename failure (restored content is
+download-back SHA-256 verified; unexpected finals are removed and their absence confirmed
+via a directory listing); incomplete restoration reports the exact remaining remote state
+plus recovery instructions; every rename failure still fails the run, so VALIDATE /
+DEPLOY-DRYRUN is never created after unsuccessful staging (S13–S15 tests, mocked sftp).
+Validation: harness 52/52 PASS; build 0 warnings/0 errors; application suite 49/49 in two
+consecutive runs — T08 PASSED in this session (the earlier elevated-session environment
+failure did not reproduce; the test was not modified); production baseline authenticated
+1.1.0; pending version remains 1.2.0; embedded trust key origin=prod with fingerprint
+ffa87ea1…c40e6 unchanged; no candidate prepared, nothing signed, staged or published.
+
 **v1.2.0 in progress: application update system (user authorization 2026-12-16 — an
 intentional, spec-amending change to the original "no auto-update" rule).** Implemented:
 Services/Updates engine (UpdateService, UpdateManifest, UpdateVerificationService,
@@ -232,11 +258,13 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
   manual single-file build crashes at startup)
 
 ## Next action
-**v1.2.0 update system + release-automation toolchain: code, tests, documentation and
-the 42/42 automation harness complete on development after the 2026-12-17
-security/reliability/correctness hardening review; C# suite 49 tests (48 pass, T08
-elevated-session environment failure in elevated shells); production PUBLIC
-trust key installed (2026-12-17); pending version remains 1.2.0.**
+**v1.2.0 update system + release-automation toolchain + final release-readiness
+corrections (public CHANGELOG notes, exact numeric executable-version comparison,
+staging failure recovery) complete on development; automation harness 52/52 PASS;
+C# suite 49/49 (T08 passed in the 2026-12-17 verification runs — environment-
+sensitive under some elevated sessions, never weakened); production PUBLIC
+trust key installed (2026-12-17); production baseline authenticated 1.1.0;
+pending version remains 1.2.0.**
 Remaining before a public release (all require explicit user approval): human-operated
 signing of the prepared candidate (Sign-PreparedRelease.ps1), staging (Stage-Release.ps1),
 publishing the signed manifest pair to abservers.com (RELEASE-PROCEDURE.md §4),

@@ -7,6 +7,13 @@
   **Passed: 48 — Failed: 0 — Skipped: 0 — Elapsed: 7.3 s**
 - **Result (2026-12-17, after the release-automation hardening added T46):**
   **Passed: 49 — Failed: 0 — Skipped: 0 — Elapsed: 7.8 s** (build: 0 warnings, 0 errors)
+- **Result (2026-12-17, final release-readiness verification — two consecutive runs):**
+  **Passed: 49 — Failed: 0 — Skipped: 0 — Elapsed: 8.0 s / 8.3 s** (build: 0 warnings,
+  0 errors). T08 PASSED in both runs. The T08 elevated-session environment failure
+  recorded earlier in this file did NOT reproduce in this session; the test was not
+  modified, weakened or skipped — its deny-ACL premise is unchanged. T08 remains
+  environment-sensitive: an elevated token can bypass a deny ACE, so the failure mode
+  (if it ever recurs) is environmental, not a code regression.
 - **T45 correction (2026-12-17):** the user generated, cryptographically verified and
   installed the permanent production trust key (PUBLIC key only, `keyOrigin="prod"`,
   RSA-3072 — see `src\ABDiskAnalyzer\Resources\UpdateTrust\update-trust-key.xml`, header
@@ -57,7 +64,12 @@
   SKIPPED 0 — harness exit 0.** The production baseline was reachable and authenticated
   as 1.1.0 during the run, and the versioning baseline tests additionally use a fully
   offline file:/// mock production baseline, so no UNKNOWN rows were needed.
-- Coverage (42): V1–V10 semantic versioning (auto-patch floor, explicit target, downgrade
+- **Result (2026-12-17, final release-readiness verification — suite expanded to 52
+  tests with EV1–EV7 executable-version comparison and S13–S15 staging failure
+  recovery): 52 tests — PASS 52 / FAIL 0 / UNKNOWN 0 / SKIPPED 0 — harness exit 0.**
+  The production baseline was reachable and authenticated as 1.1.0 during the run; the
+  deterministic tests use the offline file:/// mock baseline; no UNKNOWN rows were needed.
+- Coverage (52): V1–V10 semantic versioning (auto-patch floor, explicit target, downgrade
   refusal, MAJOR gate, typed APPROVE confirmation, VerifyOnly no-op, published-version
   transition resetting stale classifications, newer-baseline refusal, offline
   classification recording), C1–C5 changelog management (pending section, duplicate/
@@ -68,12 +80,21 @@
   overwritten), SG1–SG7 signing guards (missing candidate, existing signature, 16-check
   pre-sign gate with empty-confirmation abort, 7-case tamper battery, stale executable,
   in-process encrypted-key + PSS crypto round-trip, manifest verifier accept/reject),
-  S1–S12 staging through a MOCKED sftp stub (unsigned refusal, foreign-key refusal,
-  rehearsal-against-empty-remote refusal, failed-upload atomicity, -WhatIf zero transfers,
-  normal staging ordering, remote-collision local backup, idempotent repeat staging,
-  truncated-upload size catch, corrupt-upload download-back catch, rename-failure
-  atomicity, rehearsal creates ONLY DEPLOY-DRYRUN), G1–G2 honest status reporting
-  (PENDING never counted as success; tampered manifest FAIL with non-zero exit).
+  EV1–EV7 executable-version comparison via the shared Test-ExecutableVersionMatch
+  helper (3-component app vs 4-component file version accepted exactly; prefix trap
+  closed — 1.2.1 rejects 1.2.10.0/1.2.11.0; exactness — 1.2.0 rejects 1.2.0.1/1.3.0.0;
+  segment normalization numeric; malformed/empty/over-long input fails closed on both
+  sides; numeric-not-lexical class boundaries; source guard that both exe-verifying tools
+  use the shared helper), S1–S15 staging through a MOCKED sftp stub (unsigned refusal,
+  foreign-key refusal, rehearsal-against-empty-remote refusal, failed-upload atomicity,
+  -WhatIf zero transfers, normal staging ordering, remote-collision local backup,
+  idempotent repeat staging, truncated-upload size catch, corrupt-upload download-back
+  catch, rename-failure atomicity, rehearsal creates ONLY DEPLOY-DRYRUN; S13 partial
+  rename failure automatically restored to the verified pre-run state, S14 total rename
+  failure restores byte-identical pre-state, S15 incomplete restoration reports the exact
+  remaining remote state + recovery instructions — every rename failure still fails the
+  run, so no trigger is ever created after unsuccessful staging), G1–G2 honest status
+  reporting (PENDING never counted as success; tampered manifest FAIL with non-zero exit).
   All tests run against fixture repos and a MOCKED sftp stub; no production signing, no
   uploads, no triggers on any real server.
 - Bugs found and fixed by the harness during development (all now covered by passing

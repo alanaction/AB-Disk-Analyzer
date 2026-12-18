@@ -19,110 +19,19 @@
 
 ## 1.2.0 — 2026-12-16
 
-Application update system — added by explicit user authorization (an intentional,
-spec-amending change; see PROJECT_SPECIFICATION.md Addendum 3 and UPDATE-SYSTEM.md).
-Publisher ABServers; update endpoint https://abservers.com/updates/disk-analyzer/latest.json
-(+ .sig detached RSA-3072/PSS-SHA256 signature). Version bumped 1.1.0 → 1.2.0.
-
 ### Added
-- Signed update checks: the RSA-PSS signature over the exact manifest bytes is verified
-  BEFORE any field is trusted; unsigned/malformed manifests are rejected (fail closed, no
-  insecure fallbacks). The embedded PUBLIC trust key is the permanent production key
-  (keyOrigin="prod", RSA-3072, installed 2026-12-17); builds without usable key material
-  or with a test-origin key fail closed.
-- Automatic startup check (default ON, every 24 h; options Every launch / 24 h / 7 d /
-  30 d), run after the main window renders, fully async, 5 s metadata timeout, single
-  in-flight guard, silent failure handling, full offline functionality, never runs in
-  CLI/headless mode. Update checks are anonymous — no computer names, usernames, paths,
-  scan results, disk info, hardware IDs, installation identifiers or analytics are ever
-  transmitted; no credentials/API tokens are embedded.
-- Themed update notification dialog (UpdateWindow): current/available version, release
-  date, download size, scrollable plain-text changelog, release-notes link, Update Now /
-  Remind Me Later (24 h) / Skip This Version / Cancel. Nothing installs without explicit
-  approval; no mandatory-update enforcement in this release.
-- Settings: new Updates panel (current version, latest known version, last successful
-  check, startup toggle, frequency dropdown, Check for updates now, Reset skipped
-  versions, View release notes); About window gained a Check for updates button. State
-  persists in the existing portable settings file (no registry, no AppData, no services).
-- Secure download: unique staging directory, free-space check, manual redirect loop with
-  per-hop trust re-validation, announced + streaming size caps, SHA-256 and size
-  verification against the authenticated manifest, live progress (bytes/total/speed/ETA),
-  cancellation.
-- Portable self-update (no elevation, no permanent updater): an INDEPENDENT helper copy of
-  the executable is run from a fresh `%TEMP%\ABDiskAnalyzer-update-<guid>` directory with
-  `--ab-update-helper <statePath>` — it never runs from the exe being replaced. The helper
-  re-verifies the signed-manifest bundle against its own EMBEDDED public key before
-  installing (fail closed on any mismatch), derives the replacement target from the
-  kernel-reported parent process image path (never blindly trusting paths in the writable
-  state file), cross-checks that state file against the parent, performs a readiness
-  handshake with the updating instance (the helper signals the still-alive parent that the
-  fail-closed guard passed; the parent waits before exiting, closing the
-  exit/self-extraction race that would otherwise defeat the guard), waits for the updating
-  instance, creates a recoverable `.abrollback` backup, replaces the exe via File.Replace,
-  relaunches the new version and monitors its startup health (exit codes 0–15, documented
-  in UpdateInstallationService.cs). The exe filename is preserved even if renamed.
-  Read-only directories and network shares refuse installation and offer the verified
-  manual download.
-- Backup and rollback: startup health audit (health confirmed only after the window
-  renders, settings load and no fatal error — process creation alone is not success);
-  failed updates restore the backup and relaunch the previous version with a notice;
-  RollbackCount >= 2 stops automatic rollback loops; diagnostics preserved beside the exe.
-- Release signing tooling in tools\: New-UpdateSigningKey.ps1 (encrypted ABUPRK2 private
-  key — encrypt-then-MAC container: AES-256-CBC ciphertext + independent HMAC-SHA256 key,
-  two PBKDF2-HMAC-SHA256-derived keys from a random salt, constant-time MAC verification
-  before decryption; interactive password — never stored), New-UpdateManifest.ps1
-  (checksum/size computed from the actual package), Sign-UpdateManifest.ps1,
-  Test-UpdateManifest.ps1, UpdateSigningCommon.ps1 (ABUPRK2 format; legacy ABUPRK1 still
-  readable with a warning), Assert-UpdateTrustKey.ps1 (production publish gate — wired
-  into the csproj as a BeforeTargets="Publish" MSBuild target; fails the publish if the
-  embedded trust key is missing, malformed or test-originated; bypassed only with
-  -p:AllowTestUpdateTrust=true for disposable E2E builds), Test-EndToEndUpdate.ps1
-  (isolated end-to-end update test on two separately published disposable builds with
-  fresh in-memory signing keys — no production credentials, no live server). Private keys
-  must live outside the repository and outside the web server; the production key pair was
-  generated by the user 2026-12-17 (public trust key embedded, private key secured
-  outside the repository).
-- Documentation: UPDATE-SYSTEM.md (architecture + security model + limitations),
-  RELEASE-PROCEDURE.md (build/sign/publish workflow), SIGNING-KEY-MANAGEMENT.md (key
-  generation, embedding, rotation, compromise); PROJECT_SPECIFICATION.md Addendum 3;
-  CLAUDE.md scope rules + decision D-010.
-- Tests T35–T45 (version comparison, manifest validation, signature verification with
-  disposable in-memory keys, check flow via mocked HTTP, suppression rules, settings
-  persistence, download verification, state/rollback auditing, config trust rules,
-  real-process helper parent-guard, E2E channel fail-closed gate). Suite: 48 passed /
-  0 failed (see TEST-RESULTS.md).
+- Automatic update checking when the application starts. Checking can be turned off, and the frequency is configurable: every launch, every 24 hours, every 7 days, or every 30 days. Update checks are anonymous — they transmit nothing beyond the anonymous request for update information; no computer name, username, file paths, scan results, disk information, hardware identifiers, installation identifiers or analytics are ever sent, and no credentials are required.
+- Manual update checking: Settings → Updates → Check for updates now, or the Check for updates button in the About window.
+- A dedicated update notification window showing the current version, the available version, the release date, the download size and the full list of changes. Nothing is ever installed without explicit confirmation.
+- Configurable update preferences: enable or disable automatic startup checking, choose the checking frequency, remind me later, skip a specific version, and reset skipped versions. All preferences are stored in the existing portable settings file beside the application — no registry entries, no AppData, no services.
+- Secure application update downloads over HTTPS, with a free-space check, announced and streaming size limits, live progress (bytes, speed, estimated time remaining) and cancellation.
+- Automatic application restart following an update. Existing settings are preserved during supported updates; the application remains fully portable.
+- Automatic rollback protection if an updated application fails to start: the previous working version is restored and restarted automatically, with built-in loop protection against repeated failures.
 
-### Notes
-- Positive end-to-end self-update between two separately versioned builds HAS been
-  performed in full isolation (tools\Test-EndToEndUpdate.ps1, 2026-12-16): two separately
-  published disposable builds (99.0.0 / 99.0.1), a disposable TEST trust key, local feed
-  replacing only the HTTP transport. All scenarios passed — successful update + settings
-  preservation, invalid-signature rejection, modified-download rejection, and automatic
-  rollback on failed startup (restore + rollbackCount=1 + .failed diagnostics). E2E
-  iteration also fixed two harness bugs and one product bug (settings never loaded on the
-  E2E-channel startup path). Full results in TEST-RESULTS.md. Still untested by design:
-  the live abservers.com endpoint leg (requires the release to be published — explicit
-  user approval).
-- Production trust key installed (2026-12-17): the user generated, cryptographically
-  verified and embedded the permanent production PUBLIC trust key (keyOrigin="prod",
-  RSA-3072). T45 was corrected for the real key — it now verifies the embedded resource
-  contains valid RSA-3072 material with keyOrigin="prod" and covers every E2E-gate
-  condition independently (empty test-origin material, malformed material, injected
-  non-test origin, unknown origin → gate shut; valid disposable TEST key → gate open).
-  No security protection was weakened; no private key was accessed. Suite: 48/48.
-- The negative path remains covered by a real process test (T44: foreign parent →
-  fail-closed exit code 2) and by the isolated E2E scenarios B/C (invalid signature /
-  modified download rejected with no side effects).
-- Fixed (2026-12-16, review finding): the signing tools' password confirmation
-  (tools\UpdateSigningCommon.ps1 Read-SecurePasswordOnce) compared two independently
-  encrypted ConvertFrom-SecureString results. DPAPI wraps each SecureString in its own
-  envelope with a fresh random session key, so identical passwords produced different
-  ciphertexts and every correct confirmation was rejected. Confirmation now compares the
-  secret CONTENTS directly (Test-SecureStringEqual — constant-time XOR comparison in
-  unmanaged memory, buffers zero-freed in finally), and empty passwords are rejected.
-  Verified with disposable in-memory credentials only (15/15 checks; the isolated E2E
-  suite re-run passed — see TEST-RESULTS.md). No production keys generated; the embedded
-  trust key remains the intentional empty placeholder.
+### Security
+- Cryptographic verification of application updates: every update is authenticated with a detached RSA-3072 / PSS-SHA256 signature that is verified BEFORE any part of the update information is trusted. Unsigned, malformed or tampered update information is rejected outright — there are no insecure fallbacks of any kind.
+- SHA-256 download integrity verification: every downloaded update is verified by checksum and file size against the authenticated update information before it is installed.
+- Protection against modified or unauthorized updates: any verification failure blocks the update permanently and the application continues running the current, verified version. Updating never requires elevation, never changes the registry, and never installs services or scheduled tasks.
 
 ## 1.1.0 — 2026-12-16
 

@@ -165,18 +165,99 @@ if (-not $PSCmdlet.ShouldProcess($remoteDir, $(if ($Rehearse) { 'Create rehearsa
 
 # ---------- sftp helpers ----------------------------------------------------------------------------------
 
-function Invoke-SftpBatch([string[]]$Lines, [string]$What) {
+function Invoke-SftpBatchCapture([string[]]$Lines, [string]$What) {
+    <# Runs one sftp batch and returns [pscustomobject]@{ Exit; Output } (Output = merged
+       stdout+stderr lines). Invoke-SftpBatch is the exit-code-only wrapper over this. #>
     $batch = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-sftp-' + [Guid]::NewGuid().ToString('N') + '.txt')
     try {
         # ASCII batch file; local Windows paths are normalized to forward slashes.
         $lines | ForEach-Object { $_ } | Set-Content -LiteralPath $batch -Encoding ascii
         Write-Host ("sftp ({0}) ..." -f $What)
-        & $SftpPath -b $batch ("{0}:" -f $ReleaseConfig.SftpAlias) 2>&1 | ForEach-Object { Write-Host ("  " + $_) }
+        $out = & $SftpPath -b $batch ("{0}:" -f $ReleaseConfig.SftpAlias) 2>&1
         $code = $LASTEXITCODE
+        $out | ForEach-Object { Write-Host ("  " + $_) }
         Write-ReleaseLog -Tool $toolName -Message ("sftp batch '{0}': exit {1}" -f $What, $code)
-        return $code
+        return [pscustomobject]@{ Exit = $code; Output = @($out) }
     }
     finally { try { Remove-Item -LiteralPath $batch -Force } catch { } }
+}
+
+function Invoke-SftpBatch([string[]]$Lines, [string]$What) {
+    return (Invoke-SftpBatchCapture -Lines $Lines -What $What).Exit
+}
+
+function Get-RemoteChildNames([string]$RemoteDirPath) {
+    <#
+        Returns the array of child NAMES currently present in a remote directory
+        ($null when the listing failed). Absence of a file is confirmed by a
+        SUCCESSFUL directory listing that omits the name - never by a failed
+        single-path probe (whose exit code cannot distinguish "absent" from
+        "listing failed").
+    #>
+    $dir = $RemoteDirPath.TrimEnd('/')
+    $res = Invoke-SftpBatchCapture -Lines @('ls -l "{0}"' -f $dir) -What ('listing ' + $dir)
+    if ($res.Exit -ne 0) { return $null }
+    $names = @()
+    foreach ($line in $res.Output) {
+        $tokens = @($line.ToString() -split '\s+' | Where-Object { $_ -ne '' })
+        if ($tokens.Count -ge 8 -and $tokens[0] -match '^[d-]') { $names += $tokens[$tokens.Count - 1] }
+    }
+    return ,$names
+}
+
+function Restore-RemoteFinalsFromBackup {
+    <#
+        Best-effort AUTOMATIC restoration of the remote staging directory after a
+        failed (possibly partial) rename batch:
+          * RestoreNames: every remote FINAL whose pre-run content was backed up
+            locally is re-uploaded from that verified backup (put-overwrite) and
+            re-verified by download-back SHA-256 comparison against the backup.
+          * RemoveNames: every remote FINAL that did NOT exist before this run
+            (created by a partially successful rename) is removed; its absence is
+            then CONFIRMED by listing the staging directory.
+        Returns [pscustomobject]@{ Restored; Removed; Unresolved } - name arrays.
+        A name lands in Unresolved when it could not be provably restored or
+        removed; callers MUST report Unresolved as the exact remaining state.
+    #>
+    param(
+        [string]$RemoteDir,
+        [string]$BackupDir,
+        [string[]]$RestoreNames,
+        [string[]]$RemoveNames
+    )
+    $restored = @()
+    $removed = @()
+    $unresolved = @()
+
+    foreach ($name in @($RestoreNames)) {
+        $backupPath = Join-Path $BackupDir $name
+        $verified = $false
+        if (Test-Path -LiteralPath $backupPath -PathType Leaf) {
+            $expectedSha = Get-Sha256Hex $backupPath
+            $code = Invoke-SftpBatch -Lines @('put "{0}" "{1}"' -f (ConvertTo-SftpLocalPath $backupPath), ($RemoteDir + $name)) -What ('restore ' + $name)
+            if ($code -eq 0) {
+                $probe = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-restore-probe-' + [Guid]::NewGuid().ToString('N'))
+                $sha = Get-SftpDownloaded -RemotePath ($RemoteDir + $name) -LocalDest $probe
+                try { Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue } catch { }
+                if ($null -ne $sha -and $sha -eq $expectedSha) { $verified = $true }
+            }
+        }
+        if ($verified) { $restored += $name } else { $unresolved += $name }
+    }
+
+    # Best effort removal of unexpected finals. The rm exit code is deliberately NOT
+    # trusted (an already-absent file makes sftp report failure); absence is confirmed
+    # by the directory listing below.
+    foreach ($name in @($RemoveNames)) {
+        $null = Invoke-SftpBatch -Lines @('rm "{0}"' -f ($RemoteDir + $name)) -What ('restore: remove unexpected ' + $name)
+    }
+    $children = Get-RemoteChildNames -RemoteDirPath $RemoteDir
+    foreach ($name in @($RemoveNames)) {
+        if ($null -ne $children -and -not ($children -contains $name)) { $removed += $name }
+        else { $unresolved += $name }
+    }
+
+    return [pscustomobject]@{ Restored = $restored; Removed = $removed; Unresolved = $unresolved }
 }
 
 function Get-SftpLsSizes([string[]]$RemotePaths) {
@@ -425,7 +506,31 @@ foreach ($u in $uploads) { $renameLines += ('rename "{0}" "{1}"' -f ($remoteDir 
 $code = Invoke-SftpBatch -Lines $renameLines -What 'rename to final names'
 if ($code -ne 0) {
     Remove-RemotePaths $tmpRemotePaths -Why 'rename failed'
-    Fail-Stage ("remote rename failed (exit {0}); this run's temporary uploads were removed. Inspect {1} before retrying{2}." -f $code, $remoteDir, $(if ($backupMade.Count -gt 0) { "; replaced remote files were backed down to $backupDir" } else { '' }))
+    # A failed (possibly PARTIAL) rename batch can leave the remote staging directory
+    # inconsistent: some finals replaced, some not, this run's temp uploads partly
+    # consumed. Attempt best-effort AUTOMATIC restoration from the verified pre-run
+    # backup, then report the exact remaining remote state. Staging ALWAYS fails here:
+    # no VALIDATE trigger is created and no rehearsal may follow an unsuccessful
+    # staging operation.
+    $unexpectedFinals = @($finalNames | Where-Object { $existingRemote -notcontains $_ })
+    $restore = $null
+    try {
+        $restore = Restore-RemoteFinalsFromBackup -RemoteDir $remoteDir -BackupDir $backupDir -RestoreNames $backupMade -RemoveNames $unexpectedFinals
+    }
+    catch { $restore = $null }
+    $backupNote = if ($backupMade.Count -gt 0) {
+        "The pre-run content of the replaced remote file(s) [{0}] is preserved in the local backup {1}." -f ($backupMade -join ', '), $backupDir
+    } else {
+        'No pre-run remote finals were replaced, so no content backup exists.'
+    }
+    $joinList = { param($arr) if (@($arr).Count -gt 0) { (@($arr) -join ', ') } else { 'none' } }
+    if ($null -eq $restore) {
+        Fail-Stage ("remote rename failed (exit {0}); this run's temporary uploads were removed; automatic restoration could NOT be performed. Inspect {1} before retrying. {2} Do NOT create VALIDATE or DEPLOY-DRYRUN." -f $code, $remoteDir, $backupNote)
+    }
+    if (@($restore.Unresolved).Count -gt 0) {
+        Fail-Stage ("remote rename failed (exit {0}); this run's temporary uploads were removed; automatic restoration could NOT be completed. EXACT remaining remote state in {1} - UNRESOLVED: {2}; restored+verified: {3}; removed+confirmed absent: {4}. Recovery: {5} Do NOT create VALIDATE or DEPLOY-DRYRUN; resolve the unresolved file(s) and re-run Stage-Release.ps1." -f $code, $remoteDir, (& $joinList $restore.Unresolved), (& $joinList $restore.Restored), (& $joinList $restore.Removed), $backupNote)
+    }
+    Fail-Stage ("remote rename failed (exit {0}); this run's temporary uploads were removed; automatic restoration COMPLETED - remote staging is back to its verified pre-run state (restored: {1}; removed: {2}). Inspect {3} before retrying. No VALIDATE trigger was created." -f $code, (& $joinList $restore.Restored), (& $joinList $restore.Removed), $remoteDir)
 }
 
 # Step 5: confirm finals are in place BY SIZE, then by download-back hash.

@@ -359,7 +359,7 @@ if ($null -eq $fvi -or $fvi.ProductName -ne $ReleaseConfig.AppName -or $fvi.Comp
     try { Remove-Item -LiteralPath $publishOutDir -Recurse -Force -ErrorAction SilentlyContinue } catch { }
     Fail-Prepare 'published executable metadata (product/company) is incorrect; this is not a production build of this application.' 4
 }
-if (-not ([string]$fvi.FileVersion).StartsWith($targetVersion)) {
+if (-not (Test-ExecutableVersionMatch -AppVersion $targetVersion -FileVersion ([string]$fvi.FileVersion))) {
     try { Remove-Item -LiteralPath $publishOutDir -Recurse -Force -ErrorAction SilentlyContinue } catch { }
     Fail-Prepare ("published executable file version '{0}' does not match the target version '{1}'; stale or mismatched build." -f [string]$fvi.FileVersion, $targetVersion) 4
 }

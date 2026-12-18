@@ -194,7 +194,7 @@ if ($fvi.CompanyName -ne 'ABServers') {
     Fail-Sign ("executable company name '{0}' is not 'ABServers'." -f $fvi.CompanyName)
 }
 $fileVersion = [string]$fvi.FileVersion
-if (-not $fileVersion.StartsWith($targetVersion)) {
+if (-not (Test-ExecutableVersionMatch -AppVersion $targetVersion -FileVersion $fileVersion)) {
     Fail-Sign ("executable file version '{0}' does not match the target version '{1}'; this is a STALE or mismatched executable." -f $fileVersion, $targetVersion)
 }
 

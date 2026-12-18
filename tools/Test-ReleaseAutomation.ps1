@@ -16,7 +16,9 @@
         production infrastructure;
       * a MOCKED sftp (stub-sftp.ps1 generated into a temp folder at runtime) implementing
         put/rename/get/rm/ls -l with failure modes (fail-put, truncate-put, corrupt-put,
-        fail-rename) and per-test isolated remote roots.
+        fail-rename, fail-rename-partial [STUB_SFTP_FAIL_RENAME_AT], fail-put-final
+        [STUB_SFTP_FAIL_PUT_FINAL_LEAF]; modes combine comma-separated) and per-test
+        isolated remote roots.
 
     Hard rules honoured by this harness:
       * never accesses production private signing keys;
@@ -353,9 +355,14 @@ function New-SignedCandidateFixture([string]$Root, [string]$Version, $SigningFix
 }
 
 # Mocked sftp: a local stub implementing put/rename/get/rm/ls -l against per-test
-# isolated directory trees. Modes: normal | fail-put | truncate-put | corrupt-put |
-# fail-rename. Normal-mode rename is POSIX-overwrite (copy + delete) so repeated
-# staging works. Every batch line is appended to the log for ordering assertions.
+# isolated directory trees. Modes (comma-separated to combine): normal | fail-put |
+# truncate-put | corrupt-put | fail-rename | fail-rename-partial | fail-put-final.
+# fail-rename-partial fails the Nth-and-later rename of each batch (N from
+# STUB_SFTP_FAIL_RENAME_AT; unset/invalid fails ALL renames - fail closed).
+# fail-put-final fails every put whose REMOTE target leaf is listed in
+# STUB_SFTP_FAIL_PUT_FINAL_LEAF (comma-separated leaf names). Normal-mode rename is
+# POSIX-overwrite (copy + delete) so repeated staging works. Every batch line is
+# appended to the log for ordering assertions.
 function New-SftpStub {
     $stubDir = Join-Path $fixtureRoot 'stub'
     New-Item -ItemType Directory -Path $stubDir -Force | Out-Null
@@ -366,9 +373,16 @@ function New-SftpStub {
 param([string]$b, [string]$target)
 $ErrorActionPreference = 'Continue'
 $root = $env:STUB_SFTP_ROOT
-$mode = $env:STUB_SFTP_MODE
+$modes = @(($env:STUB_SFTP_MODE -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $log  = $env:STUB_SFTP_LOG
 $fail = 0
+$failAt = 0
+if ($env:STUB_SFTP_FAIL_RENAME_AT) { [void][int]::TryParse($env:STUB_SFTP_FAIL_RENAME_AT, [ref]$failAt) }
+$failFinalLeaves = @()
+if ($env:STUB_SFTP_FAIL_PUT_FINAL_LEAF) {
+    $failFinalLeaves = @(($env:STUB_SFTP_FAIL_PUT_FINAL_LEAF -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+$renameSeen = 0
 function Map-Remote([string]$remote) {
     $rel = $remote.TrimStart('/') -replace '/', '\'
     return (Join-Path $root $rel)
@@ -377,13 +391,13 @@ function Write-RemoteBytes([string]$src, [string]$dst) {
     $parent = Split-Path -Parent $dst
     if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
     $bytes = [System.IO.File]::ReadAllBytes($src)
-    if ($mode -eq 'truncate-put' -and $bytes.Length -gt 0) {
+    if (($modes -contains 'truncate-put') -and $bytes.Length -gt 0) {
         $half = [int]($bytes.Length / 2)
         if ($half -lt 1) { $half = 1 }
         $bytes = $bytes[0..($half - 1)]
     }
     [System.IO.File]::WriteAllBytes($dst, $bytes)
-    if ($mode -eq 'corrupt-put') {
+    if ($modes -contains 'corrupt-put') {
         $b2 = [System.IO.File]::ReadAllBytes($dst)
         if ($b2.Length -gt 0) { $b2[$b2.Length - 1] = ($b2[$b2.Length - 1] -bxor 0xFF); [System.IO.File]::WriteAllBytes($dst, $b2) }
     }
@@ -395,11 +409,20 @@ foreach ($line in $lines) {
     if (-not $line) { continue }
     if ($log) { Add-Content -LiteralPath $log -Value $line -Encoding ascii }
     if ($line -match '^put\s+"([^"]+)"\s+"([^"]+)"$') {
-        if ($mode -eq 'fail-put') { $fail = 1; continue }
+        if ($modes -contains 'fail-put') { $fail = 1; continue }
+        $remoteLeaf = (@($Matches[2] -split '/') | Select-Object -Last 1)
+        if ($failFinalLeaves -contains $remoteLeaf) { $fail = 1; continue }
         Write-RemoteBytes $Matches[1] (Map-Remote $Matches[2])
     }
     elseif ($line -match '^rename\s+"([^"]+)"\s+"([^"]+)"$') {
-        if ($mode -eq 'fail-rename') { $fail = 1; continue }
+        $renameSeen++
+        $blockRename = $false
+        if ($modes -contains 'fail-rename') { $blockRename = $true }
+        if ($modes -contains 'fail-rename-partial') {
+            if ($failAt -ge 1) { if ($renameSeen -ge $failAt) { $blockRename = $true } }
+            else { $blockRename = $true }
+        }
+        if ($blockRename) { $fail = 1; continue }
         $old = Map-Remote $Matches[1]; $new = Map-Remote $Matches[2]
         if (-not (Test-Path -LiteralPath $old -PathType Leaf)) { $fail = 1; continue }
         $parent = Split-Path -Parent $new
@@ -444,13 +467,17 @@ exit $fail
     return [pscustomobject]@{ StubPath = $stubPath; RemoteRoot = $remoteRoot }
 }
 
-function Set-StubEnv([string]$Mode, [string]$Root, [string]$Log) {
+function Set-StubEnv([string]$Mode, [string]$Root, [string]$Log, [int]$FailRenameAt = 0, [string]$FailPutFinalLeaves = '') {
     if ($Root) {
         if (-not (Test-Path -LiteralPath $Root)) { New-Item -ItemType Directory -Path $Root -Force | Out-Null }
         $env:STUB_SFTP_ROOT = $Root
     }
     $env:STUB_SFTP_MODE = $Mode
     $env:STUB_SFTP_LOG = $Log
+    # Failure-injection knobs (empty = disabled). These persist for every stub invocation
+    # in the process, so tests MUST reset them via Set-StubEnv in a finally block.
+    $env:STUB_SFTP_FAIL_RENAME_AT = if ($FailRenameAt -ge 1) { [string]$FailRenameAt } else { '' }
+    $env:STUB_SFTP_FAIL_PUT_FINAL_LEAF = $FailPutFinalLeaves
 }
 
 function Get-StubStagedDir {
@@ -960,6 +987,99 @@ Invoke-Test 'SG7 manifest verifier accepts authentic, rejects tampered' {
     return @{ Status = 'FAIL'; Detail = ("good exit {0}; tampered exit {1}" -f $r.Exit, $r2.Exit) }
 }
 
+# ---------- executable version comparison tests (Test-ExecutableVersionMatch) ---------------------------------------
+
+Invoke-Test 'EV1 exact acceptance: 3-component app version matches its 4-component file version' {
+    $problems = @()
+    # The acceptance examples from the release-readiness task: 1.2.0 accepts 1.2.0.0
+    # and 1.2.1 accepts 1.2.1.0. Also the identical 3-component form on both sides.
+    # (Over-length inputs are covered by EV5: >4 segments fails closed on both sides.)
+    foreach ($pair in @(@('1.2.0', '1.2.0.0'), @('1.2.1', '1.2.1.0'), @('1.2.0', '1.2.0'))) {
+        if (-not (Test-ExecutableVersionMatch -AppVersion $pair[0] -FileVersion $pair[1])) {
+            $problems += ("{0} vs {1} must MATCH" -f $pair[0], $pair[1])
+        }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'all acceptance pairs match exactly' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'EV2 lexical/prefix trap: 1.2.1 must REJECT 1.2.10.0 and 1.2.11.0' {
+    # A StartsWith-based comparison wrongly accepted both of these (prefix match);
+    # exact numeric segment comparison must reject them.
+    $problems = @()
+    foreach ($file in @('1.2.10.0', '1.2.11.0', '1.2.1.0.1')) {
+        if (Test-ExecutableVersionMatch -AppVersion '1.2.1' -FileVersion $file) {
+            $problems += ("1.2.1 vs {0} must NOT match" -f $file)
+        }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = '1.2.1 rejects 1.2.10.0 / 1.2.11.0 / 1.2.1.0.1 (prefix trap closed)' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'EV3 exactness: 1.2.0 must REJECT 1.2.0.1 and 1.3.0.0' {
+    $problems = @()
+    foreach ($file in @('1.2.0.1', '1.3.0.0', '1.2.0.0.1')) {
+        if (Test-ExecutableVersionMatch -AppVersion '1.2.0' -FileVersion $file) {
+            $problems += ("1.2.0 vs {0} must NOT match" -f $file)
+        }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = '1.2.0 rejects 1.2.0.1 / 1.3.0.0 / 1.2.0.0.1 (exact numeric equality)' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'EV4 normalization: missing trailing segments compare as zero' {
+    $problems = @()
+    # 2-component app version, 4-component app version, and trailing-zero variants.
+    if (-not (Test-ExecutableVersionMatch -AppVersion '1.2' -FileVersion '1.2.0.0')) { $problems += '1.2 vs 1.2.0.0 must match' }
+    if (-not (Test-ExecutableVersionMatch -AppVersion '1.2.0.0' -FileVersion '1.2')) { $problems += '1.2.0.0 vs 1.2 must match' }
+    if (-not (Test-ExecutableVersionMatch -AppVersion '1.2.0' -FileVersion '01.02.00.0')) { $problems += 'leading zeros must compare numerically' }
+    if (-not (Test-ExecutableVersionMatch -AppVersion '1.2.0' -FileVersion '1.2.0.00')) { $problems += 'trailing-zero segment must compare numerically' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'segment normalization (missing/extra/leading zeros) is numeric' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'EV5 fail closed: malformed, empty and over-long versions never match' {
+    $problems = @()
+    $badApp = @('', '   ', 'abc', '1.2.x', '1..0', '1.2.0.0.0', $null, 'v1.2.0')
+    foreach ($app in $badApp) {
+        # With a well-formed file version, a malformed APP version must not match...
+        $matchedWithGood = $false
+        try { $matchedWithGood = Test-ExecutableVersionMatch -AppVersion $app -FileVersion '1.2.0.0' } catch { $problems += "app '$app' threw instead of returning `$false" }
+        if ($matchedWithGood) { $problems += ("app '{0}' must fail closed" -f $app) }
+    }
+    $badFile = @('', '   ', 'abc', '1.2.x', '1..0', '1.2.0.0.0', $null, '1.2.0-beta')
+    foreach ($file in $badFile) {
+        $matchedWithGood = $false
+        try { $matchedWithGood = Test-ExecutableVersionMatch -AppVersion '1.2.0' -FileVersion $file } catch { $problems += "file '$file' threw instead of returning `$false" }
+        if ($matchedWithGood) { $problems += ("file '{0}' must fail closed" -f $file) }
+    }
+    if (Test-ExecutableVersionMatch -AppVersion '' -FileVersion '') { $problems += 'empty/empty must fail closed, not match' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'malformed/empty/>4-segment input fails closed on both sides' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'EV6 numeric-not-lexical: 1.10.0 vs 1.9.0 class boundaries behave numerically' {
+    $problems = @()
+    # Lexical comparison would call '1.2.10' < '1.2.9'; numeric must not. These are
+    # MATCH tests only where the segments are numerically equal.
+    if (-not (Test-ExecutableVersionMatch -AppVersion '1.2.10' -FileVersion '1.2.10.0')) { $problems += '1.2.10 vs 1.2.10.0 must match' }
+    if (Test-ExecutableVersionMatch -AppVersion '1.2.10' -FileVersion '1.2.9.0') { $problems += '1.2.10 vs 1.2.9.0 must not match' }
+    if (Test-ExecutableVersionMatch -AppVersion '1.2.0' -FileVersion '1.10.0.0') { $problems += '1.2.0 vs 1.10.0.0 must not match' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'segment comparison is numeric, not lexical' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'EV7 both exe-verifying tools use the shared helper (no StartsWith regression)' {
+    $problems = @()
+    foreach ($tool in @('Prepare-Release.ps1', 'Sign-PreparedRelease.ps1')) {
+        $text = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot $tool))
+        if ($text -match '\.StartsWith\(\s*\$targetVersion\s*\)') { $problems += ("$tool still uses StartsWith for the target version") }
+        if ($text -notmatch 'Test-ExecutableVersionMatch') { $problems += ("$tool does not call Test-ExecutableVersionMatch") }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'Prepare-Release and Sign-PreparedRelease both use the shared numeric comparison' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
 # ---------- staging tests (Stage-Release.ps1, fully mocked sftp, mocked production baseline) ----------------------------
 
 $stub = New-SftpStub
@@ -1169,6 +1289,93 @@ Invoke-Test 'S12 rehearsal after normal staging creates ONLY DEPLOY-DRYRUN' {
         if ($puts.Count -ne 1) { $problems += ("{0} put lines in rehearsal (expected exactly 1: the trigger)" -f $puts.Count) }
     } else { $problems += 'rehearsal log missing' }
     if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'DEPLOY-DRYRUN created; VALIDATE untouched; no DEPLOY; rehearsal uploaded only the trigger' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S13 partial rename failure is automatically restored to the verified pre-run state' {
+    $ctx = New-StagingTestContext 's13'
+    $staged = Get-StubStagedDir
+    New-Item -ItemType Directory -Path $staged -Force | Out-Null
+    # Pre-state: ONLY an old latest.json exists remotely (the exe final does not).
+    [System.IO.File]::WriteAllText((Join-Path $staged 'latest.json'), 'OLD-MANIFEST', (New-Object System.Text.UTF8Encoding($false)))
+    Set-StubEnv 'fail-rename-partial' $ctx.Remote '' 2
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0 (staging must fail)' }
+    if ($r.Output -notmatch 'remote rename failed') { $problems += 'missing failure phrase' }
+    if ($r.Output -notmatch 'automatic restoration COMPLETED') { $problems += 'missing restoration-completed report' }
+    # Pre-run state must be preserved EXACTLY: only the old latest.json remains.
+    $files = @(Get-ChildItem -LiteralPath $staged -File -ErrorAction SilentlyContinue)
+    if ($files.Count -ne 1 -or $files[0].Name -ne 'latest.json') {
+        $problems += ("remote finals after restore: {0}" -f (@($files | ForEach-Object { $_.Name }) -join ','))
+    }
+    if ((Test-Path -LiteralPath (Join-Path $staged 'latest.json'))) {
+        if ([System.IO.File]::ReadAllText((Join-Path $staged 'latest.json')) -ne 'OLD-MANIFEST') { $problems += 'restored latest.json content differs from the pre-run backup' }
+    }
+    foreach ($forbidden in @('ABDiskAnalyzer-1.2.0.exe', 'latest.json.sig', 'VALIDATE', 'DEPLOY', 'DEPLOY-DRYRUN')) {
+        if (Test-Path -LiteralPath (Join-Path $staged $forbidden)) { $problems += "unexpected remote file: $forbidden" }
+    }
+    $leftovers = @($files | Where-Object { $_.Name -match '\.upload-' })
+    if ($leftovers.Count -gt 0) { $problems += ("tmp leftovers: {0}" -f (@($leftovers | ForEach-Object { $_.Name }) -join ',')) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'partial rename failure auto-restored: pre-run state exact, no finals/trigger leaked' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S14 total rename failure with pre-existing finals restores byte-identical pre-state' {
+    $ctx = New-StagingTestContext 's14'
+    $staged = Get-StubStagedDir
+    New-Item -ItemType Directory -Path $staged -Force | Out-Null
+    $pre = [ordered]@{ 'ABDiskAnalyzer-1.2.0.exe' = 'OLD-EXE-CONTENT'; 'latest.json' = 'OLD-MANIFEST'; 'latest.json.sig' = 'OLD-SIG'; 'VALIDATE' = 'OLD-TRIGGER' }
+    foreach ($k in $pre.Keys) { [System.IO.File]::WriteAllText((Join-Path $staged $k), $pre[$k], (New-Object System.Text.UTF8Encoding($false))) }
+    Set-StubEnv 'fail-rename' $ctx.Remote ''
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0 (staging must fail)' }
+    if ($r.Output -notmatch 'remote rename failed') { $problems += 'missing failure phrase' }
+    if ($r.Output -notmatch 'automatic restoration COMPLETED') { $problems += 'missing restoration-completed report' }
+    foreach ($k in $pre.Keys) {
+        $p = Join-Path $staged $k
+        if (-not (Test-Path -LiteralPath $p)) { $problems += "pre-existing remote file lost: $k" }
+        elseif ([System.IO.File]::ReadAllText($p) -ne $pre[$k]) { $problems += "restored content differs: $k" }
+    }
+    $files = @(Get-ChildItem -LiteralPath $staged -File -ErrorAction SilentlyContinue)
+    if ($files.Count -ne 4) { $problems += ("remote file count {0} (expected 4: 3 finals + old trigger)" -f $files.Count) }
+    if (Test-Path -LiteralPath (Join-Path $staged 'DEPLOY')) { $problems += 'DEPLOY trigger exists (must never happen)' }
+    if (Test-Path -LiteralPath (Join-Path $staged 'DEPLOY-DRYRUN')) { $problems += 'DEPLOY-DRYRUN exists (must never happen after failed staging)' }
+    $leftovers = @($files | Where-Object { $_.Name -match '\.upload-' })
+    if ($leftovers.Count -gt 0) { $problems += ("tmp leftovers: {0}" -f (@($leftovers | ForEach-Object { $_.Name }) -join ',')) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'total rename failure auto-restored; pre-run remote state byte-identical; no trigger' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S15 unresolvable restoration reports the exact remaining remote state and recovery instructions' {
+    $ctx = New-StagingTestContext 's15'
+    $staged = Get-StubStagedDir
+    New-Item -ItemType Directory -Path $staged -Force | Out-Null
+    # Pre-state: an old exe final exists. The exe rename SUCCEEDS (overwriting it);
+    # the manifest/sig renames fail. The stub is then told to refuse puts to the exe
+    # FINAL leaf, so the automatic restoration put CANNOT complete.
+    [System.IO.File]::WriteAllText((Join-Path $staged 'ABDiskAnalyzer-1.2.0.exe'), 'OLD-EXE-CONTENT', (New-Object System.Text.UTF8Encoding($false)))
+    Set-StubEnv 'fail-rename-partial,fail-put-final' $ctx.Remote '' 2 'ABDiskAnalyzer-1.2.0.exe'
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0 (staging must fail)' }
+    if ($r.Output -notmatch 'remote rename failed') { $problems += 'missing failure phrase' }
+    if ($r.Output -notmatch 'could NOT be completed') { $problems += 'missing incomplete-restoration report' }
+    # The exact remaining state must be reported: the unresolved exe final is named.
+    if ($r.Output -notmatch 'UNRESOLVED:.*ABDiskAnalyzer-1\.2\.0\.exe') { $problems += 'unresolved exe not reported in the remaining-state list' }
+    # Recovery instructions must name the local backup directory.
+    if ($r.Output -notmatch 'abda-staging-backup-') { $problems += 'recovery instructions do not name the backup directory' }
+    # No trigger of any kind may exist after unsuccessful staging.
+    foreach ($forbidden in @('VALIDATE', 'DEPLOY', 'DEPLOY-DRYRUN', 'latest.json', 'latest.json.sig')) {
+        if (Test-Path -LiteralPath (Join-Path $staged $forbidden)) { $problems += "unexpected remote file: $forbidden" }
+    }
+    # The unexpected exe final remains (restoration could not revert it) - exactly one file.
+    $files = @(Get-ChildItem -LiteralPath $staged -File -ErrorAction SilentlyContinue)
+    if ($files.Count -ne 1 -or $files[0].Name -ne 'ABDiskAnalyzer-1.2.0.exe') {
+        $problems += ("remaining remote files: {0}" -f (@($files | ForEach-Object { $_.Name }) -join ','))
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'incomplete restoration reported with exact remaining state + backup recovery path; no trigger' } }
     return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
 }
 

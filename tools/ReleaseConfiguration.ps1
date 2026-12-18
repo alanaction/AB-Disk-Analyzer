@@ -133,6 +133,37 @@ function Test-ReleaseVersionFormat {
     return ($Version.Trim() -match '^\d+\.\d+\.\d+$')
 }
 
+function Test-ExecutableVersionMatch {
+    <#
+        Exact numeric match between a three-component application version (e.g. 1.2.0)
+        and a four-component Windows file version (e.g. 1.2.0.0). Both sides are
+        normalised to four numeric segments (missing trailing segments = 0) and compared
+        segment-wise as numbers - never by prefix or lexical matching, which would make
+        1.2.1 wrongly match 1.2.10.0 / 1.2.11.0. Malformed or empty input fails closed
+        ($false). This is the ONE shared comparison for exe file-version acceptance in
+        Prepare-Release.ps1 and Sign-PreparedRelease.ps1.
+    #>
+    param(
+        [AllowEmptyString()][string]$AppVersion,
+        [AllowEmptyString()][string]$FileVersion
+    )
+    try {
+        $app = ConvertTo-VersionSegments -Version $AppVersion
+        $file = ConvertTo-VersionSegments -Version $FileVersion
+    }
+    catch {
+        return $false
+    }
+    if ($null -eq $app -or $app.Count -lt 1 -or $app.Count -gt 4) { return $false }
+    if ($null -eq $file -or $file.Count -lt 1 -or $file.Count -gt 4) { return $false }
+    for ($i = 0; $i -lt 4; $i++) {
+        $x = if ($i -lt $app.Count) { $app[$i] } else { 0 }
+        $y = if ($i -lt $file.Count) { $file[$i] } else { 0 }
+        if ($x -ne $y) { return $false }
+    }
+    return $true
+}
+
 function Get-AuthenticatedProductionManifest {
     <#
         Downloads the production update manifest and detached signature over HTTPS and
