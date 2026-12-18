@@ -14,6 +14,14 @@
   modified, weakened or skipped — its deny-ACL premise is unchanged. T08 remains
   environment-sensitive: an elevated token can bypass a deny ACE, so the failure mode
   (if it ever recurs) is environmental, not a code regression.
+- **Result (2026-12-17, staging-hardening verification session): Passed: 48 — Failed: 1**
+  — the single failure is T08 ("ErrorCount >= 1 (was 0)"), observed consistently in two
+  consecutive runs. This session's token was verified ELEVATED (WindowsPrincipal
+  IsInRole(Administrator) = True; High Mandatory Level), matching the documented
+  environment-sensitive precondition under which T08's deny-ACL premise does not hold.
+  No application source file was modified in that task (git status showed only the
+  tools\ release-automation files), so the failure cannot originate from those changes;
+  T08 was not modified, weakened or skipped. Recorded honestly per the documentation duty.
 - **T45 correction (2026-12-17):** the user generated, cryptographically verified and
   installed the permanent production trust key (PUBLIC key only, `keyOrigin="prod"`,
   RSA-3072 — see `src\ABDiskAnalyzer\Resources\UpdateTrust\update-trust-key.xml`, header
@@ -69,7 +77,12 @@
   recovery): 52 tests — PASS 52 / FAIL 0 / UNKNOWN 0 / SKIPPED 0 — harness exit 0.**
   The production baseline was reachable and authenticated as 1.1.0 during the run; the
   deterministic tests use the offline file:/// mock baseline; no UNKNOWN rows were needed.
-- Coverage (52): V1–V10 semantic versioning (auto-patch floor, explicit target, downgrade
+- **Result (2026-12-17, SFTP staging-hardening verification — suite expanded to 63
+  tests with S16–S26 fail-closed listing / trigger preservation / recovery coverage):
+  63 tests — PASS 63 / FAIL 0 / UNKNOWN 0 / SKIPPED 0 — harness exit 0.** All staging
+  tests ran exclusively against the MOCKED sftp stub; no production connection, upload,
+  trigger or signing occurred.
+- Coverage (63): V1–V10 semantic versioning (auto-patch floor, explicit target, downgrade
   refusal, MAJOR gate, typed APPROVE confirmation, VerifyOnly no-op, published-version
   transition resetting stale classifications, newer-baseline refusal, offline
   classification recording), C1–C5 changelog management (pending section, duplicate/
@@ -93,8 +106,23 @@
   rename failure automatically restored to the verified pre-run state, S14 total rename
   failure restores byte-identical pre-state, S15 incomplete restoration reports the exact
   remaining remote state + recovery instructions — every rename failure still fails the
-  run, so no trigger is ever created after unsuccessful staging), G1–G2 honest status
-  reporting (PENDING never counted as success; tampered manifest FAIL with non-zero exit).
+  run, so no trigger is ever created after unsuccessful staging), S16–S26 fail-closed
+  listing / trigger preservation / recovery (S16 nonzero initial listing exit aborts
+  staging before any transfer; S17 listing timeout aborts with the remote state reported
+  UNKNOWN; S18 unexpected unparseable listing output fails closed — collision detection
+  can never be bypassed; S19 a genuinely empty remote staging directory is accepted and
+  normal staging succeeds; S20 a pre-existing VALIDATE trigger survives a partial rename
+  failure byte-identical, with zero trigger writes at the log level; S21 a pre-existing
+  DEPLOY-DRYRUN survives a total rename failure; S22 with VALIDATE + DEPLOY-DRYRUN +
+  latest.json pre-seeded, recovery never rewrites any trigger; S23 a failed recovery
+  listing reports "could NOT be completed" with the exact UNRESOLVED remote state —
+  never interpreted as proof of absence; S24 final hash-verification failure triggers
+  automatic restoration (COMPLETED) and leaves the remote staging area empty; S25
+  unrelated remote files (README + both triggers) are preserved byte-identical with no
+  .upload temp leftovers and exactly the 3 expected finals; S26 log-level guard — after
+  an unsuccessful staging run, no put/rename/rm of any trigger name occurred), G1–G2
+  honest status reporting (PENDING never counted as success; tampered manifest FAIL with
+  non-zero exit).
   All tests run against fixture repos and a MOCKED sftp stub; no production signing, no
   uploads, no triggers on any real server.
 - Bugs found and fixed by the harness during development (all now covered by passing

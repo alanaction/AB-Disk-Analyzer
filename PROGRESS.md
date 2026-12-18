@@ -63,6 +63,34 @@ failure did not reproduce; the test was not modified); production baseline authe
 1.1.0; pending version remains 1.2.0; embedded trust key origin=prod with fingerprint
 ffa87ea1…c40e6 unchanged; no candidate prepared, nothing signed, staged or published.
 
+**SFTP staging hardening before the first official deployment (2026-12-17, COMPLETE).**
+Two confirmed defects in Stage-Release.ps1 were corrected against the human-signed,
+immutable v1.2.0 candidate (E:\ABServers\Deployment\DiskAnalyzer\1.2.0\ — untouched).
+(1) Trigger execution during recovery: the collision backup previously included any
+pre-existing VALIDATE trigger in the restored set, so a rename-failure recovery could
+put-overwrite and effectively re-authorize server-side validation. Trigger files
+(VALIDATE / DEPLOY-DRYRUN / DEPLOY) are now excluded from backup, restoration and
+removal at both the caller and the Restore-RemoteFinalsFromBackup loop ($triggerNames
+guard); only release artifacts participate in rollback; recovery never writes any
+trigger; the VALIDATE trigger is still requested only after all artifacts transferred
+AND independently verified. (2) Fail-closed remote listing: the initial remote directory
+listing now aborts staging immediately on a nonzero exit, a timeout or any
+unexpected/unparseable output — an unknown listing is never treated as "empty"; only a
+genuinely empty directory (listing succeeds, zero entries) is accepted as empty, so
+collision detection can no longer be bypassed. Step-5 final-verification failures now
+also route through the shared Invoke-StagingFailureRecovery before the run fails.
+Behavior change (documented limitation): a missing/unlistable remote staging directory
+now BLOCKS staging until it is provisioned. Verification: harness expanded 52 → 63
+tests (S16–S26: fail-closed listing abort/timeout/junk-output, genuinely-empty success,
+trigger preservation under partial/total rename failure, failed recovery listing,
+failed final hash verification, unrelated-file preservation, log-level trigger guard) —
+63/63 PASS, mocked sftp only; no production connection, upload, trigger or signing.
+Application suite in this session: 48 passed / 1 failed — the single failure is the
+documented environment-sensitive T08 (this session's token verified elevated / High
+Mandatory Level; no application source modified, so unrelated to these tooling changes;
+the test was not weakened). Nothing staged, signed, published, merged or tagged; pending
+version remains 1.2.0.
+
 **v1.2.0 in progress: application update system (user authorization 2026-12-16 — an
 intentional, spec-amending change to the original "no auto-update" rule).** Implemented:
 Services/Updates engine (UpdateService, UpdateManifest, UpdateVerificationService,

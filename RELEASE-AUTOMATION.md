@@ -18,7 +18,7 @@ fail closed, and never store credentials.
 | `Sign-PreparedRelease.ps1` | **HUMAN-OPERATOR ONLY.** Interactive masked-password signing of a prepared candidate with the production private key. Refuses non-interactive sessions; requires typed `SIGN` confirmation | NEVER by automation |
 | `Stage-Release.ps1` | uploads the signed trio (exe, latest.json, latest.json.sig) to `/staging/disk-analyzer/` over SFTP (OpenSSH, host-key verification intact). Every run: remote pre-inspection of collisions (existing remote finals are backed down to a local backup directory first — backup failure is a hard refusal), upload under unique temporary names, remote size verification AND download-back SHA-256 verification of every temp upload (mismatch = cleanup + refusal), OpenSSH no-clobber rename to finals, finals re-verified by size and download-back hash, trigger content verified by download-back before the run is reported successful. `-Rehearse` uploads NOTHING except the DEPLOY-DRYRUN trigger and refuses unless the artifacts are already staged (verified by download-back hash); never creates VALIDATE or DEPLOY without explicit human action | staging transfer only; the server-side validation outcome stays PENDING |
 | `Get-ReleaseStatus.ps1` | read-only status report (PASS/FAIL/WARNING/PENDING/NOT APPLICABLE/UNKNOWN); never reports unknown as success; exit 1 iff any FAIL row | yes, on request |
-| `Test-ReleaseAutomation.ps1` | §16 self-test harness: 52 tests (V1–V10, C1–C5, P1–P6, SG1–SG7, EV1–EV7, S1–S15, G1–G2) using fixture repos, disposable in-memory signing keys and a MOCKED sftp stub; production baseline probed read-only over HTTPS or via an offline file:/// mock baseline | yes, on request |
+| `Test-ReleaseAutomation.ps1` | §16 self-test harness: 63 tests (V1–V10, C1–C5, P1–P6, SG1–SG7, EV1–EV7, S1–S26, G1–G2) using fixture repos, disposable in-memory signing keys and a MOCKED sftp stub; production baseline probed read-only over HTTPS or via an offline file:/// mock baseline | yes, on request |
 | `Test-UpdateManifest.ps1` | verifies a manifest+signature pair against a trust key (one implementation of the crypto contract) | yes |
 | `Test-EndToEndUpdate.ps1` | isolated end-to-end update suite with disposable keys (99.0.0 → 99.0.1) | yes, on request |
 | `Push-ClaudeChanges.ps1` | Stop-hook: pushes ONLY `development` when unpushed commits exist, after verifying remote URL + PRIVATE visibility (fail closed) | via Claude Code Stop hook |
@@ -104,7 +104,7 @@ above. Refusals are reported honestly, never worked around.
 
 ## 5. Self-test harness (§16)
 
-`Test-ReleaseAutomation.ps1` runs 52 tests, all against FIXTURES — never production:
+`Test-ReleaseAutomation.ps1` runs 63 tests, all against FIXTURES — never production:
 
 - **V1–V10** versioning: V1 auto-patch floor retains the pending version; V2 explicit
   target applied consistently (csproj/manifest/pending); V3 downgrade refused; V4 MAJOR
@@ -138,7 +138,7 @@ above. Refusals are reported honestly, never worked around.
   malformed/empty/over-long input fails closed on both sides; EV6 numeric, not lexical
   (1.2.10 does not match 1.2.9.0); EV7 source guard — Prepare-Release.ps1 and
   Sign-PreparedRelease.ps1 both use the shared helper (no StartsWith regression).
-- **S1–S15** staging (mocked sftp): S1 unsigned candidate refused before any transfer;
+- **S1–S26** staging (mocked sftp): S1 unsigned candidate refused before any transfer;
   S2 a candidate signed with a DIFFERENT key refused before any upload; S3 rehearsal
   against an EMPTY remote is refused (never uploads artifacts); S4 failed upload
   (fail-put) creates no finals and no trigger; S5 `-WhatIf` passes preflight and performs
@@ -154,7 +154,18 @@ above. Refusals are reported honestly, never worked around.
   their absence confirmed via a directory listing); an incomplete restoration reports
   the EXACT remaining remote state plus recovery instructions; every rename failure
   still fails the run, so no VALIDATE/DEPLOY-DRYRUN trigger is ever created after
-  unsuccessful staging.
+  unsuccessful staging. S16–S26 fail-closed listing / trigger preservation / recovery:
+  S16 a nonzero initial listing exit aborts staging before any transfer; S17 a listing
+  timeout aborts with the remote state reported UNKNOWN; S18 unexpected unparseable
+  listing output fails closed (collision detection can never be bypassed); S19 a genuinely
+  empty remote staging directory is accepted and normal staging succeeds; S20–S22 trigger
+  preservation — a pre-existing VALIDATE (S20) / DEPLOY-DRYRUN (S21) survives a failed
+  rename byte-identical, and recovery NEVER rewrites any trigger (S22, log-verified with
+  both triggers pre-seeded); S23 a failed recovery listing reports "could NOT be
+  completed" with the exact UNRESOLVED remote state; S24 a failed final hash verification
+  triggers automatic restoration and leaves the remote staging area empty; S25 unrelated
+  remote files are preserved byte-identical (no .upload leftovers, exactly the 3 finals);
+  S26 log-level guard — after an unsuccessful run, no put/rename/rm of any trigger name.
 - **G1–G2** status: missing candidate reported PENDING (not success); tampered manifest
   reported FAIL with non-zero exit.
 

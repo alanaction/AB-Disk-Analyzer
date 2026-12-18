@@ -130,8 +130,9 @@ map, VERSIONING.md for the versioning policy, DEPLOYMENT.md for the production t
   staged; it hard-refuses to create VALIDATE or DEPLOY without explicit human invocation).
   SFTP success proves transfer only — never claim server validation succeeded.
 - Status: tools\Get-ReleaseStatus.ps1 — report rows verbatim; unknown is never success.
-- Self-test: tools\Test-ReleaseAutomation.ps1 (52 tests — V1–V10, C1–C5, P1–P6, SG1–SG7,
-  EV1–EV7 executable-version comparison, S1–S15 staging incl. failure-recovery, G1–G2;
+- Self-test: tools\Test-ReleaseAutomation.ps1 (63 tests — V1–V10, C1–C5, P1–P6, SG1–SG7,
+  EV1–EV7 executable-version comparison, S1–S26 staging incl. failure-recovery,
+  fail-closed listing and trigger preservation, G1–G2;
   fixture repos + disposable in-memory signing keys + mocked sftp + offline
   file:/// mock production baseline). Run it after any change to the release tooling;
   record real results in TEST-RESULTS.md.

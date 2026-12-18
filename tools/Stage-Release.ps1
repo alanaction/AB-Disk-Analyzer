@@ -28,6 +28,13 @@
         the signature verifies against the production public trust key;
       * refuses to stage a version that is not strictly newer than the authenticated
         production baseline;
+      * the initial remote directory listing is fail-closed: a failed, timed-out or
+        unparseable listing ABORTS staging before ANY transfer - remote state that is
+        UNKNOWN is never treated as "empty", and a genuinely empty directory (listing
+        succeeds, zero entries) is the only empty state accepted;
+      * trigger files (VALIDATE / DEPLOY-DRYRUN) NEVER participate in artifact backup
+        or failure recovery: an unsuccessful staging operation cannot rewrite, remove
+        or re-activate an existing trigger; recovery restores RELEASE ARTIFACTS only;
       * remote rename semantics are NEVER assumed: existing remote finals are handled
         explicitly (listed, backed down to a local backup directory before being
         replaced, and re-verified after replacement);
@@ -75,6 +82,12 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'ReleaseConfiguration.ps1')
 
 $toolName = 'stage-release'
+
+# Trigger files must NEVER participate in artifact backup or failure recovery: restoring
+# an existing VALIDATE via an SFTP put could unintentionally re-activate the server-side
+# systemd validation service during an unsuccessful staging operation. DEPLOY must never
+# be created by this tool under any circumstances.
+$triggerNames = @($ReleaseConfig.ValidateTriggerFile, $ReleaseConfig.RehearseTriggerFile, 'DEPLOY') | Select-Object -Unique
 
 function Fail-Stage([string]$Message) {
     Write-Host "[FAIL] $Message" -ForegroundColor Red
@@ -197,10 +210,17 @@ function Get-RemoteChildNames([string]$RemoteDirPath) {
     $dir = $RemoteDirPath.TrimEnd('/')
     $res = Invoke-SftpBatchCapture -Lines @('ls -l "{0}"' -f $dir) -What ('listing ' + $dir)
     if ($res.Exit -ne 0) { return $null }
+    # FAIL CLOSED: an exit-0 listing whose output contains an unparseable, non-empty
+    # line is not a trustworthy enumeration - remote state is UNKNOWN. Only a fully
+    # parseable listing (including a listing with zero entries = genuinely empty) is
+    # accepted; anything else returns $null so callers can never treat unknown as "absent".
     $names = @()
     foreach ($line in $res.Output) {
-        $tokens = @($line.ToString() -split '\s+' | Where-Object { $_ -ne '' })
+        $text = $line.ToString()
+        if ($text.Trim() -eq '') { continue }
+        $tokens = @($text -split '\s+' | Where-Object { $_ -ne '' })
         if ($tokens.Count -ge 8 -and $tokens[0] -match '^[d-]') { $names += $tokens[$tokens.Count - 1] }
+        else { return $null }
     }
     return ,$names
 }
@@ -215,6 +235,9 @@ function Restore-RemoteFinalsFromBackup {
           * RemoveNames: every remote FINAL that did NOT exist before this run
             (created by a partially successful rename) is removed; its absence is
             then CONFIRMED by listing the staging directory.
+        Trigger files (VALIDATE / DEPLOY-DRYRUN / DEPLOY) are NEVER restored and
+        NEVER removed by this function, even if a caller passes their names: an
+        unsuccessful staging operation must not rewrite or re-activate a trigger.
         Returns [pscustomobject]@{ Restored; Removed; Unresolved } - name arrays.
         A name lands in Unresolved when it could not be provably restored or
         removed; callers MUST report Unresolved as the exact remaining state.
@@ -230,6 +253,7 @@ function Restore-RemoteFinalsFromBackup {
     $unresolved = @()
 
     foreach ($name in @($RestoreNames)) {
+        if ($triggerNames -contains $name) { continue }
         $backupPath = Join-Path $BackupDir $name
         $verified = $false
         if (Test-Path -LiteralPath $backupPath -PathType Leaf) {
@@ -247,7 +271,9 @@ function Restore-RemoteFinalsFromBackup {
 
     # Best effort removal of unexpected finals. The rm exit code is deliberately NOT
     # trusted (an already-absent file makes sftp report failure); absence is confirmed
-    # by the directory listing below.
+    # by the directory listing below. Trigger names are filtered out: recovery must
+    # never remove an existing trigger.
+    $RemoveNames = @($RemoveNames | Where-Object { $triggerNames -notcontains $_ })
     foreach ($name in @($RemoveNames)) {
         $null = Invoke-SftpBatch -Lines @('rm "{0}"' -f ($RemoteDir + $name)) -What ('restore: remove unexpected ' + $name)
     }
@@ -258,6 +284,41 @@ function Restore-RemoteFinalsFromBackup {
     }
 
     return [pscustomobject]@{ Restored = $restored; Removed = $removed; Unresolved = $unresolved }
+}
+
+function Invoke-StagingFailureRecovery {
+    <#
+        Best-effort AUTOMATIC restoration of the remote staging directory after an
+        unsuccessful staging step (failed rename batch, failed final listing or failed
+        final hash verification), followed by an unconditional Fail-Stage: an
+        unsuccessful staging operation NEVER initiates validation - no VALIDATE trigger
+        is created and no rehearsal may follow. Trigger files never participate in the
+        restoration (see $triggerNames); only RELEASE ARTIFACTS are restored/removed.
+        Callers pass a $Headline describing the failure; the exact remaining remote
+        state (Unresolved) is always reported verbatim.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Headline)
+
+    # Finals that did NOT exist before this run (created by this run's renames).
+    $unexpectedFinals = @($finalNames | Where-Object { $existingRemote -notcontains $_ })
+    $restore = $null
+    try {
+        $restore = Restore-RemoteFinalsFromBackup -RemoteDir $remoteDir -BackupDir $backupDir -RestoreNames $backupMade -RemoveNames $unexpectedFinals
+    }
+    catch { $restore = $null }
+    $backupNote = if ($backupMade.Count -gt 0) {
+        "The pre-run content of the replaced remote file(s) [{0}] is preserved in the local backup {1}." -f ($backupMade -join ', '), $backupDir
+    } else {
+        'No pre-run remote finals were replaced, so no content backup exists.'
+    }
+    $joinList = { param($arr) if (@($arr).Count -gt 0) { (@($arr) -join ', ') } else { 'none' } }
+    if ($null -eq $restore) {
+        Fail-Stage ("{0}; automatic restoration could NOT be performed. Inspect {1} before retrying. {2} Do NOT create VALIDATE or DEPLOY-DRYRUN." -f $Headline, $remoteDir, $backupNote)
+    }
+    if (@($restore.Unresolved).Count -gt 0) {
+        Fail-Stage ("{0}; automatic restoration could NOT be completed. EXACT remaining remote state in {1} - UNRESOLVED: {2}; restored+verified: {3}; removed+confirmed absent: {4}. Recovery: {5} Do NOT create VALIDATE or DEPLOY-DRYRUN; resolve the unresolved file(s) and re-run Stage-Release.ps1." -f $Headline, $remoteDir, (& $joinList $restore.Unresolved), (& $joinList $restore.Restored), (& $joinList $restore.Removed), $backupNote)
+    }
+    Fail-Stage ("{0}; automatic restoration COMPLETED - remote staging is back to its verified pre-run state (restored: {1}; removed: {2}). Inspect {3} before retrying. No VALIDATE trigger was created." -f $Headline, (& $joinList $restore.Restored), (& $joinList $restore.Removed), $remoteDir)
 }
 
 function Get-SftpLsSizes([string[]]$RemotePaths) {
@@ -320,13 +381,23 @@ try {
     $lsDirExit = $LASTEXITCODE
 }
 finally { try { Remove-Item -LiteralPath $lsBatch -Force } catch { } }
+# FAIL CLOSED on the initial listing: a failed/timed-out listing (nonzero exit) or a
+# listing containing unparseable output ABORTS staging BEFORE any transfer. Remote
+# state that is UNKNOWN is never treated as "empty"; only a successful listing with
+# zero parseable entries (a genuinely empty directory) is accepted as empty.
 $existingRemote = @()
-if ($lsDirExit -eq 0 -and $remoteListing) {
-    foreach ($line in $remoteListing) {
-        $tokens = @($line.ToString() -split '\s+' | Where-Object { $_ -ne '' })
-        if ($tokens.Count -ge 8 -and $tokens[0] -match '^[d-]') {
-            $existingRemote += $tokens[$tokens.Count - 1]
-        }
+if ($lsDirExit -ne 0) {
+    Fail-Stage ("initial remote directory listing of {0} failed (exit {1}); remote state is UNKNOWN - staging is BLOCKED. An unknown listing is never treated as 'empty'; no upload, rename, removal, restoration or trigger operation was performed." -f $remoteDir, $lsDirExit)
+}
+foreach ($line in $remoteListing) {
+    $text = $line.ToString()
+    if ($text.Trim() -eq '') { continue }
+    $tokens = @($text -split '\s+' | Where-Object { $_ -ne '' })
+    if ($tokens.Count -ge 8 -and $tokens[0] -match '^[d-]') {
+        $existingRemote += $tokens[$tokens.Count - 1]
+    }
+    else {
+        Fail-Stage ("initial remote directory listing of {0} produced an unexpected, unparseable line ('{1}'); remote state cannot be established reliably - staging is BLOCKED. No upload, rename, removal, restoration or trigger operation was performed." -f $remoteDir, $text)
     }
 }
 $colliding = @($finalNames | Where-Object { $existingRemote -contains $_ })
@@ -338,13 +409,16 @@ else {
     Write-Host 'No remote collisions.' -ForegroundColor Green
 }
 
-# Local backup of every existing remote final that will be replaced: protects
-# previously staged valid artifacts against a failed transfer.
+# Local backup of every existing remote FINAL that will be replaced: protects
+# previously staged valid artifacts against a failed transfer. Trigger files are
+# deliberately NOT backed up: they must never enter the backup collection that
+# failure recovery passes to Restore-RemoteFinalsFromBackup (a restored VALIDATE
+# could unintentionally re-activate the server-side validation service).
 $backupDir = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-staging-backup-' + [Guid]::NewGuid().ToString('N'))
 $backupMade = @()
 if (-not $Rehearse -and $colliding.Count -gt 0) {
     New-Item -ItemType Directory -Path $backupDir | Out-Null
-    foreach ($name in ($finalNames + @($triggerName))) {
+    foreach ($name in $finalNames) {
         if ($existingRemote -notcontains $name) { continue }
         $localBackup = Join-Path $backupDir $name
         $sha = Get-SftpDownloaded -RemotePath ($remoteDir + $name) -LocalDest $localBackup
@@ -511,31 +585,15 @@ if ($code -ne 0) {
     # consumed. Attempt best-effort AUTOMATIC restoration from the verified pre-run
     # backup, then report the exact remaining remote state. Staging ALWAYS fails here:
     # no VALIDATE trigger is created and no rehearsal may follow an unsuccessful
-    # staging operation.
-    $unexpectedFinals = @($finalNames | Where-Object { $existingRemote -notcontains $_ })
-    $restore = $null
-    try {
-        $restore = Restore-RemoteFinalsFromBackup -RemoteDir $remoteDir -BackupDir $backupDir -RestoreNames $backupMade -RemoveNames $unexpectedFinals
-    }
-    catch { $restore = $null }
-    $backupNote = if ($backupMade.Count -gt 0) {
-        "The pre-run content of the replaced remote file(s) [{0}] is preserved in the local backup {1}." -f ($backupMade -join ', '), $backupDir
-    } else {
-        'No pre-run remote finals were replaced, so no content backup exists.'
-    }
-    $joinList = { param($arr) if (@($arr).Count -gt 0) { (@($arr) -join ', ') } else { 'none' } }
-    if ($null -eq $restore) {
-        Fail-Stage ("remote rename failed (exit {0}); this run's temporary uploads were removed; automatic restoration could NOT be performed. Inspect {1} before retrying. {2} Do NOT create VALIDATE or DEPLOY-DRYRUN." -f $code, $remoteDir, $backupNote)
-    }
-    if (@($restore.Unresolved).Count -gt 0) {
-        Fail-Stage ("remote rename failed (exit {0}); this run's temporary uploads were removed; automatic restoration could NOT be completed. EXACT remaining remote state in {1} - UNRESOLVED: {2}; restored+verified: {3}; removed+confirmed absent: {4}. Recovery: {5} Do NOT create VALIDATE or DEPLOY-DRYRUN; resolve the unresolved file(s) and re-run Stage-Release.ps1." -f $code, $remoteDir, (& $joinList $restore.Unresolved), (& $joinList $restore.Restored), (& $joinList $restore.Removed), $backupNote)
-    }
-    Fail-Stage ("remote rename failed (exit {0}); this run's temporary uploads were removed; automatic restoration COMPLETED - remote staging is back to its verified pre-run state (restored: {1}; removed: {2}). Inspect {3} before retrying. No VALIDATE trigger was created." -f $code, (& $joinList $restore.Restored), (& $joinList $restore.Removed), $remoteDir)
+    # staging operation. Trigger files are never restored/removed during recovery.
+    Invoke-StagingFailureRecovery -Headline ("remote rename failed (exit {0}); this run's temporary uploads were removed" -f $code)
 }
 
-# Step 5: confirm finals are in place BY SIZE, then by download-back hash.
+# Step 5: confirm finals are in place BY SIZE, then by download-back hash. Any failure
+# here initiates the same automatic recovery BEFORE any validation trigger: the trigger
+# is created only after all three finals are verified in place by hash.
 $finalSizes = Get-SftpLsSizes -RemotePaths @($artifacts | ForEach-Object { $_.Remote })
-if ($null -eq $finalSizes) { Fail-Stage "final listing failed; the VALIDATE trigger was NOT created." }
+if ($null -eq $finalSizes) { Invoke-StagingFailureRecovery -Headline 'final artifact listing failed (remote state is UNKNOWN; finals could not be confirmed)' }
 $finalsOk = $true
 foreach ($a in $artifacts) {
     $remoteSize = $finalSizes[$a.Remote]
@@ -561,7 +619,7 @@ try {
     }
 }
 finally { try { Remove-Item -LiteralPath $finalVerifyDir -Recurse -Force -ErrorAction SilentlyContinue } catch { } }
-if (-not $finalsOk) { Fail-Stage 'final artifact hash verification failed; the VALIDATE trigger was NOT created.' }
+if (-not $finalsOk) { Invoke-StagingFailureRecovery -Headline 'final artifact hash verification failed (one or more finals could not be confirmed by download-back hash)' }
 Write-Host 'Final artifact verification (size + download-back hash): PASS' -ForegroundColor Green
 
 # Step 6: create the VALIDATE trigger ONLY after all finals are verified by hash.

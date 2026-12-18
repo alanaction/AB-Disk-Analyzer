@@ -356,13 +356,21 @@ function New-SignedCandidateFixture([string]$Root, [string]$Version, $SigningFix
 
 # Mocked sftp: a local stub implementing put/rename/get/rm/ls -l against per-test
 # isolated directory trees. Modes (comma-separated to combine): normal | fail-put |
-# truncate-put | corrupt-put | fail-rename | fail-rename-partial | fail-put-final.
+# truncate-put | corrupt-put | fail-rename | fail-rename-partial | fail-put-final |
+# fail-ls-dir | timeout-ls-dir | junk-ls-dir | corrupt-final.
 # fail-rename-partial fails the Nth-and-later rename of each batch (N from
 # STUB_SFTP_FAIL_RENAME_AT; unset/invalid fails ALL renames - fail closed).
 # fail-put-final fails every put whose REMOTE target leaf is listed in
-# STUB_SFTP_FAIL_PUT_FINAL_LEAF (comma-separated leaf names). Normal-mode rename is
-# POSIX-overwrite (copy + delete) so repeated staging works. Every batch line is
-# appended to the log for ordering assertions.
+# STUB_SFTP_FAIL_PUT_FINAL_LEAF (comma-separated leaf names).
+# Directory-LISTING failure-injection modes (they affect only CONTAINER-target ls):
+# fail-ls-dir fails every container listing (exit 1); timeout-ls-dir sleeps then
+# fails every container listing; junk-ls-dir prints an unparseable line but exits 0
+# (the CALLER must fail closed); STUB_SFTP_FAIL_LS_AT=N fails the Nth-and-later
+# container listing (counter persisted in a file across stub invocations).
+# corrupt-final flips the last byte of every rename OUTPUT (sizes unchanged), so the
+# final download-back hash verification fails while size verification passes.
+# Normal-mode rename is POSIX-overwrite (copy + delete) so repeated staging works.
+# Every batch line is appended to the log for ordering assertions.
 function New-SftpStub {
     $stubDir = Join-Path $fixtureRoot 'stub'
     New-Item -ItemType Directory -Path $stubDir -Force | Out-Null
@@ -382,6 +390,9 @@ $failFinalLeaves = @()
 if ($env:STUB_SFTP_FAIL_PUT_FINAL_LEAF) {
     $failFinalLeaves = @(($env:STUB_SFTP_FAIL_PUT_FINAL_LEAF -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 }
+$failLsAt = 0
+if ($env:STUB_SFTP_FAIL_LS_AT) { [void][int]::TryParse($env:STUB_SFTP_FAIL_LS_AT, [ref]$failLsAt) }
+$lsCounterFile = $env:STUB_SFTP_LS_COUNTER
 $renameSeen = 0
 function Map-Remote([string]$remote) {
     $rel = $remote.TrimStart('/') -replace '/', '\'
@@ -429,6 +440,10 @@ foreach ($line in $lines) {
         if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
         Copy-Item -LiteralPath $old -Destination $new -Force
         Remove-Item -LiteralPath $old -Force
+        if ($modes -contains 'corrupt-final') {
+            $nb = [System.IO.File]::ReadAllBytes($new)
+            if ($nb.Length -gt 0) { $nb[$nb.Length - 1] = ($nb[$nb.Length - 1] -bxor 0xFF); [System.IO.File]::WriteAllBytes($new, $nb) }
+        }
     }
     elseif ($line -match '^get\s+"([^"]+)"\s+"([^"]+)"$') {
         $src = Map-Remote $Matches[1]; $dst = $Matches[2]
@@ -449,9 +464,33 @@ foreach ($line in $lines) {
             Write-Output ('-rw-r--r-- 1 stub stub ' + $fi.Length + ' Dec 17 00:00 ' + $fi.Name)
         }
         elseif (Test-Path -LiteralPath $p -PathType Container) {
-            foreach ($child in @(Get-ChildItem -LiteralPath $p -Force)) {
-                if ($child.PSIsContainer) { Write-Output ('drwxr-xr-x 1 stub stub 0 Dec 17 00:00 ' + $child.Name) }
-                else { Write-Output ('-rw-r--r-- 1 stub stub ' + $child.Length + ' Dec 17 00:00 ' + $child.Name) }
+            # Directory-listing failure-injection modes (container targets only;
+            # file-target ls above is never affected by these modes).
+            $blockLs = $false
+            if (($modes -contains 'fail-ls-dir') -or ($modes -contains 'timeout-ls-dir')) { $blockLs = $true }
+            if (-not $blockLs -and $failLsAt -ge 1) {
+                $count = 0
+                if ($lsCounterFile -and (Test-Path -LiteralPath $lsCounterFile -PathType Leaf)) {
+                    $txt = ([System.IO.File]::ReadAllText($lsCounterFile)).Trim()
+                    [void][int]::TryParse($txt, [ref]$count)
+                }
+                $count++
+                if ($lsCounterFile) { [System.IO.File]::WriteAllText($lsCounterFile, [string]$count) }
+                if ($count -ge $failLsAt) { $blockLs = $true }
+            }
+            if ($blockLs) {
+                if ($modes -contains 'timeout-ls-dir') { Start-Sleep -Milliseconds 300 }
+                $fail = 1
+            }
+            elseif ($modes -contains 'junk-ls-dir') {
+                # Exit stays 0: unparseable output must fail CLOSED in the caller.
+                Write-Output 'LS-OUTPUT-CORRUPTED-DO-NOT-TRUST'
+            }
+            else {
+                foreach ($child in @(Get-ChildItem -LiteralPath $p -Force)) {
+                    if ($child.PSIsContainer) { Write-Output ('drwxr-xr-x 1 stub stub 0 Dec 17 00:00 ' + $child.Name) }
+                    else { Write-Output ('-rw-r--r-- 1 stub stub ' + $child.Length + ' Dec 17 00:00 ' + $child.Name) }
+                }
             }
         }
         else { $fail = 1 }
@@ -467,7 +506,7 @@ exit $fail
     return [pscustomobject]@{ StubPath = $stubPath; RemoteRoot = $remoteRoot }
 }
 
-function Set-StubEnv([string]$Mode, [string]$Root, [string]$Log, [int]$FailRenameAt = 0, [string]$FailPutFinalLeaves = '') {
+function Set-StubEnv([string]$Mode, [string]$Root, [string]$Log, [int]$FailRenameAt = 0, [string]$FailPutFinalLeaves = '', [int]$FailLsAt = 0) {
     if ($Root) {
         if (-not (Test-Path -LiteralPath $Root)) { New-Item -ItemType Directory -Path $Root -Force | Out-Null }
         $env:STUB_SFTP_ROOT = $Root
@@ -478,6 +517,20 @@ function Set-StubEnv([string]$Mode, [string]$Root, [string]$Log, [int]$FailRenam
     # in the process, so tests MUST reset them via Set-StubEnv in a finally block.
     $env:STUB_SFTP_FAIL_RENAME_AT = if ($FailRenameAt -ge 1) { [string]$FailRenameAt } else { '' }
     $env:STUB_SFTP_FAIL_PUT_FINAL_LEAF = $FailPutFinalLeaves
+    # Container-listing failure knob: FailLsAt >= 1 makes the Nth-and-later container
+    # listing fail. The counter is persisted in a per-process file so it survives across
+    # separate stub invocations; it is reset here whenever the knob is (re)set.
+    $counterFile = Join-Path $fixtureRoot 'stub-ls-counter.txt'
+    if ($FailLsAt -ge 1) {
+        $env:STUB_SFTP_FAIL_LS_AT = [string]$FailLsAt
+        $env:STUB_SFTP_LS_COUNTER = $counterFile
+        [System.IO.File]::WriteAllText($counterFile, '0')
+    }
+    else {
+        $env:STUB_SFTP_FAIL_LS_AT = ''
+        $env:STUB_SFTP_LS_COUNTER = ''
+        try { Remove-Item -LiteralPath $counterFile -Force -ErrorAction SilentlyContinue } catch { }
+    }
 }
 
 function Get-StubStagedDir {
@@ -1093,6 +1146,11 @@ function New-StagingTestContext([string]$Name, [string]$BaselineVersion = '1.1.0
     $baseline = New-MockProductionBaseline $Name $signing $BaselineVersion
     $remote = Join-Path $fixtureRoot ($Name + '-remote')
     Set-StubEnv 'normal' $remote ''
+    # The initial remote listing is fail-closed: staging aborts when the remote staging
+    # directory cannot be listed, so a MISSING remote directory now blocks staging (by
+    # design). Tests therefore provision the directory up front, as a real deployment
+    # would have it provisioned.
+    New-Item -ItemType Directory -Path (Get-StubStagedDir) -Force | Out-Null
     $common = @('-Version', '1.2.0', '-Workspace', $ws, '-PendingStatePath', (Join-Path $fx 'tools\pending-release.json'),
         '-ProjectRoot', $fx, '-SftpPath', $stub.StubPath, '-TrustKeyPath', $signing.TrustKeyPath,
         '-ProductionManifestUrl', $baseline.ManifestUrl, '-ProductionSignatureUrl', $baseline.SignatureUrl)
@@ -1223,10 +1281,18 @@ Invoke-Test 'S7 pre-existing remote collision is backed up locally before replac
     else {
         $bd = $newBackups[0].FullName
         if (-not ((Test-Path -LiteralPath (Join-Path $bd 'ABDiskAnalyzer-1.2.0.exe')) -and ([System.IO.File]::ReadAllText((Join-Path $bd 'ABDiskAnalyzer-1.2.0.exe')) -eq 'OLD-EXE-CONTENT'))) { $problems += 'backup exe content wrong' }
-        if (-not ((Test-Path -LiteralPath (Join-Path $bd 'VALIDATE')) -and ([System.IO.File]::ReadAllText((Join-Path $bd 'VALIDATE')) -eq 'OLD-TRIGGER'))) { $problems += 'backup trigger content wrong' }
+        # Trigger files must NEVER enter the backup collection: restoring a trigger via
+        # failure recovery could unintentionally re-activate server validation.
+        foreach ($trigger in @('VALIDATE', 'DEPLOY-DRYRUN', 'DEPLOY')) {
+            if (Test-Path -LiteralPath (Join-Path $bd $trigger)) { $problems += "backup dir must never contain trigger file: $trigger" }
+        }
         if ((Get-Sha256Hex (Join-Path $staged 'ABDiskAnalyzer-1.2.0.exe')) -eq (Get-Sha256Hex (Join-Path $bd 'ABDiskAnalyzer-1.2.0.exe'))) { $problems += 'final not replaced' }
     }
-    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'old remote content protected in the local backup; finals replaced with the new candidate' } }
+    # Successful staging intentionally REPLACES the trigger with the new authorization
+    # trigger; what must never happen is the OLD trigger being backed up/re-restored.
+    if (-not (Test-Path -LiteralPath (Join-Path $staged 'VALIDATE'))) { $problems += 'VALIDATE trigger missing after successful staging' }
+    elseif ([System.IO.File]::ReadAllText((Join-Path $staged 'VALIDATE')) -eq 'OLD-TRIGGER') { $problems += 'old trigger content survived (trigger not re-authorized)' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'old remote finals protected in the local backup (NO trigger backed up); finals replaced; trigger re-authorized' } }
     return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
 }
 
@@ -1376,6 +1442,235 @@ Invoke-Test 'S15 unresolvable restoration reports the exact remaining remote sta
         $problems += ("remaining remote files: {0}" -f (@($files | ForEach-Object { $_.Name }) -join ','))
     }
     if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'incomplete restoration reported with exact remaining state + backup recovery path; no trigger' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S16 initial remote listing failure (nonzero exit) aborts staging before ANY transfer' {
+    $ctx = New-StagingTestContext 's16'
+    $logFile = Join-Path $fixtureRoot 's16-sftp.log'
+    Set-StubEnv 'fail-ls-dir' $ctx.Remote $logFile
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0 (a failed listing must abort staging)' }
+    if ($r.Output -notmatch 'initial remote directory listing') { $problems += 'missing fail-closed abort phrase' }
+    if ($r.Output -notmatch 'staging is BLOCKED') { $problems += 'missing BLOCKED phrase' }
+    $staged = @(Get-ChildItem -LiteralPath (Get-StubStagedDir) -File -ErrorAction SilentlyContinue)
+    if ($staged.Count -ne 0) { $problems += ("{0} files in remote staging dir (expected 0)" -f $staged.Count) }
+    if (Test-Path -LiteralPath $logFile) {
+        $transferLines = @(Get-Content -LiteralPath $logFile | Where-Object { $_ -notmatch '^ls -l\s' })
+        if ($transferLines.Count -ne 0) { $problems += ("{0} non-listing sftp operations logged (expected 0): {1}" -f $transferLines.Count, (@($transferLines | Select-Object -First 3) -join ' | ')) }
+    } else { $problems += 'stub log missing' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'failed initial listing aborts before any upload/rename/removal; remote untouched' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S17 initial remote listing timeout/failure is never treated as an empty directory' {
+    $ctx = New-StagingTestContext 's17'
+    $logFile = Join-Path $fixtureRoot 's17-sftp.log'
+    Set-StubEnv 'timeout-ls-dir' $ctx.Remote $logFile
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0 (a timed-out listing must abort staging)' }
+    if ($r.Output -notmatch 'initial remote directory listing') { $problems += 'missing fail-closed abort phrase' }
+    if ($r.Output -notmatch 'UNKNOWN') { $problems += 'missing UNKNOWN-state phrase' }
+    $staged = @(Get-ChildItem -LiteralPath (Get-StubStagedDir) -File -ErrorAction SilentlyContinue)
+    if ($staged.Count -ne 0) { $problems += ("{0} files in remote staging dir (expected 0)" -f $staged.Count) }
+    if (Test-Path -LiteralPath $logFile) {
+        $transferLines = @(Get-Content -LiteralPath $logFile | Where-Object { $_ -notmatch '^ls -l\s' })
+        if ($transferLines.Count -ne 0) { $problems += ("{0} non-listing sftp operations logged (expected 0)" -f $transferLines.Count) }
+    } else { $problems += 'stub log missing' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'timed-out listing fails closed; unknown remote state is never interpreted as empty' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S18 unexpected (unparseable) listing output fails closed even when the listing exits 0' {
+    $ctx = New-StagingTestContext 's18'
+    $logFile = Join-Path $fixtureRoot 's18-sftp.log'
+    Set-StubEnv 'junk-ls-dir' $ctx.Remote $logFile
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0 (unparseable listing output must abort staging)' }
+    if ($r.Output -notmatch 'unexpected, unparseable line') { $problems += 'missing unparseable-line phrase' }
+    if ($r.Output -notmatch 'staging is BLOCKED') { $problems += 'missing BLOCKED phrase' }
+    $staged = @(Get-ChildItem -LiteralPath (Get-StubStagedDir) -File -ErrorAction SilentlyContinue)
+    if ($staged.Count -ne 0) { $problems += ("{0} files in remote staging dir (expected 0)" -f $staged.Count) }
+    if (Test-Path -LiteralPath $logFile) {
+        $transferLines = @(Get-Content -LiteralPath $logFile | Where-Object { $_ -notmatch '^ls -l\s' })
+        if ($transferLines.Count -ne 0) { $problems += ("{0} non-listing sftp operations logged (expected 0)" -f $transferLines.Count) }
+    } else { $problems += 'stub log missing' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'exit-0 listing with unparseable output cannot silently bypass collision detection; staging blocked' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S19 a genuinely empty remote staging directory (successful listing, zero entries) is accepted and staging succeeds' {
+    $ctx = New-StagingTestContext 's19'
+    $staged = Get-StubStagedDir
+    $pre = @(Get-ChildItem -LiteralPath $staged -File -ErrorAction SilentlyContinue)
+    $problems = @()
+    if ($pre.Count -ne 0) { $problems += ("pre-state not empty: {0}" -f $pre.Count) }
+    $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common
+    if ($r.Exit -ne 0) { $problems += ("exit {0}" -f $r.Exit) }
+    foreach ($n in @('ABDiskAnalyzer-1.2.0.exe', 'latest.json', 'latest.json.sig', 'VALIDATE')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $staged $n))) { $problems += "missing $n" }
+    }
+    if (Test-Path -LiteralPath (Join-Path $staged 'DEPLOY')) { $problems += 'DEPLOY trigger exists (must never happen)' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'genuinely empty directory (the only accepted empty state) allows normal staging' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S20 a pre-existing VALIDATE trigger survives a partial rename failure untouched; recovery never rewrites it' {
+    $ctx = New-StagingTestContext 's20'
+    $staged = Get-StubStagedDir
+    $logFile = Join-Path $fixtureRoot 's20-sftp.log'
+    [System.IO.File]::WriteAllText((Join-Path $staged 'VALIDATE'), 'OLD-TRIGGER', (New-Object System.Text.UTF8Encoding($false)))
+    Set-StubEnv 'fail-rename-partial' $ctx.Remote $logFile 2
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0 (staging must fail)' }
+    if ($r.Output -notmatch 'remote rename failed') { $problems += 'missing failure phrase' }
+    if (-not (Test-Path -LiteralPath (Join-Path $staged 'VALIDATE'))) { $problems += 'pre-existing VALIDATE trigger was removed' }
+    elseif ([System.IO.File]::ReadAllText((Join-Path $staged 'VALIDATE')) -ne 'OLD-TRIGGER') { $problems += 'pre-existing VALIDATE trigger content was rewritten' }
+    if (Test-Path -LiteralPath (Join-Path $staged 'DEPLOY')) { $problems += 'DEPLOY trigger exists (must never happen)' }
+    if (Test-Path -LiteralPath (Join-Path $staged 'DEPLOY-DRYRUN')) { $problems += 'DEPLOY-DRYRUN exists (must never appear after failed staging)' }
+    $files = @(Get-ChildItem -LiteralPath $staged -File -ErrorAction SilentlyContinue)
+    if ($files.Count -ne 1 -or $files[0].Name -ne 'VALIDATE') { $problems += ("remote files after recovery: {0}" -f (@($files | ForEach-Object { $_.Name }) -join ',')) }
+    # Log-level proof: recovery must never PUT, RENAME or RM a trigger file.
+    if (Test-Path -LiteralPath $logFile) {
+        $triggerWriteLines = @(Get-Content -LiteralPath $logFile | Where-Object { ($_ -match 'VALIDATE|DEPLOY') -and ($_ -notmatch '^ls -l\s') })
+        if ($triggerWriteLines.Count -ne 0) { $problems += ("trigger write operations logged: {0}" -f (@($triggerWriteLines | Select-Object -First 3) -join ' | ')) }
+    } else { $problems += 'stub log missing' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'pre-existing VALIDATE byte-identical after partial rename failure; recovery performed zero trigger writes' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S21 a pre-existing DEPLOY-DRYRUN trigger survives a total rename failure untouched; DEPLOY is never created' {
+    $ctx = New-StagingTestContext 's21'
+    $staged = Get-StubStagedDir
+    $logFile = Join-Path $fixtureRoot 's21-sftp.log'
+    [System.IO.File]::WriteAllText((Join-Path $staged 'DEPLOY-DRYRUN'), 'OLD-DRYRUN', (New-Object System.Text.UTF8Encoding($false)))
+    Set-StubEnv 'fail-rename' $ctx.Remote $logFile
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0 (staging must fail)' }
+    if ($r.Output -notmatch 'remote rename failed') { $problems += 'missing failure phrase' }
+    if (-not (Test-Path -LiteralPath (Join-Path $staged 'DEPLOY-DRYRUN'))) { $problems += 'pre-existing DEPLOY-DRYRUN trigger was removed' }
+    elseif ([System.IO.File]::ReadAllText((Join-Path $staged 'DEPLOY-DRYRUN')) -ne 'OLD-DRYRUN') { $problems += 'pre-existing DEPLOY-DRYRUN trigger content was rewritten' }
+    if (Test-Path -LiteralPath (Join-Path $staged 'DEPLOY')) { $problems += 'DEPLOY trigger exists (must never happen)' }
+    if (Test-Path -LiteralPath (Join-Path $staged 'VALIDATE')) { $problems += 'VALIDATE exists (must never appear after failed staging)' }
+    $files = @(Get-ChildItem -LiteralPath $staged -File -ErrorAction SilentlyContinue)
+    if ($files.Count -ne 1 -or $files[0].Name -ne 'DEPLOY-DRYRUN') { $problems += ("remote files after recovery: {0}" -f (@($files | ForEach-Object { $_.Name }) -join ',')) }
+    if (Test-Path -LiteralPath $logFile) {
+        $triggerWriteLines = @(Get-Content -LiteralPath $logFile | Where-Object { ($_ -match 'DEPLOY') -and ($_ -notmatch '^ls -l\s') })
+        if ($triggerWriteLines.Count -ne 0) { $problems += ("trigger write operations logged: {0}" -f (@($triggerWriteLines | Select-Object -First 3) -join ' | ')) }
+    } else { $problems += 'stub log missing' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'pre-existing DEPLOY-DRYRUN byte-identical after total rename failure; no DEPLOY, no VALIDATE' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S22 recovery never rewrites ANY trigger file (log-level proof across a partial rename failure)' {
+    $ctx = New-StagingTestContext 's22'
+    $staged = Get-StubStagedDir
+    $logFile = Join-Path $fixtureRoot 's22-sftp.log'
+    $pre = [ordered]@{ 'VALIDATE' = 'OLD-TRIGGER'; 'DEPLOY-DRYRUN' = 'OLD-DRYRUN'; 'latest.json' = 'OLD-MANIFEST' }
+    foreach ($k in $pre.Keys) { [System.IO.File]::WriteAllText((Join-Path $staged $k), $pre[$k], (New-Object System.Text.UTF8Encoding($false))) }
+    Set-StubEnv 'fail-rename-partial' $ctx.Remote $logFile 2
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0 (staging must fail)' }
+    if (-not ((Test-Path -LiteralPath (Join-Path $staged 'VALIDATE')) -and ([System.IO.File]::ReadAllText((Join-Path $staged 'VALIDATE')) -eq 'OLD-TRIGGER'))) { $problems += 'VALIDATE trigger not preserved byte-identically' }
+    if (-not ((Test-Path -LiteralPath (Join-Path $staged 'DEPLOY-DRYRUN')) -and ([System.IO.File]::ReadAllText((Join-Path $staged 'DEPLOY-DRYRUN')) -eq 'OLD-DRYRUN'))) { $problems += 'DEPLOY-DRYRUN trigger not preserved byte-identically' }
+    if (-not ((Test-Path -LiteralPath (Join-Path $staged 'latest.json')) -and ([System.IO.File]::ReadAllText((Join-Path $staged 'latest.json')) -eq 'OLD-MANIFEST'))) { $problems += 'pre-run latest.json not restored' }
+    if (Test-Path -LiteralPath (Join-Path $staged 'DEPLOY')) { $problems += 'DEPLOY trigger exists (must never happen)' }
+    if (Test-Path -LiteralPath $logFile) {
+        $triggerWriteLines = @(Get-Content -LiteralPath $logFile | Where-Object { ($_ -match 'VALIDATE|DEPLOY') -and ($_ -notmatch '^ls -l\s') })
+        if ($triggerWriteLines.Count -ne 0) { $problems += ("trigger write operations logged: {0}" -f (@($triggerWriteLines | Select-Object -First 3) -join ' | ')) }
+    } else { $problems += 'stub log missing' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'both trigger types byte-identical after recovery; zero trigger writes at the sftp level' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S23 a failed directory listing during recovery is never interpreted as proof of absence' {
+    $ctx = New-StagingTestContext 's23'
+    $staged = Get-StubStagedDir
+    # Container-listing #2 (the recovery listing) fails: the script must report the
+    # exact UNRESOLVED state instead of assuming the removals succeeded.
+    Set-StubEnv 'fail-rename' $ctx.Remote '' 0 '' 2
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0 (staging must fail)' }
+    if ($r.Output -notmatch 'could NOT be completed') { $problems += 'missing incomplete-restoration report' }
+    if ($r.Output -notmatch 'UNRESOLVED:.*ABDiskAnalyzer-1\.2\.0\.exe') { $problems += 'unresolved exe not reported' }
+    if ($r.Output -notmatch 'UNRESOLVED:.*latest\.json\.sig') { $problems += 'unresolved sig not reported' }
+    foreach ($forbidden in @('VALIDATE', 'DEPLOY', 'DEPLOY-DRYRUN')) {
+        if (Test-Path -LiteralPath (Join-Path $staged $forbidden)) { $problems += "unexpected remote file: $forbidden" }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'failed recovery listing fails closed; unresolved finals reported verbatim, never assumed absent' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S24 failed final artifact verification initiates recovery BEFORE any validation trigger' {
+    $ctx = New-StagingTestContext 's24'
+    $staged = Get-StubStagedDir
+    # corrupt-final flips the last byte of the rename OUTPUTS: sizes stay correct (size
+    # verification passes) but the final download-back hash verification must fail.
+    Set-StubEnv 'corrupt-final' $ctx.Remote ''
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0 (staging must fail)' }
+    if ($r.Output -notmatch 'final artifact hash verification failed') { $problems += 'missing hash-verification failure phrase' }
+    if ($r.Output -notmatch 'automatic restoration COMPLETED') { $problems += 'missing restoration-completed report' }
+    $files = @(Get-ChildItem -LiteralPath $staged -File -ErrorAction SilentlyContinue)
+    if ($files.Count -ne 0) { $problems += ("remote files after recovery: {0}" -f (@($files | ForEach-Object { $_.Name }) -join ',')) }
+    foreach ($forbidden in @('VALIDATE', 'DEPLOY', 'DEPLOY-DRYRUN')) {
+        if (Test-Path -LiteralPath (Join-Path $staged $forbidden)) { $problems += "unexpected remote file: $forbidden" }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'corrupt finals caught by hash verification; recovery removed them; no trigger created' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S25 remote files outside the artifact set are never modified or removed' {
+    $ctx = New-StagingTestContext 's25'
+    $staged = Get-StubStagedDir
+    $pre = [ordered]@{ 'README.txt' = 'KEEP-ME'; 'VALIDATE' = 'OLD-TRIGGER'; 'DEPLOY-DRYRUN' = 'OLD-DRYRUN' }
+    foreach ($k in $pre.Keys) { [System.IO.File]::WriteAllText((Join-Path $staged $k), $pre[$k], (New-Object System.Text.UTF8Encoding($false))) }
+    Set-StubEnv 'fail-rename' $ctx.Remote ''
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0 (staging must fail)' }
+    foreach ($k in $pre.Keys) {
+        $p = Join-Path $staged $k
+        if (-not (Test-Path -LiteralPath $p)) { $problems += "pre-existing remote file lost: $k" }
+        elseif ([System.IO.File]::ReadAllText($p) -ne $pre[$k]) { $problems += "pre-existing remote file modified: $k" }
+    }
+    if (Test-Path -LiteralPath (Join-Path $staged 'DEPLOY')) { $problems += 'DEPLOY trigger exists (must never happen)' }
+    $files = @(Get-ChildItem -LiteralPath $staged -File -ErrorAction SilentlyContinue)
+    if ($files.Count -ne 3) { $problems += ("remote file count {0} (expected exactly the 3 pre-existing files)" -f $files.Count) }
+    $leftovers = @($files | Where-Object { $_.Name -match '\.upload-' })
+    if ($leftovers.Count -gt 0) { $problems += ("tmp leftovers: {0}" -f (@($leftovers | ForEach-Object { $_.Name }) -join ',')) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'unrelated remote files (README, triggers) byte-identical; nothing added or removed' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S26 an unsuccessful staging never requests validation (log-level guard for both trigger names)' {
+    $ctx = New-StagingTestContext 's26'
+    $staged = Get-StubStagedDir
+    $logFile = Join-Path $fixtureRoot 's26-sftp.log'
+    [System.IO.File]::WriteAllText((Join-Path $staged 'VALIDATE'), 'OLD-TRIGGER', (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText((Join-Path $staged 'DEPLOY-DRYRUN'), 'OLD-DRYRUN', (New-Object System.Text.UTF8Encoding($false)))
+    Set-StubEnv 'fail-rename-partial' $ctx.Remote $logFile 2
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0 (staging must fail)' }
+    if ($r.Output -notmatch 'remote rename failed') { $problems += 'missing failure phrase' }
+    if (Test-Path -LiteralPath $logFile) {
+        $validationRequests = @(Get-Content -LiteralPath $logFile | Where-Object { ($_ -match 'VALIDATE|DEPLOY') -and ($_ -notmatch '^ls -l\s') })
+        if ($validationRequests.Count -ne 0) { $problems += ("validation/trigger operations logged after unsuccessful staging: {0}" -f (@($validationRequests | Select-Object -First 3) -join ' | ')) }
+    } else { $problems += 'stub log missing' }
+    # The pre-existing triggers must be untouched (content identical).
+    if ([System.IO.File]::ReadAllText((Join-Path $staged 'VALIDATE')) -ne 'OLD-TRIGGER') { $problems += 'VALIDATE modified' }
+    if ([System.IO.File]::ReadAllText((Join-Path $staged 'DEPLOY-DRYRUN')) -ne 'OLD-DRYRUN') { $problems += 'DEPLOY-DRYRUN modified' }
+    if (Test-Path -LiteralPath (Join-Path $staged 'DEPLOY')) { $problems += 'DEPLOY trigger exists (must never happen)' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'no put/rename/rm of any trigger after unsuccessful staging; pre-existing triggers untouched' } }
     return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
 }
 
