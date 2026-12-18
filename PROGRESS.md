@@ -12,12 +12,30 @@ Sign-PreparedRelease.ps1 (HUMAN-OPERATOR ONLY — never run by automation agains
 production), Stage-Release.ps1 (SFTP staging, unique temp names, remote size
 verification, no-clobber rename, DEPLOY-DRYRUN/VALIDATE triggers only),
 Get-ReleaseStatus.ps1 (honest PENDING/UNKNOWN reporting) and
-Test-ReleaseAutomation.ps1 (20/20 PASS — results in TEST-RESULTS.md). The harness found
+Test-ReleaseAutomation.ps1 (42/42 PASS — results in TEST-RESULTS.md). The harness found
 and fixed two real Stage-Release bugs plus two PowerShell 5.1 pitfalls (WhatIf-sensitive
 Get-FileHash; ExportParameters($false) excluding the private key). New docs:
 VERSIONING.md, RELEASE-AUTOMATION.md, DEPLOYMENT.md. Nothing was signed, staged,
 published, merged or tagged; production infrastructure untouched; pending version remains
 1.2.0.
+**Security/reliability/correctness review of d5ca042 (2026-12-17, COMPLETE).** Targeted
+review hardened all five release tools before any official v1.2.0 candidate: Sign-PreparedRelease
+(16 ordered fail-closed pre-sign checks before any private-key access or password prompt,
+post-sign read-back verification, SIGNING-RECEIPT.txt), Stage-Release (unique temp upload
+names, remote-collision local backup with hard refusal on backup failure, per-path size +
+download-back SHA-256 verification, cleanup on failure, -Rehearse uploads NOTHING except
+DEPLOY-DRYRUN and requires artifacts already staged), Prepare-Release (deterministic
+win-x64 publish, PE architecture 0x8664 + embedded trust-key needle + smoke test, hidden
+staging dir finalized by Move-Item only after every validation, ZIP contract: unversioned
+byte-identical entry, 7-file candidate contract, existing candidates never overwritten),
+Update-Version (offline mode records classification without mutating the version; explicit
+-TargetVersion is applied), Test-ReleaseAutomation (20 → 42 tests: V1–V10, C1–C5, P1–P6,
+SG1–SG7, S1–S12, G1–G2 — all PASS). Build 0 warnings/0 errors; application suite 48
+passed / 1 failed (T08 — elevated-session environment issue, documented, not a code
+regression). Finding that must gate the official release: the pre-hardening local candidate
+E:\ABServers\Deployment\DiskAnalyzer\1.2.0\ contains a VERSIONED ZIP entry
+(ABDiskAnalyzer-1.2.0.exe) and must be re-prepared with the hardened tooling before it is
+signed or staged; it was left in place untouched (do not delete/overwrite restrictions).
 
 **v1.2.0 in progress: application update system (user authorization 2026-12-16 — an
 intentional, spec-amending change to the original "no auto-update" rule).** Implemented:
@@ -179,7 +197,8 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
       gate, mandatory win-x64 profile, 7 artifacts, ZIP byte-identity verified), human-only
       signing (Sign-PreparedRelease.ps1), SFTP staging (Stage-Release.ps1 — two real bugs
       found and fixed by the harness), honest status (Get-ReleaseStatus.ps1), self-test
-      harness Test-ReleaseAutomation.ps1 (20/20 PASS); docs VERSIONING.md,
+      harness Test-ReleaseAutomation.ps1 (42/42 PASS after the 2026-12-17 hardening
+      review); docs VERSIONING.md,
       RELEASE-AUTOMATION.md, DEPLOYMENT.md; C# suite 49/0/0 with new T46 (E2E channel
       gate key-strength hardening)
 - [x] Git/GitHub integration (2026-12-16, user instruction): permanent development-only
@@ -214,7 +233,9 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
 
 ## Next action
 **v1.2.0 update system + release-automation toolchain: code, tests, documentation and
-the 20/20 automation harness complete on development; C# suite 49/49; production PUBLIC
+the 42/42 automation harness complete on development after the 2026-12-17
+security/reliability/correctness hardening review; C# suite 49 tests (48 pass, T08
+elevated-session environment failure in elevated shells); production PUBLIC
 trust key installed (2026-12-17); pending version remains 1.2.0.**
 Remaining before a public release (all require explicit user approval): human-operated
 signing of the prepared candidate (Sign-PreparedRelease.ps1), staging (Stage-Release.ps1),

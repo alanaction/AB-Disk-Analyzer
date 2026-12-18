@@ -4,34 +4,55 @@
     area over OpenSSH SFTP (alias: abservers-deploy).
 
 .DESCRIPTION
-    Uploads EXACTLY three artifacts to /staging/disk-analyzer/ :
-        ABDiskAnalyzer-<version>.exe
-        latest.json
-        latest.json.sig
+    NORMAL STAGING PATH (no -Rehearse):
+        Uploads EXACTLY three artifacts to /staging/disk-analyzer/ under UNIQUE
+        temporary names, verifies the transfers (remote sizes AND download-back
+        SHA-256 comparison against the local files), renames them into their final
+        names, and ONLY THEN creates the VALIDATE trigger:
+            ABDiskAnalyzer-<version>.exe
+            latest.json
+            latest.json.sig
+        The VALIDATE trigger content is "{manifest SHA-256}  {version}" - the
+        publication authorization hash over the EXACT signed manifest bytes.
 
-    Safety design (all fail closed):
+    REHEARSAL PATH (-Rehearse):
+        A SEPARATE request, used only AFTER the server validation of the normal staging
+        has been independently confirmed by a human. It NEVER re-uploads the release
+        artifacts and NEVER creates or touches VALIDATE. It verifies that the three
+        artifacts are already staged remotely (download-back SHA-256 comparison) and
+        then creates the DEPLOY-DRYRUN trigger only. If the artifacts are not staged
+        (or do not match), it refuses.
+
+    SAFETY DESIGN (all fail closed):
       * refuses to stage anything unless the local candidate is complete, SIGNED and
-        the signature verifies against the production public trust key (Test-UpdateManifest.ps1);
+        the signature verifies against the production public trust key;
       * refuses to stage a version that is not strictly newer than the authenticated
         production baseline;
-      * uploads each artifact under a UNIQUE temporary name, verifies remote sizes,
-        and only renames to final names after ALL three transfers succeeded;
-      * the VALIDATE trigger file is created ONLY after all three final artifacts are
-        verified in place; -Rehearse creates DEPLOY-DRYRUN instead; this script NEVER
-        creates a production DEPLOY trigger;
-      * SSH host identity verification is NEVER disabled (no -o options that weaken it);
-        the operator's ~/.ssh/config must define the abservers-deploy alias with its
-        known host key;
+      * remote rename semantics are NEVER assumed: existing remote finals are handled
+        explicitly (listed, backed down to a local backup directory before being
+        replaced, and re-verified after replacement);
+      * interrupted/failed transfers are cleaned up (this run's unique temporary
+        uploads are removed; previously staged finals are protected by the local
+        backup);
+      * the VALIDATE trigger is created ONLY after all three final artifacts are
+        verified in place BY HASH; this script NEVER creates a production DEPLOY
+        trigger;
+      * SSH host identity verification is NEVER disabled (no -o options that weaken
+        it); the operator's ~/.ssh/config must define the abservers-deploy alias
+        with its known host key;
       * SFTP success proves TRANSFER only - this script never claims the server-side
-        validation succeeded; after staging it reports the trigger state as PENDING and
-        the operator must confirm the server validator outcome separately.
+        validation succeeded; after staging it reports the trigger state as PENDING
+        and the operator must confirm the server validator outcome separately.
 
     NOTE: Claude must not run this against the production server without the explicit
     user authorization recorded for the staging step (see CLAUDE.md branch protection).
+    The script hard-refuses to create VALIDATE or DEPLOY without explicit human
+    invocation of this tool.
 
 .EXAMPLE
-    .\tools\Stage-Release.ps1 -Rehearse        # deployment rehearsal (DEPLOY-DRYRUN)
-    .\tools\Stage-Release.ps1                   # staging upload (VALIDATE trigger)
+    .\tools\Stage-Release.ps1                   # NORMAL staging upload (creates VALIDATE)
+    .\tools\Stage-Release.ps1 -Rehearse         # SEPARATE rehearsal request (DEPLOY-DRYRUN),
+                                                 # only after validation was independently confirmed
 
     Exit codes: 0 = staged + trigger created (validation PENDING); 1 = refused/failed.
 #>
@@ -61,6 +82,13 @@ function Fail-Stage([string]$Message) {
     exit 1
 }
 
+# Normalizes a Windows local path for the OpenSSH sftp client (forward slashes are
+# always accepted; backslashes inside quoted batch lines are not reliable across
+# sftp client versions).
+function ConvertTo-SftpLocalPath([string]$Path) {
+    return ($Path -replace '\\', '/')
+}
+
 # ---------- resolve ------------------------------------------------------------------------
 
 $effectiveRoot = $ReleaseConfig.ProjectRoot
@@ -86,7 +114,7 @@ $manifestLocal = Join-Path $candidateDir 'latest.json'
 $sigLocal = Join-Path $candidateDir 'latest.json.sig'
 $remoteDir = $ReleaseConfig.RemoteStagingDir   # /staging/disk-analyzer/ (trailing slash)
 
-Write-Host ("=== Staging {0} {1} ({2}) ===" -f $ReleaseConfig.AppName, $targetVersion, $(if ($Rehearse) { 'REHEARSAL' } else { 'STAGING' }))
+Write-Host ("=== {0} {1} {2} ===" -f $(if ($Rehearse) { 'Rehearsal request' } else { 'Staging' }), $ReleaseConfig.AppName, $targetVersion)
 Write-Host ("Candidate : {0}" -f $candidateDir)
 Write-Host ("Remote    : {0}@{1}:{2}" -f '<ssh-alias>', $ReleaseConfig.SftpAlias, $remoteDir)
 
@@ -117,10 +145,10 @@ catch { Fail-Stage "manifest validation failed: $($_.Exception.Message)" }
 
 # Version must be strictly newer than the authenticated production baseline.
 if ($ProductionManifestUrl -and $ProductionSignatureUrl) {
-    $prodInfo = Get-AuthenticatedProductionManifest -ManifestUrl $ProductionManifestUrl -SignatureUrl $ProductionSignatureUrl -TrustKeyPath $ReleaseConfig.TrustKeyPath
+    $prodInfo = Get-AuthenticatedProductionManifest -ManifestUrl $ProductionManifestUrl -SignatureUrl $ProductionSignatureUrl -TrustKeyPath $trustKeyPath
 }
 else {
-    $prodInfo = Get-AuthenticatedProductionManifest
+    $prodInfo = Get-AuthenticatedProductionManifest -TrustKeyPath $trustKeyPath
 }
 if ($null -eq $prodInfo) {
     Fail-Stage 'production baseline could not be authenticated; staging is BLOCKED (never assume the production version).'
@@ -130,24 +158,17 @@ if ((Compare-ReleaseVersion -Left $targetVersion -Right $prodInfo.Version) -le 0
 }
 Write-Host ("Production baseline: {0} (authenticated)" -f $prodInfo.Version) -ForegroundColor Green
 
-if (-not $PSCmdlet.ShouldProcess($remoteDir, 'Stage release artifacts to the server')) {
-    Write-Host 'WhatIf: all preflight checks passed; no artifacts would be uploaded and no trigger created.'
+if (-not $PSCmdlet.ShouldProcess($remoteDir, $(if ($Rehearse) { 'Create rehearsal trigger (no artifact uploads)' } else { 'Stage release artifacts to the server' }))) {
+    Write-Host 'WhatIf: all preflight checks passed; no artifacts uploaded and no trigger created.'
     exit 0
 }
 
-# ---------- sftp batch transfer ----------------------------------------------------------------------------------
-
-$guid = [Guid]::NewGuid().ToString('N')
-$artifacts = @(
-    [pscustomobject]@{ Local = $exeLocal;     Final = $exeName;          Remote = ($remoteDir + $exeName) },
-    [pscustomobject]@{ Local = $manifestLocal; Final = 'latest.json';    Remote = ($remoteDir + 'latest.json') },
-    [pscustomobject]@{ Local = $sigLocal;      Final = 'latest.json.sig'; Remote = ($remoteDir + 'latest.json.sig') }
-)
+# ---------- sftp helpers ----------------------------------------------------------------------------------
 
 function Invoke-SftpBatch([string[]]$Lines, [string]$What) {
     $batch = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-sftp-' + [Guid]::NewGuid().ToString('N') + '.txt')
     try {
-        # ASCII batch file; remote paths are quoted by the caller where needed.
+        # ASCII batch file; local Windows paths are normalized to forward slashes.
         $lines | ForEach-Object { $_ } | Set-Content -LiteralPath $batch -Encoding ascii
         Write-Host ("sftp ({0}) ..." -f $What)
         & $SftpPath -b $batch ("{0}:" -f $ReleaseConfig.SftpAlias) 2>&1 | ForEach-Object { Write-Host ("  " + $_) }
@@ -158,93 +179,320 @@ function Invoke-SftpBatch([string[]]$Lines, [string]$What) {
     finally { try { Remove-Item -LiteralPath $batch -Force } catch { } }
 }
 
-# Stage 1: upload each artifact under a UNIQUE temporary name (never clobber finals directly).
+function Get-SftpLsSizes([string[]]$RemotePaths) {
+    <#
+        Returns a hashtable remote-path -> size (or -1 when the listing did not show
+        the file). Remote glob support varies by server, so each path is listed
+        explicitly; UNKNOWN never counts as success.
+    #>
+    $result = @{}
+    foreach ($p in $RemotePaths) { $result[$p] = -1 }
+    $lines = @($RemotePaths | ForEach-Object { 'ls -l "{0}"' -f $_ })
+    $batch = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-sftp-ls-' + [Guid]::NewGuid().ToString('N') + '.txt')
+    try {
+        $lines | Set-Content -LiteralPath $batch -Encoding ascii
+        $out = & $SftpPath -b $batch ("{0}:" -f $ReleaseConfig.SftpAlias) 2>&1
+        $code = $LASTEXITCODE
+    }
+    finally { try { Remove-Item -LiteralPath $batch -Force } catch { } }
+    if ($code -ne 0) { return $null }
+    foreach ($p in $RemotePaths) {
+        $leaf = Split-Path -Leaf $p
+        $match = @($out | Where-Object { "$_" -match ([regex]::Escape($leaf) + '\s*$') } | Select-Object -First 1)
+        if ($match.Count -eq 1) {
+            # OpenSSH ls -l layout: perms links owner group size month day time name -> size is token 4.
+            $tokens = @($match[0].ToString() -split '\s+' | Where-Object { $_ -ne '' })
+            if ($tokens.Count -ge 5 -and $tokens[4] -match '^\d+$') { $result[$p] = [long]$tokens[4] }
+        }
+    }
+    return $result
+}
+
+function Remove-RemotePaths([string[]]$RemotePaths, [string]$Why) {
+    <# Best-effort removal of THIS run's temporary uploads (failed-transfer cleanup). #>
+    if ($RemotePaths.Count -eq 0) { return }
+    $lines = @($RemotePaths | ForEach-Object { 'rm "{0}"' -f $_ })
+    $code = Invoke-SftpBatch -Lines $lines -What ("cleanup: $Why")
+    if ($code -ne 0) {
+        Write-Host ("  [WARNING] remote cleanup failed (exit {0}); temporary files may remain for inspection." -f $code) -ForegroundColor Yellow
+    }
+}
+
+function Get-SftpDownloaded([string]$RemotePath, [string]$LocalDest) {
+    $code = Invoke-SftpBatch -Lines @('get "{0}" "{1}"' -f $RemotePath, (ConvertTo-SftpLocalPath $LocalDest)) -What ("download " + (Split-Path -Leaf $RemotePath))
+    if ($code -ne 0 -or -not (Test-Path -LiteralPath $LocalDest -PathType Leaf)) { return $null }
+    return (Get-Sha256Hex $LocalDest)
+}
+
+# ---------- remote pre-inspection (explicit collision handling) ------------------------------------------------
+
+$finalNames = @($exeName, 'latest.json', 'latest.json.sig')
+$triggerName = if ($Rehearse) { $ReleaseConfig.RehearseTriggerFile } else { $ReleaseConfig.ValidateTriggerFile }
+if ($triggerName -eq 'DEPLOY') { Fail-Stage 'internal error: trigger name must never be DEPLOY.' }
+
+Write-Host 'Inspecting the remote staging directory (existing contents are handled explicitly, never assumed away) ...'
+$remoteListing = $null
+$lsBatch = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-sftp-dir-' + [Guid]::NewGuid().ToString('N') + '.txt')
+try {
+    @('ls -l "{0}"' -f $remoteDir.TrimEnd('/')) | Set-Content -LiteralPath $lsBatch -Encoding ascii
+    $remoteListing = & $SftpPath -b $lsBatch ("{0}:" -f $ReleaseConfig.SftpAlias) 2>&1
+    $lsDirExit = $LASTEXITCODE
+}
+finally { try { Remove-Item -LiteralPath $lsBatch -Force } catch { } }
+$existingRemote = @()
+if ($lsDirExit -eq 0 -and $remoteListing) {
+    foreach ($line in $remoteListing) {
+        $tokens = @($line.ToString() -split '\s+' | Where-Object { $_ -ne '' })
+        if ($tokens.Count -ge 8 -and $tokens[0] -match '^[d-]') {
+            $existingRemote += $tokens[$tokens.Count - 1]
+        }
+    }
+}
+$colliding = @($finalNames | Where-Object { $existingRemote -contains $_ })
+if ($existingRemote -contains $triggerName) { $colliding += $triggerName }
+if ($colliding.Count -gt 0) {
+    Write-Host ("Remote collisions (existing files that will be REPLACED): {0}" -f ($colliding -join ', ')) -ForegroundColor Yellow
+}
+else {
+    Write-Host 'No remote collisions.' -ForegroundColor Green
+}
+
+# Local backup of every existing remote final that will be replaced: protects
+# previously staged valid artifacts against a failed transfer.
+$backupDir = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-staging-backup-' + [Guid]::NewGuid().ToString('N'))
+$backupMade = @()
+if (-not $Rehearse -and $colliding.Count -gt 0) {
+    New-Item -ItemType Directory -Path $backupDir | Out-Null
+    foreach ($name in ($finalNames + @($triggerName))) {
+        if ($existingRemote -notcontains $name) { continue }
+        $localBackup = Join-Path $backupDir $name
+        $sha = Get-SftpDownloaded -RemotePath ($remoteDir + $name) -LocalDest $localBackup
+        if ($null -eq $sha) {
+            Fail-Stage ("could not back up the existing remote file '{0}' before replacing it; refusing (previously staged valid artifacts must be protected)." -f $name)
+        }
+        $backupMade += $name
+    }
+    Write-Host ("Backup of replaced remote files: {0} -> {1}" -f ($backupMade -join ', '), $backupDir) -ForegroundColor Green
+}
+
+# ---------- REHEARSAL PATH: verify staged artifacts, create DEPLOY-DRYRUN, upload NOTHING else -----------------------
+
+if ($Rehearse) {
+    Write-Host ''
+    Write-Host 'Rehearsal path: verifying the already-staged artifacts by download-back hash comparison (NO artifact re-upload).' -ForegroundColor Cyan
+
+    $verifyDir = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-rehearse-verify-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $verifyDir | Out-Null
+    try {
+        $expected = @{
+            ($exeName)        = (Get-Sha256Hex $exeLocal)
+            'latest.json'     = (Get-Sha256Hex $manifestLocal)
+            'latest.json.sig' = (Get-Sha256Hex $sigLocal)
+        }
+        $allMatch = $true
+        foreach ($name in $finalNames) {
+            $localDest = Join-Path $verifyDir $name
+            $sha = Get-SftpDownloaded -RemotePath ($remoteDir + $name) -LocalDest $localDest
+            if ($null -eq $sha) {
+                Write-Host ("  [MISSING] {0} is not present in the remote staging directory." -f $name) -ForegroundColor Red
+                $allMatch = $false; continue
+            }
+            if ($sha -ne $expected[$name]) {
+                Write-Host ("  [MISMATCH] {0}: remote SHA-256 {1} does not match the local candidate {2}." -f $name, $sha, $expected[$name]) -ForegroundColor Red
+                $allMatch = $false
+            }
+            else {
+                Write-Host ("  [MATCH] {0}" -f $name) -ForegroundColor Green
+            }
+        }
+        if (-not $allMatch) {
+            Fail-Stage 'the release artifacts are not staged remotely (missing or hash mismatch); run the NORMAL staging path first (tools\Stage-Release.ps1 without -Rehearse), confirm the validation outcome, and only then request a rehearsal.'
+        }
+
+        # Publication authorization hash = SHA-256 of the EXACT signed latest.json bytes.
+        $triggerContent = ('{0}  {1}' -f (Get-Sha256Hex $manifestLocal), $targetVersion)
+        $triggerLocal = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-trigger-' + [Guid]::NewGuid().ToString('N') + '.txt')
+        $triggerTmp = $triggerName + '.upload-' + [Guid]::NewGuid().ToString('N')
+        try {
+            Write-TextNoBom -Path $triggerLocal -Text $triggerContent
+            $code = Invoke-SftpBatch -Lines @('put "{0}" "{1}"' -f (ConvertTo-SftpLocalPath $triggerLocal), ($remoteDir + $triggerTmp)) -What 'trigger upload'
+            if ($code -ne 0) { Remove-RemotePaths @(($remoteDir + $triggerTmp)) -Why 'trigger upload failed'; Fail-Stage "trigger upload failed (exit $code); DEPLOY-DRYRUN was NOT created." }
+            $code = Invoke-SftpBatch -Lines @('rename "{0}" "{1}"' -f ($remoteDir + $triggerTmp), ($remoteDir + $triggerName)) -What 'trigger rename'
+            if ($code -ne 0) {
+                Remove-RemotePaths @(($remoteDir + $triggerTmp)) -Why 'trigger rename failed'
+                Fail-Stage "trigger rename failed (exit $code); DEPLOY-DRYRUN was NOT confirmed. Remote rename semantics vary by server; inspect $remoteDir before retrying."
+            }
+            # Verify the trigger landed with the exact expected content (download-back).
+            $triggerBack = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-trigger-back-' + [Guid]::NewGuid().ToString('N') + '.txt')
+            $sha = Get-SftpDownloaded -RemotePath ($remoteDir + $triggerName) -LocalDest $triggerBack
+            $expectedTriggerSha = Get-Sha256Hex $triggerLocal
+            if ($null -eq $sha -or $sha -ne $expectedTriggerSha) {
+                Fail-Stage "the DEPLOY-DRYRUN trigger could not be verified in place (download-back mismatch); inspect $remoteDir."
+            }
+            try { Remove-Item -LiteralPath $triggerBack -Force } catch { }
+        }
+        finally { try { Remove-Item -LiteralPath $triggerLocal -Force } catch { } }
+    }
+    finally { try { Remove-Item -LiteralPath $verifyDir -Recurse -Force -ErrorAction SilentlyContinue } catch { } }
+
+    Write-Host ''
+    Write-Host ("=== Rehearsal trigger '{0}' created for {1} {2} ===" -f $triggerName, $ReleaseConfig.AppName, $targetVersion) -ForegroundColor Green
+    Write-Host 'The rehearsal does NOT modify VALIDATE and does NOT re-upload release artifacts.'
+    Write-Host 'SFTP success proves TRANSFER only - the server-side rehearsal outcome is PENDING;'
+    Write-Host 'confirm it on the server before any deployment step.' -ForegroundColor Yellow
+    Write-ReleaseLog -Tool $toolName -Message ("rehearsal trigger created: {0} {1}; validation=PENDING" -f $ReleaseConfig.AppName, $targetVersion)
+    exit 0
+}
+
+# ---------- NORMAL STAGING PATH --------------------------------------------------------------------------------
+
+$guid = [Guid]::NewGuid().ToString('N')
+$artifacts = @(
+    [pscustomobject]@{ Local = $exeLocal;     Final = $exeName;          Remote = ($remoteDir + $exeName) },
+    [pscustomobject]@{ Local = $manifestLocal; Final = 'latest.json';    Remote = ($remoteDir + 'latest.json') },
+    [pscustomobject]@{ Local = $sigLocal;      Final = 'latest.json.sig'; Remote = ($remoteDir + 'latest.json.sig') }
+)
+
+# Step 1: upload each artifact under a UNIQUE temporary name (never clobber finals directly;
+# an interrupted transfer leaves only a uniquely-named temporary file behind).
 $uploads = @()
+$tmpRemotePaths = @()
 foreach ($a in $artifacts) {
     $tmpName = $a.Final + '.upload-' + $guid
-    $lines = @('put "{0}" "{1}"' -f $a.Local, ($remoteDir + $tmpName))
+    $lines = @('put "{0}" "{1}"' -f (ConvertTo-SftpLocalPath $a.Local), ($remoteDir + $tmpName))
     $code = Invoke-SftpBatch -Lines $lines -What ("upload " + $a.Final)
-    if ($code -ne 0) { Fail-Stage ("SFTP upload failed for {0} (exit {1}); no final names were touched." -f $a.Final, $code) }
+    if ($code -ne 0) {
+        Remove-RemotePaths @($tmpRemotePaths + (@(($remoteDir + $tmpName)) | Where-Object { $_ })) -Why ("upload failed for " + $a.Final)
+        Fail-Stage ("SFTP upload failed for {0} (exit {1}); this run's temporary uploads were removed; final names were NOT touched." -f $a.Final, $code)
+    }
     $uploads += [pscustomobject]@{ Local = $a; Tmp = $tmpName }
+    $tmpRemotePaths += ($remoteDir + $tmpName)
 }
 Write-Host 'All three artifacts uploaded under unique temporary names.' -ForegroundColor Green
 
-# Stage 2: verify remote sizes before renaming (explicit ls -l per temp file;
-# remote glob support varies by server, so nothing is assumed; UNKNOWN never counts as success).
-$verifyLines = @()
-foreach ($u in $uploads) { $verifyLines += ('ls -l "{0}"' -f ($remoteDir + $u.Tmp)) }
-$verifyBatch = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-sftp-ls-' + [Guid]::NewGuid().ToString('N') + '.txt')
-try {
-    $verifyLines | Set-Content -LiteralPath $verifyBatch -Encoding ascii
-    $lsOut = & $SftpPath -b $verifyBatch ("{0}:" -f $ReleaseConfig.SftpAlias) 2>&1
-    $lsExit = $LASTEXITCODE
+# Step 2: verify remote sizes before renaming (UNKNOWN never counts as success).
+$sizes = Get-SftpLsSizes -RemotePaths $tmpRemotePaths
+if ($null -eq $sizes) {
+    Remove-RemotePaths $tmpRemotePaths -Why 'size verification listing failed'
+    Fail-Stage 'remote verification listing failed; this run''s temporary uploads were removed; no final name was touched.'
 }
-finally { try { Remove-Item -LiteralPath $verifyBatch -Force } catch { } }
-if ($lsExit -ne 0) { Fail-Stage "remote verification listing failed (exit $lsExit); temporary uploads left in place for inspection." }
-
 $allVerified = $true
 foreach ($u in $uploads) {
     $localSize = (Get-Item -LiteralPath $u.Local.Local).Length
-    $line = @($lsOut | Where-Object { "$_" -match [regex]::Escape($u.Tmp) } | Select-Object -First 1)
-    if ($line.Count -eq 0) { Write-Host ("  [UNKNOWN] remote listing did not show {0}" -f $u.Tmp) -ForegroundColor Yellow; $allVerified = $false; continue }
-    # OpenSSH ls -l layout: perms links owner group size month day time name -> size is token 4.
-    $tokens = @($line[0].ToString() -split '\s+' | Where-Object { $_ -ne '' })
-    $remoteSize = -1
-    if ($tokens.Count -ge 5 -and $tokens[4] -match '^\d+$') { $remoteSize = [long]$tokens[4] }
+    $remoteSize = $sizes[$remoteDir + $u.Tmp]
     if ($remoteSize -ne $localSize) {
         Write-Host ("  [MISMATCH/UNKNOWN] {0}: remote {1} vs local {2} bytes" -f $u.Tmp, $remoteSize, $localSize) -ForegroundColor Red
         $allVerified = $false
     }
 }
-if (-not $allVerified) { Fail-Stage 'remote size verification failed or was UNKNOWN; refusing to rename to final names or create any trigger.' }
+if (-not $allVerified) {
+    Remove-RemotePaths $tmpRemotePaths -Why 'size verification mismatch'
+    Fail-Stage 'remote size verification failed or was UNKNOWN; this run''s temporary uploads were removed; no trigger was created.'
+}
 Write-Host 'Remote size verification: PASS (all three artifacts)' -ForegroundColor Green
 
-# Stage 3: rename temporary -> final (OpenSSH sftp rename fails if the target exists,
-# which is the desired no-clobber behaviour).
+# Step 3: download-back hash verification in an isolated local directory - the strongest
+# practical proof that the transfer completed intact (handles interrupted transfers and
+# silent corruption). A mismatch means a partially completed upload can NEVER initiate
+# validation: nothing is renamed and no trigger is created.
+$verifyDir = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-verify-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $verifyDir | Out-Null
+$hashesOk = $true
+try {
+    foreach ($u in $uploads) {
+        $localDest = Join-Path $verifyDir $u.Tmp
+        $sha = Get-SftpDownloaded -RemotePath ($remoteDir + $u.Tmp) -LocalDest $localDest
+        $expectedSha = Get-Sha256Hex $u.Local.Local
+        if ($null -eq $sha -or $sha -ne $expectedSha) {
+            Write-Host ("  [CORRUPT/MISSING] {0}: download-back verification failed." -f $u.Tmp) -ForegroundColor Red
+            $hashesOk = $false
+        }
+    }
+}
+finally { try { Remove-Item -LiteralPath $verifyDir -Recurse -Force -ErrorAction SilentlyContinue } catch { } }
+if (-not $hashesOk) {
+    Remove-RemotePaths $tmpRemotePaths -Why 'download-back hash mismatch'
+    Fail-Stage 'download-back hash verification failed; this run''s temporary uploads were removed; no final name was touched and no trigger was created.'
+}
+Write-Host 'Download-back hash verification: PASS (all three artifacts)' -ForegroundColor Green
+
+# Step 4: rename temporary -> final. OpenSSH sftp rename semantics for an EXISTING
+# target are NOT assumed (they vary: some servers refuse, some overwrite). Each rename
+# is followed by an explicit size verification of the final name, and the pre-rename
+# backup (above) protects the replaced content.
 $renameLines = @()
 foreach ($u in $uploads) { $renameLines += ('rename "{0}" "{1}"' -f ($remoteDir + $u.Tmp), ($remoteDir + $u.Local.Final)) }
 $code = Invoke-SftpBatch -Lines $renameLines -What 'rename to final names'
-if ($code -ne 0) { Fail-Stage "remote rename failed (exit $code); temporary uploads remain - inspect /staging/disk-analyzer/ before retrying." }
-
-# Stage 4: confirm finals are in place, then create the trigger (VALIDATE or DEPLOY-DRYRUN).
-$finalLines = @()
-foreach ($a in $artifacts) { $finalLines += ('ls -l "{0}"' -f $a.Remote) }
-$finalBatch = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-sftp-final-' + [Guid]::NewGuid().ToString('N') + '.txt')
-try {
-    $finalLines | Set-Content -LiteralPath $finalBatch -Encoding ascii
-    $finalOut = & $SftpPath -b $finalBatch ("{0}:" -f $ReleaseConfig.SftpAlias) 2>&1
-    $finalExit = $LASTEXITCODE
+if ($code -ne 0) {
+    Remove-RemotePaths $tmpRemotePaths -Why 'rename failed'
+    Fail-Stage ("remote rename failed (exit {0}); this run's temporary uploads were removed. Inspect {1} before retrying{2}." -f $code, $remoteDir, $(if ($backupMade.Count -gt 0) { "; replaced remote files were backed down to $backupDir" } else { '' }))
 }
-finally { try { Remove-Item -LiteralPath $finalBatch -Force } catch { } }
-if ($finalExit -ne 0) { Fail-Stage "final listing failed (exit $finalExit); trigger NOT created." }
 
+# Step 5: confirm finals are in place BY SIZE, then by download-back hash.
+$finalSizes = Get-SftpLsSizes -RemotePaths @($artifacts | ForEach-Object { $_.Remote })
+if ($null -eq $finalSizes) { Fail-Stage "final listing failed; the VALIDATE trigger was NOT created." }
 $finalsOk = $true
 foreach ($a in $artifacts) {
-    $found = @($finalOut | Where-Object { $_ -match [regex]::Escape($a.Final) }).Count
-    if ($found -lt 1) { Write-Host ("  [MISSING] {0}" -f $a.Final) -ForegroundColor Red; $finalsOk = $false }
+    $remoteSize = $finalSizes[$a.Remote]
+    $localSize = (Get-Item -LiteralPath $a.Local).Length
+    if ($remoteSize -ne $localSize) {
+        Write-Host ("  [MISSING/MISMATCH] {0}: remote {1} vs local {2} bytes" -f $a.Final, $remoteSize, $localSize) -ForegroundColor Red
+        $finalsOk = $false
+    }
 }
-if (-not $finalsOk) { Fail-Stage 'one or more final artifacts were not confirmed in place; trigger NOT created.' }
+if (-not $finalsOk) { Fail-Stage 'one or more final artifacts were not confirmed in place; the VALIDATE trigger was NOT created.' }
 
-# Trigger file: DEPLOY-DRYRUN for rehearsal, VALIDATE for staging; NEVER 'DEPLOY'.
-$triggerName = if ($Rehearse) { $ReleaseConfig.RehearseTriggerFile } else { $ReleaseConfig.ValidateTriggerFile }
-if ($triggerName -eq 'DEPLOY') { Fail-Stage 'internal error: trigger name must never be DEPLOY.' }
+$finalVerifyDir = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-final-verify-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $finalVerifyDir | Out-Null
+try {
+    foreach ($a in $artifacts) {
+        $localDest = Join-Path $finalVerifyDir $a.Final
+        $sha = Get-SftpDownloaded -RemotePath $a.Remote -LocalDest $localDest
+        $expectedSha = Get-Sha256Hex $a.Local
+        if ($null -eq $sha -or $sha -ne $expectedSha) {
+            Write-Host ("  [CORRUPT] {0}: final download-back verification failed." -f $a.Final) -ForegroundColor Red
+            $finalsOk = $false
+        }
+    }
+}
+finally { try { Remove-Item -LiteralPath $finalVerifyDir -Recurse -Force -ErrorAction SilentlyContinue } catch { } }
+if (-not $finalsOk) { Fail-Stage 'final artifact hash verification failed; the VALIDATE trigger was NOT created.' }
+Write-Host 'Final artifact verification (size + download-back hash): PASS' -ForegroundColor Green
+
+# Step 6: create the VALIDATE trigger ONLY after all finals are verified by hash.
 # Publication authorization hash = SHA-256 of the EXACT signed latest.json bytes (server contract).
 $triggerContent = ('{0}  {1}' -f (Get-Sha256Hex $manifestLocal), $targetVersion)
 $triggerLocal = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-trigger-' + [Guid]::NewGuid().ToString('N') + '.txt')
+$triggerTmp = $triggerName + '.upload-' + $guid
 try {
     Write-TextNoBom -Path $triggerLocal -Text $triggerContent
-    $triggerTmp = $triggerName + '.upload-' + $guid
-    $code = Invoke-SftpBatch -Lines @('put "{0}" "{1}"' -f $triggerLocal, ($remoteDir + $triggerTmp)) -What 'trigger upload'
-    if ($code -ne 0) { Fail-Stage "trigger upload failed (exit $code); artifacts are staged but the trigger was NOT created." }
+    $code = Invoke-SftpBatch -Lines @('put "{0}" "{1}"' -f (ConvertTo-SftpLocalPath $triggerLocal), ($remoteDir + $triggerTmp)) -What 'trigger upload'
+    if ($code -ne 0) { Remove-RemotePaths @(($remoteDir + $triggerTmp)) -Why 'trigger upload failed'; Fail-Stage "trigger upload failed (exit $code); artifacts are staged but the VALIDATE trigger was NOT created." }
     $code = Invoke-SftpBatch -Lines @('rename "{0}" "{1}"' -f ($remoteDir + $triggerTmp), ($remoteDir + $triggerName)) -What 'trigger rename'
-    if ($code -ne 0) { Fail-Stage "trigger rename failed (exit $code); artifacts are staged but the trigger was NOT confirmed." }
+    if ($code -ne 0) {
+        Remove-RemotePaths @(($remoteDir + $triggerTmp)) -Why 'trigger rename failed'
+        Fail-Stage "trigger rename failed (exit $code); artifacts are staged but the VALIDATE trigger was NOT confirmed."
+    }
+    # Verify the trigger content landed exactly (download-back comparison).
+    $triggerBack = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-trigger-back-' + [Guid]::NewGuid().ToString('N') + '.txt')
+    $sha = Get-SftpDownloaded -RemotePath ($remoteDir + $triggerName) -LocalDest $triggerBack
+    $expectedTriggerSha = Get-Sha256Hex $triggerLocal
+    if ($null -eq $sha -or $sha -ne $expectedTriggerSha) {
+        Fail-Stage "the VALIDATE trigger could not be verified in place (download-back mismatch); artifacts are staged - inspect $remoteDir."
+    }
+    try { Remove-Item -LiteralPath $triggerBack -Force } catch { }
 }
 finally { try { Remove-Item -LiteralPath $triggerLocal -Force } catch { } }
 
 Write-Host ''
 Write-Host ("=== Staged {0} {1} -> {2} ; trigger '{3}' created ===" -f $ReleaseConfig.AppName, $targetVersion, $remoteDir, $triggerName) -ForegroundColor Green
+if ($backupMade.Count -gt 0) {
+    Write-Host ("Replaced remote files were backed down to: {0}" -f $backupDir)
+}
 Write-Host 'IMPORTANT: SFTP success proves TRANSFER only. The server-side validation outcome is'
 Write-Host 'PENDING - confirm it on the server (validator logs / publication status) before any'
 Write-Host 'further step. This script never claims the validation succeeded.' -ForegroundColor Yellow
+Write-Host 'After the validation outcome is independently confirmed, request the rehearsal with:'
+Write-Host '  tools\Stage-Release.ps1 -Rehearse   (creates DEPLOY-DRYRUN; re-uploads NOTHING)' -ForegroundColor Yellow
 Write-ReleaseLog -Tool $toolName -Message ("staged {0}; trigger={1}; validation=PENDING" -f $targetVersion, $triggerName)
 exit 0

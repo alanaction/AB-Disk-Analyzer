@@ -52,23 +52,49 @@
 ## Release-automation toolchain self-test (2026-12-17, CURRENT)
 
 - **Command:** `powershell -NoProfile -ExecutionPolicy Bypass -File tools\Test-ReleaseAutomation.ps1`
-- **Result: 20 tests — PASS 20 / FAIL 0 / UNKNOWN 0 — harness exit 0** (production
-  baseline reachable and authenticated as 1.1.0 during the run, so no UNKNOWN rows were
-  needed).
-- Coverage: V1–V5 semantic versioning (no auto-downgrade, no duplicate increment, MAJOR
-  gate, VerifyOnly no-op), C1–C5 changelog management (pending section, duplicate/
-  credential/path refusals, release finalisation), P1–P2 prepare gate refusals, SG1–SG2
-  signing guards, S1–S4 staging (unsigned refusal, mocked-sftp rehearsal staging with
-  DEPLOY-DRYRUN and no DEPLOY trigger, failed-upload atomicity, -WhatIf zero transfers),
-  G1–G2 honest status reporting (PENDING never counted as success; tampered manifest
-  FAIL with non-zero exit). All tests run against fixture repos and a MOCKED sftp stub;
-  no production signing, no uploads, no triggers on any real server.
+- **Result (2026-12-17, after the security/reliability/correctness review hardening
+  expanded the suite from 20 to 42 tests): 42 tests — PASS 42 / FAIL 0 / UNKNOWN 0 /
+  SKIPPED 0 — harness exit 0.** The production baseline was reachable and authenticated
+  as 1.1.0 during the run, and the versioning baseline tests additionally use a fully
+  offline file:/// mock production baseline, so no UNKNOWN rows were needed.
+- Coverage (42): V1–V10 semantic versioning (auto-patch floor, explicit target, downgrade
+  refusal, MAJOR gate, typed APPROVE confirmation, VerifyOnly no-op, published-version
+  transition resetting stale classifications, newer-baseline refusal, offline
+  classification recording), C1–C5 changelog management (pending section, duplicate/
+  credential/path refusals, release finalisation), P1–P6 prepare (pending-state mismatch
+  refusal, malformed-version refusal, full isolated end-to-end preparation against a mock
+  baseline — 7 candidate files, ZIP single UNVERSIONED byte-identical entry, RELEASE-SUMMARY
+  contract — failing-test-suite gate exit 2, placeholder-free changelog, candidate never
+  overwritten), SG1–SG7 signing guards (missing candidate, existing signature, 16-check
+  pre-sign gate with empty-confirmation abort, 7-case tamper battery, stale executable,
+  in-process encrypted-key + PSS crypto round-trip, manifest verifier accept/reject),
+  S1–S12 staging through a MOCKED sftp stub (unsigned refusal, foreign-key refusal,
+  rehearsal-against-empty-remote refusal, failed-upload atomicity, -WhatIf zero transfers,
+  normal staging ordering, remote-collision local backup, idempotent repeat staging,
+  truncated-upload size catch, corrupt-upload download-back catch, rename-failure
+  atomicity, rehearsal creates ONLY DEPLOY-DRYRUN), G1–G2 honest status reporting
+  (PENDING never counted as success; tampered manifest FAIL with non-zero exit).
+  All tests run against fixture repos and a MOCKED sftp stub; no production signing, no
+  uploads, no triggers on any real server.
 - Bugs found and fixed by the harness during development (all now covered by passing
   tests): Stage-Release.ps1 stringified a pscustomobject when reading local artifact
   sizes (DriveNotFoundException); Stage-Release.ps1 renamed to bare final names instead
   of remote-directory-qualified names (would have landed finals in the SSH user's home
   directory on a real server); Get-FileHash / Get-AuthenticatedProductionManifest were
-  WhatIf-sensitive under -WhatIf (null-valued expression / false "baseline unavailable").
+  WhatIf-sensitive under -WhatIf (null-valued expression / false "baseline unavailable");
+  Prepare-Release.ps1 built its trust-needle DLL candidate paths with unparenthesized
+  string concatenation in Join-Path argument position (PowerShell argument mode treats a
+  bare '+' as a literal argument → PositionalParameterNotFound, P3 blocked); the
+  trust-needle search missed the RID-qualified build layout
+  (bin\Release\net8.0-windows\win-x64\); the harness called the non-existent
+  [System.IO.Compression.ZipFile]::ExtractToFile static (.NET Framework 5.1 has it only
+  as the ZipFileExtensions extension method).
+- Known environment limitation: the full signing SUCCESS path (masked password prompt →
+  signature written) cannot be automated — `Read-Host -AsSecureString` hangs forever when
+  stdin is piped/non-interactive, so the success path is human-only BY DESIGN. The harness
+  covers the crypto at the next level down: SG3 (gate refusals, empty confirmation aborts
+  before any key access) and SG6 (in-process RSA-3072/PSS-SHA256 sign/verify round-trip
+  with encrypted-key storage).
 
 ## Prepare-Release end-to-end verification (2026-12-17, CURRENT)
 

@@ -157,16 +157,22 @@ else {
         }
         catch { Add-Status 'Manifest contract' 'FAIL' $_.Exception.Message }
 
-        # zip byte-identity
+        # zip content contract: the ZIP must contain EXACTLY ONE file, named
+        # ABDiskAnalyzer.exe (unversioned, stable across future releases), which must be
+        # byte-identical to the standalone versioned exe.
         if ((Test-Path -LiteralPath $zipPath -PathType Leaf)) {
             $zipTmp = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-status-zip-' + [Guid]::NewGuid().ToString('N'))
             try {
                 New-Item -ItemType Directory -Path $zipTmp | Out-Null
                 Expand-Archive -LiteralPath $zipPath -DestinationPath $zipTmp -Force
-                $extracted = Join-Path $zipTmp $exeName
-                if ((Test-Path -LiteralPath $extracted -PathType Leaf) -and ((Get-Sha256Hex $extracted) -eq (Get-Sha256Hex $exePath))) {
-                    Add-Status 'ZIP byte-identity' 'PASS' 'ZIP-embedded exe is byte-identical to the standalone exe'
-                } else { Add-Status 'ZIP byte-identity' 'FAIL' 'ZIP-embedded exe differs from the standalone exe' }
+                $innerName = $ReleaseConfig.ExecutableBaseName + '.exe'
+                $entries = @(Get-ChildItem -LiteralPath $zipTmp -Recurse -File)
+                $extracted = Join-Path $zipTmp $innerName
+                if ($entries.Count -eq 1 -and (Test-Path -LiteralPath $extracted -PathType Leaf) -and (Get-Sha256Hex $extracted) -eq (Get-Sha256Hex $exePath)) {
+                    Add-Status 'ZIP byte-identity' 'PASS' ("ZIP contains exactly one file ({0}) byte-identical to the standalone exe" -f $innerName)
+                } elseif ($entries.Count -ne 1) {
+                    Add-Status 'ZIP byte-identity' 'FAIL' ("ZIP must contain exactly 1 entry ({0}); found {1}" -f $innerName, $entries.Count)
+                } else { Add-Status 'ZIP byte-identity' 'FAIL' ("ZIP-embedded exe differs from the standalone exe, or has an unexpected name (expected {0})" -f $innerName) }
             }
             catch { Add-Status 'ZIP byte-identity' 'UNKNOWN' $_.Exception.Message }
             finally { try { Remove-Item -LiteralPath $zipTmp -Recurse -Force } catch { } }

@@ -123,12 +123,17 @@ map, VERSIONING.md for the versioning policy, DEPLOYMENT.md for the production t
 - Production signing is HUMAN-OPERATOR ONLY (tools\Sign-PreparedRelease.ps1). Claude must
   never run it, never request or handle production passwords, and never generate or
   replace production keys.
-- Staging: tools\Stage-Release.ps1 (SFTP to /staging/disk-analyzer/; -Rehearse creates
-  only DEPLOY-DRYRUN; it hard-refuses to create VALIDATE or DEPLOY without explicit human
-  invocation). SFTP success proves transfer only — never claim server validation succeeded.
+- Staging: tools\Stage-Release.ps1 (SFTP to /staging/disk-analyzer/; uploads under unique
+  temp names, then remote size + download-back SHA-256 verification, no-clobber rename,
+  final + trigger download-back verification; local backup of any replaced remote finals;
+  -Rehearse uploads NOTHING except DEPLOY-DRYRUN and requires the artifacts to be already
+  staged; it hard-refuses to create VALIDATE or DEPLOY without explicit human invocation).
+  SFTP success proves transfer only — never claim server validation succeeded.
 - Status: tools\Get-ReleaseStatus.ps1 — report rows verbatim; unknown is never success.
-- Self-test: tools\Test-ReleaseAutomation.ps1 (20 tests, fixture repos + mocked sftp).
-  Run it after any change to the release tooling; record real results in TEST-RESULTS.md.
+- Self-test: tools\Test-ReleaseAutomation.ps1 (42 tests — V1–V10, C1–C5, P1–P6, SG1–SG7,
+  S1–S12, G1–G2; fixture repos + disposable in-memory signing keys + mocked sftp + offline
+  file:/// mock production baseline). Run it after any change to the release tooling;
+  record real results in TEST-RESULTS.md.
 - Natural-language commands ("Check the release status", "Update the version
   appropriately", "Prepare the next release", "Prepare release 1.2.0", "Prepare release
   notes", "Verify the prepared release", "Stage the signed release", "Run a deployment

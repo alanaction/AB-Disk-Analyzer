@@ -7,11 +7,16 @@
     Prepare-Release.ps1, Sign-PreparedRelease.ps1, Stage-Release.ps1 and
     Get-ReleaseStatus.ps1 using:
       * temporary fixture repositories (csproj / app.manifest / pending state / changelog);
-      * disposable in-memory RSA-3072 signing keys (NEVER production keys);
-      * a MOCKED sftp (stub-sftp.ps1 generated into a temp folder at runtime);
-      * production baseline checks use only read-only HTTPS authentication against the
-        real production manifest; if the network is unavailable those specific tests
-        are reported as UNKNOWN - never as success.
+      * a fully publishable fixture WPF-free console application (Product/Company metadata,
+        win-x64 publish profile, embedded trust-key needle) for end-to-end preparation tests;
+      * disposable in-memory RSA-3072 signing keys with keyOrigin="prod" (NEVER production keys);
+      * a MOCKED production baseline served over file:/// URLs (deterministic, offline, no
+        network dependency) - every tool accepts -ProductionManifestUrl / -ProductionSignatureUrl
+        seams, so baseline authentication is exercised cryptographically without touching
+        production infrastructure;
+      * a MOCKED sftp (stub-sftp.ps1 generated into a temp folder at runtime) implementing
+        put/rename/get/rm/ls -l with failure modes (fail-put, truncate-put, corrupt-put,
+        fail-rename) and per-test isolated remote roots.
 
     Hard rules honoured by this harness:
       * never accesses production private signing keys;
@@ -20,7 +25,7 @@
       * never creates production DEPLOY / VALIDATE / DEPLOY-DRYRUN triggers on a server;
       * never signs, publishes, merges, tags or changes version state of the real repo.
 
-    Exit code: 0 = no test FAILED (UNKNOWN/SKIPPED may remain when offline); 1 = >=1 FAIL.
+    Exit code: 0 = no test FAILED; 1 = >=1 FAIL.
 
 .EXAMPLE
     .\tools\Test-ReleaseAutomation.ps1
@@ -32,6 +37,7 @@ param(
 )
 
 . (Join-Path $PSScriptRoot 'ReleaseConfiguration.ps1')
+. (Join-Path $PSScriptRoot 'UpdateSigningCommon.ps1')
 $ErrorActionPreference = 'Continue'
 
 $script:Results = New-Object System.Collections.Generic.List[object]
@@ -48,9 +54,13 @@ function Add-Result([string]$Name, [string]$Status, [string]$Detail) {
     if ($Detail) { Write-Host ("       {0}" -f $Detail) -ForegroundColor DarkGray }
 }
 
-function Invoke-Tool([string]$ToolName, [string[]]$ToolArgs) {
+function Invoke-Tool([string]$ToolName, [string[]]$ToolArgs, [string[]]$StdinLines = $null) {
+    # Default stdin: a single empty line. Piped stdin makes Read-Host deterministic - an
+    # empty line yields '' immediately (never hangs), so interactive gates are testable
+    # without a console. Pass explicit lines ('APPROVE'/'WRONG'/'SIGN') to drive prompts.
     $toolPath = Join-Path $PSScriptRoot $ToolName
-    $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $toolPath @ToolArgs 2>&1
+    if ($null -eq $StdinLines) { $StdinLines = @('') }
+    $out = $StdinLines | & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $toolPath @ToolArgs 2>&1
     $code = $LASTEXITCODE
     return [pscustomobject]@{ Exit = $code; Output = (@($out) -join "`r`n") }
 }
@@ -100,6 +110,16 @@ function Get-FixtureCommonArgs([string]$Root) {
     )
 }
 
+function Get-FixtureBaselineArgs([string]$Root, $SigningFixture, $Baseline) {
+    return @(
+        '-ProjectRoot', $Root,
+        '-PendingStatePath', (Join-Path $Root 'tools\pending-release.json'),
+        '-ProductionManifestUrl', $Baseline.ManifestUrl,
+        '-ProductionSignatureUrl', $Baseline.SignatureUrl,
+        '-TrustKeyPath', $SigningFixture.TrustKeyPath
+    )
+}
+
 function Read-FixtureVersion([string]$Root) {
     $text = [System.IO.File]::ReadAllText((Join-Path $Root 'src\ABDiskAnalyzer\ABDiskAnalyzer.csproj'))
     if ($text -match '<Version>([^<]+)</Version>') { return $Matches[1] }
@@ -117,11 +137,19 @@ function Read-FixturePendingVersion([string]$Root) {
     try { return ([string]($text | ConvertFrom-Json).pendingVersion) } catch { return '' }
 }
 
-# Disposable RSA-3072 key pair for staging tests (NEVER production keys).
+function Read-FixturePendingClassification([string]$Root) {
+    $text = [System.IO.File]::ReadAllText((Join-Path $Root 'tools\pending-release.json'))
+    try { return ([string]($text | ConvertFrom-Json).classification) } catch { return '' }
+}
+
+# Disposable RSA-3072 key pair with keyOrigin="prod" (the tools fail closed on any
+# non-production trust material, so fixtures must present production-origin keys to be
+# accepted - they are disposable, in-memory and NEVER production keys). Also provides a
+# KeysDir layout matching %LOCALAPPDATA%\ABServers\SigningKeys\DiskAnalyzer so the
+# sign-gate tests exercise the real key-location contract (existence-only check).
 function New-DisposableSigningFixture([string]$Name) {
     $dir = Join-Path $fixtureRoot $Name
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    . (Join-Path $PSScriptRoot 'UpdateSigningCommon.ps1')
     $csp = [System.Security.Cryptography.RSA]::Create(3072)
     try {
         # includePrivateKey:=$true - the fixture signs with the private half; the public
@@ -132,9 +160,167 @@ function New-DisposableSigningFixture([string]$Name) {
     $rsa = New-Object System.Security.Cryptography.RSACng
     $rsa.ImportParameters($parameters)
     $spki = New-SpkiDer -Parameters $parameters
-    $trustXml = ('<?xml version="1.0" encoding="utf-8"?><UpdateTrustKey keyOrigin="test"><PublicKey>' + [Convert]::ToBase64String($spki) + '</PublicKey></UpdateTrustKey>')
-    Write-TextNoBom -Path (Join-Path $dir 'trust-key.xml') -Text $trustXml
-    return [pscustomobject]@{ Rsa = $rsa; TrustKeyPath = (Join-Path $dir 'trust-key.xml'); Dir = $dir }
+    $spkiB64 = [Convert]::ToBase64String($spki)
+    $trustXml = ('<?xml version="1.0" encoding="utf-8"?><UpdateTrustKey keyOrigin="prod"><PublicKey>' + $spkiB64 + '</PublicKey></UpdateTrustKey>')
+    $trustPath = Join-Path $dir 'update-trust-key.xml'
+    Write-TextNoBom -Path $trustPath -Text $trustXml
+    $keysDir = Join-Path $dir 'keys'
+    New-Item -ItemType Directory -Path $keysDir -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $keysDir 'ABDiskAnalyzer-Production.abkey'), 'DISPOSABLE TEST PLACEHOLDER - NOT production key material', (New-Object System.Text.UTF8Encoding($false)))
+    Copy-Item -LiteralPath $trustPath -Destination (Join-Path $keysDir 'update-trust-key.xml') -Force
+    $fp = Get-SpkiFingerprintHex -SpkiBase64 $spkiB64
+    return [pscustomobject]@{
+        Rsa = $rsa; TrustKeyPath = $trustPath; Dir = $dir; KeysDir = $keysDir
+        SpkiBase64 = $spkiB64; Fingerprint = $fp; Parameters = $parameters
+    }
+}
+
+# Mocked production baseline: a manifest satisfying the FULL Test-UpdateManifest contract,
+# signed with the fixture private key, served over file:/// URLs through the tools'
+# -ProductionManifestUrl / -ProductionSignatureUrl seams. Deterministic and offline.
+function New-MockProductionBaseline([string]$Name, $SigningFixture, [string]$Version) {
+    $dir = Join-Path $fixtureRoot ('baseline-' + $Name)
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $downloadUrl = $ReleaseConfig.DownloadUrlFormat.Replace('{ExecutableBaseName}', $ReleaseConfig.ExecutableBaseName).Replace('{Version}', $Version)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $hashBytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Version)) } finally { $sha.Dispose() }
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($b in $hashBytes) { [void]$sb.Append($b.ToString('x2')) }
+    $manifest = [ordered]@{
+        application     = $ReleaseConfig.AppName
+        version         = $Version
+        releaseDate     = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        downloadUrl     = $downloadUrl
+        releaseNotesUrl = $ReleaseConfig.ReleaseNotesUrl
+        sha256          = $sb.ToString()
+        fileSize        = 1024
+        mandatory       = $false
+        changelog       = @('mock production baseline entry')
+    }
+    $manifestPath = Join-Path $dir 'latest.json'
+    Write-TextNoBom -Path $manifestPath -Text ($manifest | ConvertTo-Json -Depth 5)
+    $bytes = [System.IO.File]::ReadAllBytes($manifestPath)
+    $sigBytes = $SigningFixture.Rsa.SignData($bytes, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pss)
+    $sigPath = Join-Path $dir 'latest.json.sig'
+    [System.IO.File]::WriteAllText($sigPath, [Convert]::ToBase64String($sigBytes), (New-Object System.Text.UTF8Encoding($false)))
+    return [pscustomobject]@{
+        Dir = $dir; ManifestPath = $manifestPath; SignaturePath = $sigPath; Version = $Version
+        ManifestUrl  = 'file:///' + ($manifestPath -replace '\\', '/')
+        SignatureUrl = 'file:///' + ($sigPath -replace '\\', '/')
+    }
+}
+
+# A fully publishable fixture application repository: consistent versions, Product/Company
+# metadata, an embedded trust-key needle, a win-x64 publish profile mirroring the real one,
+# a console test project (ABDA_FIXTURE_TESTS_FAIL=1 forces a failing run), a CHANGELOG with
+# the release section and a pending-release state. No .git => git checks not applicable.
+function New-PublishableFixtureApp([string]$Name, [string]$Version, $SigningFixture) {
+    $root = Join-Path $fixtureRoot $Name
+    $appDir = Join-Path $root 'src\ABDiskAnalyzer'
+    New-Item -ItemType Directory -Path $appDir -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $appDir 'Properties\PublishProfiles') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $root 'tests\ABDiskAnalyzer.Tests') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $root 'tools') -Force | Out-Null
+    $asm = $Version + '.0'
+    $csproj = @"
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Version>$Version</Version>
+    <FileVersion>$asm</FileVersion>
+    <AssemblyVersion>$asm</AssemblyVersion>
+    <Product>AB Disk Analyzer</Product>
+    <Company>ABServers</Company>
+    <AssemblyName>ABDiskAnalyzer</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="trust-spki.txt" />
+  </ItemGroup>
+</Project>
+"@
+    Write-TextNoBom -Path (Join-Path $appDir 'ABDiskAnalyzer.csproj') -Text $csproj
+    $program = @'
+using System.Threading;
+namespace ABDiskAnalyzerFixture
+{
+    public static class Program
+    {
+        public static void Main()
+        {
+            Thread.Sleep(Timeout.Infinite);
+        }
+    }
+}
+'@
+    Write-TextNoBom -Path (Join-Path $appDir 'Program.cs') -Text $program
+    Write-TextNoBom -Path (Join-Path $appDir 'trust-spki.txt') -Text $SigningFixture.SpkiBase64
+    $pubxml = @"
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <Configuration>Release</Configuration>
+    <Platform>x64</Platform>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <PublishTrimmed>false</PublishTrimmed>
+    <DebugType>embedded</DebugType>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+</Project>
+"@
+    Write-TextNoBom -Path (Join-Path $appDir 'Properties\PublishProfiles\win-x64.pubxml') -Text $pubxml
+    $appManifest = @"
+<?xml version="1.0" encoding="utf-8"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="$asm" name="ABDiskAnalyzer.app" />
+</assembly>
+"@
+    Write-TextNoBom -Path (Join-Path $appDir 'app.manifest') -Text $appManifest
+    $testsCsproj = @"
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+  </PropertyGroup>
+</Project>
+"@
+    Write-TextNoBom -Path (Join-Path $root 'tests\ABDiskAnalyzer.Tests\ABDiskAnalyzer.Tests.csproj') -Text $testsCsproj
+    $testsProgram = @'
+using System;
+namespace ABDiskAnalyzer.Tests
+{
+    public static class Program
+    {
+        public static void Main()
+        {
+            if (Environment.GetEnvironmentVariable("ABDA_FIXTURE_TESTS_FAIL") == "1")
+            {
+                Console.WriteLine("Passed: 0 / Failed: 1 / Skipped: 0");
+                Environment.Exit(1);
+            }
+            Console.WriteLine("Passed: 3 / Failed: 0 / Skipped: 0");
+        }
+    }
+}
+'@
+    Write-TextNoBom -Path (Join-Path $root 'tests\ABDiskAnalyzer.Tests\Program.cs') -Text $testsProgram
+    $changelog = "# CHANGELOG`r`n`r`n## $Version - 2026-12-17`r`n`r`n### Added`r`n- fixture release entry alpha`r`n- fixture release entry beta`r`n"
+    Write-TextNoBom -Path (Join-Path $root 'CHANGELOG.md') -Text $changelog
+    $state = [pscustomobject]@{
+        schemaVersion             = 1
+        pendingVersion            = $Version
+        classification            = 'minor'
+        baselineProductionVersion = '1.1.0'
+        lastUpdatedUtc            = ''
+        notes                    = 'automation fixture'
+    }
+    Write-TextNoBom -Path (Join-Path $root 'tools\pending-release.json') -Text ($state | ConvertTo-Json)
+    return $root
 }
 
 function New-SignedCandidateFixture([string]$Root, [string]$Version, $SigningFixture, [string]$ExeContent = 'disposable test executable bytes') {
@@ -166,7 +352,10 @@ function New-SignedCandidateFixture([string]$Root, [string]$Version, $SigningFix
     return $candidate
 }
 
-# Mocked sftp: a local stub implementing put/rename/ls -l against a directory tree.
+# Mocked sftp: a local stub implementing put/rename/get/rm/ls -l against per-test
+# isolated directory trees. Modes: normal | fail-put | truncate-put | corrupt-put |
+# fail-rename. Normal-mode rename is POSIX-overwrite (copy + delete) so repeated
+# staging works. Every batch line is appended to the log for ordering assertions.
 function New-SftpStub {
     $stubDir = Join-Path $fixtureRoot 'stub'
     New-Item -ItemType Directory -Path $stubDir -Force | Out-Null
@@ -184,6 +373,21 @@ function Map-Remote([string]$remote) {
     $rel = $remote.TrimStart('/') -replace '/', '\'
     return (Join-Path $root $rel)
 }
+function Write-RemoteBytes([string]$src, [string]$dst) {
+    $parent = Split-Path -Parent $dst
+    if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+    $bytes = [System.IO.File]::ReadAllBytes($src)
+    if ($mode -eq 'truncate-put' -and $bytes.Length -gt 0) {
+        $half = [int]($bytes.Length / 2)
+        if ($half -lt 1) { $half = 1 }
+        $bytes = $bytes[0..($half - 1)]
+    }
+    [System.IO.File]::WriteAllBytes($dst, $bytes)
+    if ($mode -eq 'corrupt-put') {
+        $b2 = [System.IO.File]::ReadAllBytes($dst)
+        if ($b2.Length -gt 0) { $b2[$b2.Length - 1] = ($b2[$b2.Length - 1] -bxor 0xFF); [System.IO.File]::WriteAllBytes($dst, $b2) }
+    }
+}
 $lines = @()
 if (Test-Path -LiteralPath $b -PathType Leaf) { $lines = @(Get-Content -LiteralPath $b) }
 foreach ($line in $lines) {
@@ -191,23 +395,41 @@ foreach ($line in $lines) {
     if (-not $line) { continue }
     if ($log) { Add-Content -LiteralPath $log -Value $line -Encoding ascii }
     if ($line -match '^put\s+"([^"]+)"\s+"([^"]+)"$') {
-        $src = $Matches[1]; $dst = Map-Remote $Matches[2]
         if ($mode -eq 'fail-put') { $fail = 1; continue }
+        Write-RemoteBytes $Matches[1] (Map-Remote $Matches[2])
+    }
+    elseif ($line -match '^rename\s+"([^"]+)"\s+"([^"]+)"$') {
+        if ($mode -eq 'fail-rename') { $fail = 1; continue }
+        $old = Map-Remote $Matches[1]; $new = Map-Remote $Matches[2]
+        if (-not (Test-Path -LiteralPath $old -PathType Leaf)) { $fail = 1; continue }
+        $parent = Split-Path -Parent $new
+        if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+        Copy-Item -LiteralPath $old -Destination $new -Force
+        Remove-Item -LiteralPath $old -Force
+    }
+    elseif ($line -match '^get\s+"([^"]+)"\s+"([^"]+)"$') {
+        $src = Map-Remote $Matches[1]; $dst = $Matches[2]
+        if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { $fail = 1; continue }
         $parent = Split-Path -Parent $dst
         if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
         Copy-Item -LiteralPath $src -Destination $dst -Force
     }
-    elseif ($line -match '^rename\s+"([^"]+)"\s+"([^"]+)"$') {
-        $old = Map-Remote $Matches[1]; $new = Map-Remote $Matches[2]
-        if (Test-Path -LiteralPath $new) { $fail = 1; continue }
-        if (-not (Test-Path -LiteralPath $old)) { $fail = 1; continue }
-        Move-Item -LiteralPath $old -Destination $new -Force
+    elseif ($line -match '^rm\s+"([^"]+)"$') {
+        $p = Map-Remote $Matches[1]
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { $fail = 1; continue }
+        Remove-Item -LiteralPath $p -Force
     }
     elseif ($line -match '^ls -l\s+"([^"]+)"$') {
         $p = Map-Remote $Matches[1]
         if (Test-Path -LiteralPath $p -PathType Leaf) {
             $fi = Get-Item -LiteralPath $p
             Write-Output ('-rw-r--r-- 1 stub stub ' + $fi.Length + ' Dec 17 00:00 ' + $fi.Name)
+        }
+        elseif (Test-Path -LiteralPath $p -PathType Container) {
+            foreach ($child in @(Get-ChildItem -LiteralPath $p -Force)) {
+                if ($child.PSIsContainer) { Write-Output ('drwxr-xr-x 1 stub stub 0 Dec 17 00:00 ' + $child.Name) }
+                else { Write-Output ('-rw-r--r-- 1 stub stub ' + $child.Length + ' Dec 17 00:00 ' + $child.Name) }
+            }
         }
         else { $fail = 1 }
     }
@@ -222,9 +444,18 @@ exit $fail
     return [pscustomobject]@{ StubPath = $stubPath; RemoteRoot = $remoteRoot }
 }
 
-function Set-StubMode([string]$Mode, [string]$LogFile) {
+function Set-StubEnv([string]$Mode, [string]$Root, [string]$Log) {
+    if ($Root) {
+        if (-not (Test-Path -LiteralPath $Root)) { New-Item -ItemType Directory -Path $Root -Force | Out-Null }
+        $env:STUB_SFTP_ROOT = $Root
+    }
     $env:STUB_SFTP_MODE = $Mode
-    if ($LogFile) { $env:STUB_SFTP_LOG = $LogFile } else { $env:STUB_SFTP_LOG = '' }
+    $env:STUB_SFTP_LOG = $Log
+}
+
+function Get-StubStagedDir {
+    $rel = $ReleaseConfig.RemoteStagingDir.TrimStart('/') -replace '/', '\'
+    return (Join-Path $env:STUB_SFTP_ROOT $rel)
 }
 
 # ---------- test runner ----------------------------------------------------------------------------------------
@@ -241,7 +472,6 @@ function Invoke-Test([string]$Name, [scriptblock]$Body) {
         Add-Result $Name 'FAIL' ("harness exception: " + $_.Exception.Message)
     }
 }
-
 # ---------- versioning tests (Update-Version.ps1) ----------------------------------------------------------------
 
 Invoke-Test 'V1 auto-patch floor retains pending version' {
@@ -275,7 +505,9 @@ Invoke-Test 'V4 major increment gated without approval' {
     $fxA = New-FixtureRepo 'v4a' -Version '1.2.0' -PendingVersion '1.2.0'
     $rA = Invoke-Tool 'Update-Version.ps1' ((@(Get-FixtureCommonArgs $fxA) + @('-ChangeType', 'Major')))
     $fxB = New-FixtureRepo 'v4b' -Version '1.2.0' -PendingVersion '1.2.0'
-    $rB = Invoke-Tool 'Update-Version.ps1' ((@(Get-FixtureCommonArgs $fxB) + @('-ChangeType', 'Major', '-ConfirmMajor')))
+    $signingB = New-DisposableSigningFixture 'v4b-keys'
+    $baselineB = New-MockProductionBaseline 'v4b' $signingB '1.1.0'
+    $rB = Invoke-Tool 'Update-Version.ps1' ((@(Get-FixtureBaselineArgs $fxB $signingB $baselineB) + @('-ChangeType', 'Major', '-ConfirmMajor')))
     $okA = ($rA.Exit -ne 0) -and ((Read-FixtureVersion $fxA) -eq '1.2.0')
     $okB = ($rB.Exit -eq 0) -and ((Read-FixtureVersion $fxB) -eq '2.0.0')
     if ($okA -and $okB) { return @{ Status = 'PASS'; Detail = 'unapproved MAJOR refused; -ConfirmMajor applied 2.0.0' } }
@@ -291,6 +523,55 @@ Invoke-Test 'V5 VerifyOnly leaves files unchanged' {
     if ($same) { for ($i = 0; $i -lt $before.Length; $i++) { if ($before[$i] -ne $after[$i]) { $same = $false; break } } }
     if ($same) { return @{ Status = 'PASS'; Detail = 'csproj bytes unchanged under -VerifyOnly' } }
     return @{ Status = 'FAIL'; Detail = 'csproj was modified by -VerifyOnly' }
+}
+
+Invoke-Test 'V6 typed major approval via stdin (APPROVE applies, anything else refuses)' {
+    $fxA = New-FixtureRepo 'v6a' -Version '1.2.0' -PendingVersion '1.2.0'
+    $rA = Invoke-Tool 'Update-Version.ps1' ((@(Get-FixtureCommonArgs $fxA) + @('-TargetVersion', '2.0.0'))) -StdinLines @('APPROVE')
+    $okA = ($rA.Exit -eq 0) -and ((Read-FixtureVersion $fxA) -eq '2.0.0') -and ((Read-FixtureManifestVersion $fxA) -eq '2.0.0.0') -and ((Read-FixturePendingVersion $fxA) -eq '2.0.0')
+    $fxB = New-FixtureRepo 'v6b' -Version '1.2.0' -PendingVersion '1.2.0'
+    $rB = Invoke-Tool 'Update-Version.ps1' ((@(Get-FixtureCommonArgs $fxB) + @('-TargetVersion', '2.0.0'))) -StdinLines @('WRONG')
+    $okB = ($rB.Exit -ne 0) -and ((Read-FixtureVersion $fxB) -eq '1.2.0') -and ($rB.Output -match 'not authorized')
+    if ($okA -and $okB) { return @{ Status = 'PASS'; Detail = 'typed APPROVE applied 2.0.0; wrong answer refused, version unchanged' } }
+    return @{ Status = 'FAIL'; Detail = ("approve exit {0} ver {1}; wrong exit {2} ver {3}" -f $rA.Exit, (Read-FixtureVersion $fxA), $rB.Exit, (Read-FixtureVersion $fxB)) }
+}
+
+Invoke-Test 'V7 published-version transition resets stale classification' {
+    $fx = New-FixtureRepo 'v7' -Version '1.2.0' -PendingVersion '1.2.0' -Classification 'minor'
+    $signing = New-DisposableSigningFixture 'v7-keys'
+    $baseline = New-MockProductionBaseline 'v7' $signing '1.2.0'
+    $r = Invoke-Tool 'Update-Version.ps1' ((@(Get-FixtureBaselineArgs $fx $signing $baseline) + @('-ChangeType', 'Auto')))
+    $ok = ($r.Exit -eq 0) -and ((Read-FixtureVersion $fx) -eq '1.2.0') -and ($r.Output -match 'transition detected') -and ((Read-FixturePendingClassification $fx) -eq 'none')
+    if ($ok) { return @{ Status = 'PASS'; Detail = 'authenticated production 1.2.0 == dev; stale classification reset to none; version preserved' } }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; csproj {1}; pending classification '{2}'; tail: {3}" -f $r.Exit, (Read-FixtureVersion $fx), (Read-FixturePendingClassification $fx), (@($r.Output -split "`r?`n" | Select-Object -Last 2) -join ' | ')) }
+}
+
+Invoke-Test 'V8 newer authenticated baseline refuses versioning' {
+    $fx = New-FixtureRepo 'v8' -Version '1.2.0' -PendingVersion '1.2.0'
+    $signing = New-DisposableSigningFixture 'v8-keys'
+    $baseline = New-MockProductionBaseline 'v8' $signing '1.3.0'
+    $r = Invoke-Tool 'Update-Version.ps1' ((@(Get-FixtureBaselineArgs $fx $signing $baseline) + @('-ChangeType', 'Auto')))
+    $ok = ($r.Exit -ne 0) -and ((Read-FixtureVersion $fx) -eq '1.2.0') -and ($r.Output -match 'NEWER than the development version')
+    if ($ok) { return @{ Status = 'PASS'; Detail = 'production 1.3.0 newer than dev 1.2.0; versioning refused, files unchanged' } }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; csproj {1}" -f $r.Exit, (Read-FixtureVersion $fx)) }
+}
+
+Invoke-Test 'V9 explicit target equal to published baseline refused' {
+    $fx = New-FixtureRepo 'v9' -Version '1.2.0' -PendingVersion '1.2.0'
+    $signing = New-DisposableSigningFixture 'v9-keys'
+    $baseline = New-MockProductionBaseline 'v9' $signing '1.2.0'
+    $r = Invoke-Tool 'Update-Version.ps1' ((@(Get-FixtureBaselineArgs $fx $signing $baseline) + @('-TargetVersion', '1.2.0')))
+    $ok = ($r.Exit -ne 0) -and ((Read-FixtureVersion $fx) -eq '1.2.0') -and ($r.Output -match 'never reuse/re-release')
+    if ($ok) { return @{ Status = 'PASS'; Detail = 'target equal to the authenticated production version refused' } }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; csproj {1}; tail: {2}" -f $r.Exit, (Read-FixtureVersion $fx), (@($r.Output -split "`r?`n" | Select-Object -Last 2) -join ' | ')) }
+}
+
+Invoke-Test 'V10 offline auto-minor preserves version, records classification' {
+    $fx = New-FixtureRepo 'v10' -Version '1.2.0' -PendingVersion '1.2.0' -Classification 'none'
+    $r = Invoke-Tool 'Update-Version.ps1' ((@(Get-FixtureCommonArgs $fx) + @('-ChangeType', 'Minor')))
+    $ok = ($r.Exit -eq 0) -and ((Read-FixtureVersion $fx) -eq '1.2.0') -and ((Read-FixturePendingClassification $fx) -eq 'minor') -and ($r.Output -match 'PRESERVED')
+    if ($ok) { return @{ Status = 'PASS'; Detail = 'offline: version preserved, classification recorded separately' } }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; csproj {1}; classification '{2}'" -f $r.Exit, (Read-FixtureVersion $fx), (Read-FixturePendingClassification $fx)) }
 }
 
 # ---------- changelog tests (Update-Changelog.ps1) ----------------------------------------------------------------
@@ -349,7 +630,7 @@ Invoke-Test 'C5 changelog release finalisation' {
     return @{ Status = 'FAIL'; Detail = ("exits {0}/{1}/{2}" -f $r1.Exit, $r2.Exit, $r3.Exit) }
 }
 
-# ---------- prepare-release refusal tests (Prepare-Release.ps1) ------------------------------------------------------
+# ---------- prepare-release tests (Prepare-Release.ps1) ----------------------------------------------------------
 
 Invoke-Test 'P1 prepare refuses version mismatch vs pending state' {
     $fx = New-FixtureRepo 'p1' -Version '1.2.0' -PendingVersion '1.2.0'
@@ -357,7 +638,7 @@ Invoke-Test 'P1 prepare refuses version mismatch vs pending state' {
     $r = Invoke-Tool 'Prepare-Release.ps1' @('-Version', '9.9.9', '-ProjectRoot', $fx, '-PendingStatePath', (Join-Path $fx 'tools\pending-release.json'), '-Workspace', $ws)
     $ok = ($r.Exit -ne 0) -and ($r.Output -match 'does not match the pending release state')
     if ($ok) { return @{ Status = 'PASS'; Detail = '9.9.9 refused before any build; exit code non-zero' } }
-    return @{ Status = 'FAIL'; Detail = ("exit {0}; output tail: {1}" -f $r.Exit, ($r.Output -split "`r?`n" | Select-Object -Last 1)) }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; output tail: {1}" -f $r.Exit, ($r.Output -split "`r`n" | Select-Object -Last 1)) }
 }
 
 Invoke-Test 'P2 prepare refuses malformed version' {
@@ -368,18 +649,129 @@ Invoke-Test 'P2 prepare refuses malformed version' {
     return @{ Status = 'FAIL'; Detail = 'malformed version was accepted' }
 }
 
-# ---------- sign refusal tests (Sign-PreparedRelease.ps1) ----------------------------------------------------------------
+# P3: successful isolated end-to-end preparation of a publishable fixture application.
+# Publishes via the win-x64 profile, runs the fixture test suite, and assembles the
+# candidate directory. Reused by the sign-gate tests (SG3-SG5) via $script:P3.
+Invoke-Test 'P3 successful isolated release preparation' {
+    $signing = New-DisposableSigningFixture 'p3-keys'
+    $fx = New-PublishableFixtureApp 'p3app' '1.2.0' $signing
+    $baseline = New-MockProductionBaseline 'p3' $signing '1.1.0'
+    $ws = Join-Path $fixtureRoot 'p3-workspace'
+    $tArgs = @('-Version', '1.2.0', '-ProjectRoot', $fx, '-PendingStatePath', (Join-Path $fx 'tools\pending-release.json'),
+        '-Workspace', $ws, '-TrustKeyPath', $signing.TrustKeyPath,
+        '-ApprovedTrustSpkiFingerprint', $signing.Fingerprint,
+        '-ProductionManifestUrl', $baseline.ManifestUrl, '-ProductionSignatureUrl', $baseline.SignatureUrl,
+        '-SkipGitChecks')
+    if ($env:ABDA_DEBUG_ARGS) { Write-Host ("DBG argcount={0}" -f $tArgs.Count); for ($i = 0; $i -lt $tArgs.Count; $i++) { Write-Host ("DBG [{0}] <{1}>" -f $i, $tArgs[$i]) } }
+    $r = Invoke-Tool 'Prepare-Release.ps1' $tArgs
+    $cand = Join-Path $ws '1.2.0'
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("exit {0}; tail: {1}" -f $r.Exit, (@($r.Output -split "`r`n" | Where-Object { $_.Trim() } | Select-Object -Last 4) -join ' | ')) }
+    foreach ($n in @('ABDiskAnalyzer-1.2.0.exe', 'ABDiskAnalyzer-1.2.0-win-x64.zip', 'ABDiskAnalyzer-1.2.0.exe.sha256',
+            'ABDiskAnalyzer-1.2.0-win-x64.zip.sha256', 'latest.json', 'RELEASE-SUMMARY.json', 'RELEASE-NOTES.md')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $cand $n))) { $problems += "missing $n" }
+    }
+    # ZIP internal naming: exactly one entry, ABDiskAnalyzer.exe (unversioned), byte-identical to the standalone exe
+    if ((Test-Path -LiteralPath (Join-Path $cand 'ABDiskAnalyzer-1.2.0-win-x64.zip'))) {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $cand 'ABDiskAnalyzer-1.2.0-win-x64.zip'))
+        try {
+            $entries = @($zip.Entries)
+            if ($entries.Count -ne 1) { $problems += ("ZIP has {0} entries" -f $entries.Count) }
+            elseif ($entries[0].FullName -ne 'ABDiskAnalyzer.exe') { $problems += ("ZIP entry is '{0}'" -f $entries[0].FullName) }
+            else {
+                $tmp = Join-Path $fixtureRoot 'p3-zipcheck'
+                New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+                # .NET Framework 5.1: ExtractToFile is an extension method - call it on ZipFileExtensions.
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0], (Join-Path $tmp 'ABDiskAnalyzer.exe'), $true)
+                $a = Get-Sha256Hex (Join-Path $tmp 'ABDiskAnalyzer.exe')
+                $b = Get-Sha256Hex (Join-Path $cand 'ABDiskAnalyzer-1.2.0.exe')
+                if ($a -ne $b) { $problems += 'ZIP exe not byte-identical to standalone' }
+            }
+        } finally { $zip.Dispose() }
+    }
+    # RELEASE-SUMMARY.json content contract
+    if ((Test-Path -LiteralPath (Join-Path $cand 'RELEASE-SUMMARY.json'))) {
+        try {
+            $sum = ([System.IO.File]::ReadAllText((Join-Path $cand 'RELEASE-SUMMARY.json'))) | ConvertFrom-Json
+            if ([string]$sum.testSuite -notmatch '3\s+passed\s*/\s*0\s+failed') { $problems += ("testSuite '{0}'" -f $sum.testSuite) }
+            if ([string]$sum.productionBaseline -ne '1.1.0') { $problems += ("productionBaseline '{0}'" -f $sum.productionBaseline) }
+            if (-not $sum.baselineAuthenticated) { $problems += 'baselineAuthenticated false' }
+            if ($sum.signed) { $problems += 'signed=true on an unsigned candidate' }
+            $exeSha = Get-Sha256Hex (Join-Path $cand 'ABDiskAnalyzer-1.2.0.exe')
+            $mJson = ([System.IO.File]::ReadAllText((Join-Path $cand 'latest.json'))) | ConvertFrom-Json
+            if ([string]$mJson.sha256 -ne $exeSha) { $problems += 'manifest sha256 != exe sha256' }
+        } catch { $problems += "summary parse: $($_.Exception.Message)" }
+    }
+    $stagingLeftovers = @(Get-ChildItem -LiteralPath $ws -Directory -Filter '.staging-*' -ErrorAction SilentlyContinue)
+    if ($stagingLeftovers.Count -gt 0) { $problems += ("{0} staging dirs left behind" -f $stagingLeftovers.Count) }
+    if ($problems.Count -eq 0) {
+        $script:P3 = [pscustomobject]@{ Root = $fx; Workspace = $ws; Candidate = $cand; Signing = $signing; Baseline = $baseline }
+        return @{ Status = 'PASS'; Detail = 'exe/zip/sha256/latest.json/RELEASE-SUMMARY/RELEASE-NOTES assembled; ZIP single unversioned entry byte-identical; summary contract OK' }
+    }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'P4 failing test suite blocks preparation (exit 2, no candidate, no staging leftovers)' {
+    $signing = New-DisposableSigningFixture 'p4-keys'
+    $fx = New-PublishableFixtureApp 'p4app' '1.2.0' $signing
+    $baseline = New-MockProductionBaseline 'p4' $signing '1.1.0'
+    $ws = Join-Path $fixtureRoot 'p4-workspace'
+    $env:ABDA_FIXTURE_TESTS_FAIL = '1'
+    try {
+        $r = Invoke-Tool 'Prepare-Release.ps1' @('-Version', '1.2.0', '-ProjectRoot', $fx, '-PendingStatePath', (Join-Path $fx 'tools\pending-release.json'),
+            '-Workspace', $ws, '-TrustKeyPath', $signing.TrustKeyPath, '-ApprovedTrustSpkiFingerprint', $signing.Fingerprint,
+            '-ProductionManifestUrl', $baseline.ManifestUrl, '-ProductionSignatureUrl', $baseline.SignatureUrl, '-SkipGitChecks')
+    } finally { Remove-Item Env:ABDA_FIXTURE_TESTS_FAIL -ErrorAction SilentlyContinue }
+    $noCandidate = -not (Test-Path -LiteralPath (Join-Path $ws '1.2.0'))
+    $noStaging = @(Get-ChildItem -LiteralPath $ws -Directory -Filter '.staging-*' -ErrorAction SilentlyContinue).Count -eq 0
+    $ok = ($r.Exit -eq 2) -and ($r.Output -match 'test suite failed') -and $noCandidate -and $noStaging
+    if ($ok) { return @{ Status = 'PASS'; Detail = 'exit 2; no candidate; no hidden staging dir left behind' } }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; noCandidate {1}; noStaging {2}; tail: {3}" -f $r.Exit, $noCandidate, $noStaging, (@($r.Output -split "`r`n" | Select-Object -Last 2) -join ' | ')) }
+}
+
+Invoke-Test 'P5 placeholder-free changelog required for release notes' {
+    $signing = New-DisposableSigningFixture 'p5-keys'
+    $fx = New-PublishableFixtureApp 'p5app' '1.2.0' $signing
+    $baseline = New-MockProductionBaseline 'p5' $signing '1.1.0'
+    $ws = Join-Path $fixtureRoot 'p5-workspace'
+    # overwrite the changelog with one that has NO 1.2.0 section (only an old one)
+    [System.IO.File]::WriteAllText((Join-Path $fx 'CHANGELOG.md'), "# CHANGELOG`r`n`r`n## 1.1.0 - 2026-12-16`r`n`r`n### Added`r`n- old entry`r`n", (New-Object System.Text.UTF8Encoding($false)))
+    $r = Invoke-Tool 'Prepare-Release.ps1' @('-Version', '1.2.0', '-ProjectRoot', $fx, '-PendingStatePath', (Join-Path $fx 'tools\pending-release.json'),
+        '-Workspace', $ws, '-TrustKeyPath', $signing.TrustKeyPath, '-ApprovedTrustSpkiFingerprint', $signing.Fingerprint,
+        '-ProductionManifestUrl', $baseline.ManifestUrl, '-ProductionSignatureUrl', $baseline.SignatureUrl, '-SkipGitChecks')
+    $ok = ($r.Exit -ne 0) -and ($r.Output -match 'meaningful release notes are REQUIRED') -and (-not (Test-Path -LiteralPath (Join-Path $ws '1.2.0')))
+    if ($ok) { return @{ Status = 'PASS'; Detail = 'missing changelog section refused before any build' } }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; tail: {1}" -f $r.Exit, (@($r.Output -split "`r`n" | Select-Object -Last 2) -join ' | ')) }
+}
+
+Invoke-Test 'P6 existing release candidate is never overwritten' {
+    $signing = New-DisposableSigningFixture 'p6-keys'
+    $fx = New-PublishableFixtureApp 'p6app' '1.2.0' $signing
+    $baseline = New-MockProductionBaseline 'p6' $signing '1.1.0'
+    $ws = Join-Path $fixtureRoot 'p6-workspace'
+    $cand = Join-Path $ws '1.2.0'
+    New-Item -ItemType Directory -Path $cand -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $cand 'keep-me.txt'), 'existing candidate content', (New-Object System.Text.UTF8Encoding($false)))
+    $r = Invoke-Tool 'Prepare-Release.ps1' @('-Version', '1.2.0', '-ProjectRoot', $fx, '-PendingStatePath', (Join-Path $fx 'tools\pending-release.json'),
+        '-Workspace', $ws, '-TrustKeyPath', $signing.TrustKeyPath, '-ApprovedTrustSpkiFingerprint', $signing.Fingerprint,
+        '-ProductionManifestUrl', $baseline.ManifestUrl, '-ProductionSignatureUrl', $baseline.SignatureUrl, '-SkipGitChecks')
+    $kept = (Test-Path -LiteralPath (Join-Path $cand 'keep-me.txt'))
+    $ok = ($r.Exit -ne 0) -and ($r.Output -match 'never overwrite existing release candidates') -and $kept
+    if ($ok) { return @{ Status = 'PASS'; Detail = 'pre-existing candidate refused; its content preserved' } }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; kept {1}; tail: {2}" -f $r.Exit, $kept, (@($r.Output -split "`r`n" | Select-Object -Last 2) -join ' | ')) }
+}
+
+# ---------- sign-gate tests (Sign-PreparedRelease.ps1) ----------------------------------------------------------------
 
 Invoke-Test 'SG1 sign refuses missing candidate' {
     $fx = New-FixtureRepo 'sg1'
     $ws = Join-Path $fixtureRoot 'sg1-workspace'
     New-Item -ItemType Directory -Path $ws -Force | Out-Null
     $r = Invoke-Tool 'Sign-PreparedRelease.ps1' @('-Version', '1.2.0', '-Workspace', $ws, '-ProjectRoot', $fx, '-PendingStatePath', (Join-Path $fx 'tools\pending-release.json'), '-KeysDir', (Join-Path $fixtureRoot 'sg1-no-keys'))
-    # Accept either refusal (missing candidate, or the human-operator guard when the
-    # harness runs without an interactive session) - both are refusal-before-prompt.
-    $ok = ($r.Exit -ne 0) -and ($r.Output -match 'prepared manifest not found|HUMAN-OPERATOR')
+    $ok = ($r.Exit -ne 0) -and ($r.Output -match 'candidate directory not found|HUMAN-OPERATOR')
     if ($ok) { return @{ Status = 'PASS'; Detail = 'missing candidate refused before any prompt or key access' } }
-    return @{ Status = 'FAIL'; Detail = ("exit {0}" -f $r.Exit) }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; tail: {1}" -f $r.Exit, (@($r.Output -split "`r`n" | Select-Object -Last 2) -join ' | ')) }
 }
 
 Invoke-Test 'SG2 sign refuses to overwrite existing signature' {
@@ -392,109 +784,392 @@ Invoke-Test 'SG2 sign refuses to overwrite existing signature' {
     $r = Invoke-Tool 'Sign-PreparedRelease.ps1' @('-Version', '1.2.0', '-Workspace', $ws, '-ProjectRoot', $fx, '-PendingStatePath', (Join-Path $fx 'tools\pending-release.json'), '-KeysDir', (Join-Path $fixtureRoot 'sg2-no-keys'))
     $ok = ($r.Exit -ne 0) -and ($r.Output -match 'ALREADY EXISTS|HUMAN-OPERATOR')
     if ($ok) { return @{ Status = 'PASS'; Detail = 'existing signature never overwritten' } }
-    return @{ Status = 'FAIL'; Detail = ("exit {0}" -f $r.Exit) }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; tail: {1}" -f $r.Exit, (@($r.Output -split "`r`n" | Select-Object -Last 2) -join ' | ')) }
 }
 
-# ---------- staging tests (Stage-Release.ps1, mocked sftp) ----------------------------------------------------------------
+# SG3: the full 16-check pre-sign validation runs against the REAL candidate produced by P3,
+# then the human-confirmation gate must refuse on empty stdin WITHOUT signing anything.
+Invoke-Test 'SG3 pre-sign gate: all validations pass, empty confirmation aborts, nothing signed' {
+    if (-not $script:P3) { return @{ Status = 'SKIPPED'; Detail = 'P3 (successful preparation) unavailable; gate-refusal test needs a real candidate' } }
+    $p3 = $script:P3
+    $sig = Join-Path $p3.Candidate 'latest.json.sig'
+    if (Test-Path -LiteralPath $sig) { Remove-Item -LiteralPath $sig -Force }
+    $r = Invoke-Tool 'Sign-PreparedRelease.ps1' @('-Version', '1.2.0', '-Workspace', $p3.Workspace, '-ProjectRoot', $p3.Root,
+        '-PendingStatePath', (Join-Path $p3.Root 'tools\pending-release.json'), '-KeysDir', $p3.Signing.KeysDir,
+        '-TrustKeyPath', $p3.Signing.TrustKeyPath, '-ApprovedTrustSpkiFingerprint', $p3.Signing.Fingerprint,
+        '-ProductionManifestUrl', $p3.Baseline.ManifestUrl, '-ProductionSignatureUrl', $p3.Baseline.SignatureUrl) -StdinLines @('')
+    $gatePassed = $r.Output -match 'All pre-sign validations passed\.'
+    $refused = $r.Output -match 'human confirmation not given; nothing was signed\.'
+    $noSig = -not (Test-Path -LiteralPath $sig)
+    $ok = ($r.Exit -ne 0) -and $gatePassed -and $refused -and $noSig
+    if ($ok) { return @{ Status = 'PASS'; Detail = '16 checks passed; confirmation gate refused; no signature produced' } }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; gatePassed {1}; refused {2}; noSig {3}; tail: {4}" -f $r.Exit, $gatePassed, $refused, $noSig, (@($r.Output -split "`r`n" | Select-Object -Last 3) -join ' | ')) }
+}
+
+# SG4: tamper battery - each subcase gets its own pristine copy of the P3 candidate.
+Invoke-Test 'SG4 tamper battery: every modified candidate component is refused' {
+    if (-not $script:P3) { return @{ Status = 'SKIPPED'; Detail = 'P3 unavailable; tamper battery needs a real candidate' } }
+    $p3 = $script:P3
+    $results = @()
+    $tamperRoot = Join-Path $fixtureRoot 'sg4-tamper'
+    New-Item -ItemType Directory -Path $tamperRoot -Force | Out-Null
+
+    function New-TamperCase([string]$Name) {
+        $parent = Join-Path $tamperRoot $Name
+        $cand = Join-Path $parent '1.2.0'
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        Copy-Item -LiteralPath $p3.Candidate -Destination $cand -Recurse -Force
+        return @{ Parent = $parent; Candidate = $cand }
+    }
+    function Invoke-SignCase($Case) {
+        return Invoke-Tool 'Sign-PreparedRelease.ps1' @('-Version', '1.2.0', '-Workspace', $Case.Parent, '-ProjectRoot', $p3.Root,
+            '-PendingStatePath', (Join-Path $p3.Root 'tools\pending-release.json'), '-KeysDir', $p3.Signing.KeysDir,
+            '-TrustKeyPath', $p3.Signing.TrustKeyPath, '-ApprovedTrustSpkiFingerprint', $p3.Signing.Fingerprint,
+            '-ProductionManifestUrl', $p3.Baseline.ManifestUrl, '-ProductionSignatureUrl', $p3.Baseline.SignatureUrl) -StdinLines @('')
+    }
+
+    # (a) missing RELEASE-SUMMARY.json
+    $c = New-TamperCase 'a-missing-summary'
+    Remove-Item -LiteralPath (Join-Path $c.Candidate 'RELEASE-SUMMARY.json') -Force
+    $r = Invoke-SignCase $c
+    $results += , @{ N = 'a'; Ok = (($r.Exit -ne 0) -and ($r.Output -match 'RELEASE-SUMMARY.json not found in the candidate directory')) }
+
+    # (b) modified candidate executable (one appended byte)
+    $c = New-TamperCase 'b-modified-exe'
+    $exePath = Join-Path $c.Candidate 'ABDiskAnalyzer-1.2.0.exe'
+    $bytes = [System.IO.File]::ReadAllBytes($exePath)
+    [System.IO.File]::WriteAllBytes($exePath, ($bytes + [byte[]]@(0x00)))
+    $r = Invoke-SignCase $c
+    $results += , @{ N = 'b'; Ok = (($r.Exit -ne 0) -and ($r.Output -match "SHA-256 does not match the release summary")) }
+
+    # (c) extra file injected into the ZIP (+ summary zip hash recomputed so ONLY the single-file check can catch it)
+    $c = New-TamperCase 'c-extra-zip-entry'
+    $zipPath = Join-Path $c.Candidate 'ABDiskAnalyzer-1.2.0-win-x64.zip'
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $extra = Join-Path $fixtureRoot 'sg4-extra.txt'
+    [System.IO.File]::WriteAllText($extra, 'injected', (New-Object System.Text.UTF8Encoding($false)))
+    $za = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Update)
+    try { [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($za, $extra, 'extra.txt') } finally { $za.Dispose() }
+    $sumPath = Join-Path $c.Candidate 'RELEASE-SUMMARY.json'
+    $sumText = [System.IO.File]::ReadAllText($sumPath)
+    $sum = $sumText | ConvertFrom-Json
+    $sum.artifacts.zip.sha256 = Get-Sha256Hex $zipPath
+    Write-TextNoBom -Path $sumPath -Text ($sum | ConvertTo-Json -Depth 8)
+    $r = Invoke-SignCase $c
+    $results += , @{ N = 'c'; Ok = (($r.Exit -ne 0) -and ($r.Output -match 'must contain EXACTLY ONE file')) }
+
+    # (d) corrupted manifest JSON
+    $c = New-TamperCase 'd-bad-manifest'
+    [System.IO.File]::WriteAllText((Join-Path $c.Candidate 'latest.json'), '{not valid json', (New-Object System.Text.UTF8Encoding($false)))
+    $r = Invoke-SignCase $c
+    $results += , @{ N = 'd'; Ok = (($r.Exit -ne 0) -and ($r.Output -match 'prepared manifest is not valid JSON')) }
+
+    # (e) manifest downloadUrl not the approved production URL
+    $c = New-TamperCase 'e-bad-url'
+    $mp = Join-Path $c.Candidate 'latest.json'
+    $m = ([System.IO.File]::ReadAllText($mp)) | ConvertFrom-Json
+    $m.downloadUrl = 'https://evil.example.invalid/ABDiskAnalyzer-1.2.0.exe'
+    Write-TextNoBom -Path $mp -Text ($m | ConvertTo-Json -Depth 6)
+    $r = Invoke-SignCase $c
+    $results += , @{ N = 'e'; Ok = (($r.Exit -ne 0) -and ($r.Output -match 'is not exactly the approved production URL')) }
+
+    # (f) application trust key with keyOrigin != prod
+    $c = New-TamperCase 'f-test-origin-key'
+    $testKey = Join-Path $tamperRoot 'test-origin-trust-key.xml'
+    $orig = [System.IO.File]::ReadAllText($p3.Signing.TrustKeyPath)
+    [System.IO.File]::WriteAllText($testKey, ($orig -replace 'keyOrigin="prod"', 'keyOrigin="test"'), (New-Object System.Text.UTF8Encoding($false)))
+    $r = Invoke-Tool 'Sign-PreparedRelease.ps1' @('-Version', '1.2.0', '-Workspace', $c.Parent, '-ProjectRoot', $p3.Root,
+        '-PendingStatePath', (Join-Path $p3.Root 'tools\pending-release.json'), '-KeysDir', $p3.Signing.KeysDir,
+        '-TrustKeyPath', $testKey, '-ApprovedTrustSpkiFingerprint', $p3.Signing.Fingerprint,
+        '-ProductionManifestUrl', $p3.Baseline.ManifestUrl, '-ProductionSignatureUrl', $p3.Baseline.SignatureUrl) -StdinLines @('')
+    $results += , @{ N = 'f'; Ok = (($r.Exit -ne 0) -and ($r.Output -match "keyOrigin='test', not 'prod'")) }
+
+    # (g) wrong approved SPKI fingerprint
+    $c = New-TamperCase 'g-wrong-fingerprint'
+    $r = Invoke-Tool 'Sign-PreparedRelease.ps1' @('-Version', '1.2.0', '-Workspace', $c.Parent, '-ProjectRoot', $p3.Root,
+        '-PendingStatePath', (Join-Path $p3.Root 'tools\pending-release.json'), '-KeysDir', $p3.Signing.KeysDir,
+        '-TrustKeyPath', $p3.Signing.TrustKeyPath, '-ApprovedTrustSpkiFingerprint', ('0' * 64),
+        '-ProductionManifestUrl', $p3.Baseline.ManifestUrl, '-ProductionSignatureUrl', $p3.Baseline.SignatureUrl) -StdinLines @('')
+    $results += , @{ N = 'g'; Ok = (($r.Exit -ne 0) -and ($r.Output -match 'does not match the approved fingerprint')) }
+
+    $bad = @($results | Where-Object { -not $_.Ok })
+    if ($bad.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'all 7 tamper subcases refused (summary/exe/zip/manifest/url/origin/fingerprint)' } }
+    return @{ Status = 'FAIL'; Detail = ('subcase(s) ' + (($bad | ForEach-Object { $_.N }) -join ',') + ' not refused as expected') }
+}
+
+# SG5: stale executable detection - an exe built for an OLD version must be refused.
+Invoke-Test 'SG5 stale executable (old file version) is refused' {
+    if (-not $script:P3) { return @{ Status = 'SKIPPED'; Detail = 'P3 unavailable; stale-exe test needs a real candidate' } }
+    $p3 = $script:P3
+    $exePath = Join-Path $p3.Candidate 'ABDiskAnalyzer-1.2.0.exe'
+    $original = [System.IO.File]::ReadAllBytes($exePath)
+    try {
+        $old = New-PublishableFixtureApp 'sg5app' '1.1.0' $p3.Signing
+        & dotnet build (Join-Path $old 'src\ABDiskAnalyzer\ABDiskAnalyzer.csproj') -c Release --nologo -v q 2>&1 | Out-Null
+        $oldExe = Join-Path $old 'src\ABDiskAnalyzer\bin\Release\net8.0-windows\ABDiskAnalyzer.exe'
+        if (-not (Test-Path -LiteralPath $oldExe)) { return @{ Status = 'FAIL'; Detail = 'fixture 1.1.0 build did not produce an executable' } }
+        [System.IO.File]::WriteAllBytes($exePath, ([System.IO.File]::ReadAllBytes($oldExe)))
+        $r = Invoke-Tool 'Sign-PreparedRelease.ps1' @('-Version', '1.2.0', '-Workspace', $p3.Workspace, '-ProjectRoot', $p3.Root,
+            '-PendingStatePath', (Join-Path $p3.Root 'tools\pending-release.json'), '-KeysDir', $p3.Signing.KeysDir,
+            '-TrustKeyPath', $p3.Signing.TrustKeyPath, '-ApprovedTrustSpkiFingerprint', $p3.Signing.Fingerprint,
+            '-ProductionManifestUrl', $p3.Baseline.ManifestUrl, '-ProductionSignatureUrl', $p3.Baseline.SignatureUrl) -StdinLines @('')
+        $ok = ($r.Exit -ne 0) -and ($r.Output -match 'STALE or mismatched executable')
+        if ($ok) { return @{ Status = 'PASS'; Detail = 'exe with file version 1.1.0.0 refused as STALE' } }
+        return @{ Status = 'FAIL'; Detail = ("exit {0}; tail: {1}" -f $r.Exit, (@($r.Output -split "`r`n" | Select-Object -Last 2) -join ' | ')) }
+    }
+    finally { [System.IO.File]::WriteAllBytes($exePath, $original) }
+}
+
+# SG6: in-process crypto contract - encrypted private key roundtrip + PSS sign/verify against the SPKI trust key.
+Invoke-Test 'SG6 in-process crypto: encrypted key roundtrip and PSS sign/verify' {
+    $signing = New-DisposableSigningFixture 'sg6-keys'
+    try {
+        $keyPath = Join-Path $signing.Dir 'roundtrip.abkey'
+        Save-EncryptedPrivateKey -Path $keyPath -Parameters $signing.Parameters -Password 'disposable-test-password'
+        $back = Read-EncryptedPrivateKey -Path $keyPath -Password 'disposable-test-password'
+        $modSame = ($null -ne $back) -and (@($back.Modulus) -join ',') -eq (@($signing.Parameters.Modulus) -join ',')
+        $wrongPwThrew = $false
+        try { Read-EncryptedPrivateKey -Path $keyPath -Password 'wrong-password' | Out-Null } catch { $wrongPwThrew = $true }
+        $data = [System.Text.Encoding]::UTF8.GetBytes('AB Disk Analyzer release automation crypto probe')
+        $sig = $signing.Rsa.SignData($data, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pss)
+        $pubParams = ConvertFrom-SpkiDer -Spki ([System.Convert]::FromBase64String($signing.SpkiBase64))
+        $pub = New-Object System.Security.Cryptography.RSACng
+        $pub.ImportParameters($pubParams)
+        $verified = $pub.VerifyData($data, $sig, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pss)
+        $ok = $modSame -and $wrongPwThrew -and $verified
+        if ($ok) { return @{ Status = 'PASS'; Detail = 'key roundtrip exact; wrong password rejected; PSS signature verifies against the SPKI public half' } }
+        return @{ Status = 'FAIL'; Detail = ("modSame {0}; wrongPwThrew {1}; verified {2}" -f $modSame, $wrongPwThrew, $verified) }
+    }
+    finally { $signing.Rsa.Dispose() }
+}
+
+# SG7: Test-UpdateManifest.ps1 accepts the mock baseline and rejects a tampered manifest.
+Invoke-Test 'SG7 manifest verifier accepts authentic, rejects tampered' {
+    $signing = New-DisposableSigningFixture 'sg7-keys'
+    $baseline = New-MockProductionBaseline 'sg7' $signing '1.2.0'
+    $r = Invoke-Tool 'Test-UpdateManifest.ps1' @('-ManifestPath', $baseline.ManifestPath, '-SignaturePath', $baseline.SignaturePath,
+        '-TrustKeyPath', $signing.TrustKeyPath, '-ExpectedApplication', 'AB Disk Analyzer', '-TrustedHosts', 'abservers.com')
+    $okGood = ($r.Exit -eq 0)
+    $bytes = [System.IO.File]::ReadAllBytes($baseline.ManifestPath)
+    $bytes[10] = $bytes[10] -bxor 0xFF
+    [System.IO.File]::WriteAllBytes($baseline.ManifestPath, $bytes)
+    $r2 = Invoke-Tool 'Test-UpdateManifest.ps1' @('-ManifestPath', $baseline.ManifestPath, '-SignaturePath', $baseline.SignaturePath,
+        '-TrustKeyPath', $signing.TrustKeyPath, '-ExpectedApplication', 'AB Disk Analyzer', '-TrustedHosts', 'abservers.com')
+    $okBad = ($r2.Exit -ne 0)
+    if ($okGood -and $okBad) { return @{ Status = 'PASS'; Detail = 'authentic manifest accepted; single-byte tamper rejected' } }
+    return @{ Status = 'FAIL'; Detail = ("good exit {0}; tampered exit {1}" -f $r.Exit, $r2.Exit) }
+}
+
+# ---------- staging tests (Stage-Release.ps1, fully mocked sftp, mocked production baseline) ----------------------------
 
 $stub = New-SftpStub
 
-# Production baseline availability is probed once (read-only HTTPS). Staging tests that
-# require an authenticated baseline report UNKNOWN - never FAIL, never success - when
-# the network is unavailable.
-$script:Baseline = $null
-try { $script:Baseline = Get-AuthenticatedProductionManifest } catch { $script:Baseline = $null }
-$script:BaselineAvailable = ($null -ne $script:Baseline)
-
-Invoke-Test 'S1 staging refuses unsigned candidate' {
-    $fx = New-FixtureRepo 's1' -Version '1.2.0' -PendingVersion '1.2.0'
-    $ws = Join-Path $fixtureRoot 's1-workspace'
+function New-StagingTestContext([string]$Name, [string]$BaselineVersion = '1.1.0') {
+    $fx = New-FixtureRepo ($Name + '-fx') -Version '1.2.0' -PendingVersion '1.2.0'
+    $ws = Join-Path $fixtureRoot ($Name + '-ws')
     New-Item -ItemType Directory -Path $ws -Force | Out-Null
-    New-SignedCandidateFixture $ws '1.2.0' $null | Out-Null   # no signing fixture => unsigned candidate
-    $r = Invoke-Tool 'Stage-Release.ps1' @('-Version', '1.2.0', '-Workspace', $ws, '-PendingStatePath', (Join-Path $fx 'tools\pending-release.json'), '-SftpPath', $stub.StubPath)
-    # Stage-Release requires all three artifacts; an unsigned candidate is refused at the
-    # artifact-completeness check (missing latest.json.sig) or the signature check.
-    $ok = ($r.Exit -ne 0) -and ($r.Output -match 'refusing to stage|required candidate artifact missing')
-    if ($ok) { return @{ Status = 'PASS'; Detail = 'unsigned candidate refused before any transfer' } }
-    return @{ Status = 'FAIL'; Detail = ("exit {0}; tail: {1}" -f $r.Exit, (@($r.Output -split "`r?`n" | Select-Object -Last 2) -join ' | ')) }
+    $signing = New-DisposableSigningFixture ($Name + '-keys')
+    New-SignedCandidateFixture $ws '1.2.0' $signing | Out-Null
+    $baseline = New-MockProductionBaseline $Name $signing $BaselineVersion
+    $remote = Join-Path $fixtureRoot ($Name + '-remote')
+    Set-StubEnv 'normal' $remote ''
+    $common = @('-Version', '1.2.0', '-Workspace', $ws, '-PendingStatePath', (Join-Path $fx 'tools\pending-release.json'),
+        '-ProjectRoot', $fx, '-SftpPath', $stub.StubPath, '-TrustKeyPath', $signing.TrustKeyPath,
+        '-ProductionManifestUrl', $baseline.ManifestUrl, '-ProductionSignatureUrl', $baseline.SignatureUrl)
+    return [pscustomobject]@{ Fx = $fx; Ws = $ws; Signing = $signing; Baseline = $baseline; Remote = $remote; Common = $common }
 }
 
-Invoke-Test 'S2 rehearsal staging via mocked sftp (network baseline)' {
-    $fx = New-FixtureRepo 's2' -Version '1.2.0' -PendingVersion '1.2.0'
-    $ws = Join-Path $fixtureRoot 's2-workspace'
-    New-Item -ItemType Directory -Path $ws -Force | Out-Null
-    $signing = New-DisposableSigningFixture 's2-keys'
-    New-SignedCandidateFixture $ws '1.2.0' $signing | Out-Null
-    Set-StubMode 'normal' ''
-    $r = Invoke-Tool 'Stage-Release.ps1' @('-Version', '1.2.0', '-Rehearse', '-Workspace', $ws, '-PendingStatePath', (Join-Path $fx 'tools\pending-release.json'), '-SftpPath', $stub.StubPath, '-TrustKeyPath', $signing.TrustKeyPath)
-    if ($r.Exit -ne 0) {
-        if ($r.Output -match 'production baseline could not be authenticated') {
-            return @{ Status = 'UNKNOWN'; Detail = 'production baseline unavailable (offline?); staging gate correctly BLOCKED - re-run online to exercise the transfer path' }
-        }
-        return @{ Status = 'FAIL'; Detail = ("exit {0}; tail: {1}" -f $r.Exit, (@($r.Output -split "`r?`n" | Select-Object -Last 2) -join ' | ')) }
-    }
-    # assertions on the mocked remote
-    $remote = $stub.RemoteRoot
-    $stagedRel = $ReleaseConfig.RemoteStagingDir.TrimStart('/') -replace '/', '\'
-    $stagedDir = Join-Path $remote $stagedRel
-    $expected = @('ABDiskAnalyzer-1.2.0.exe', 'latest.json', 'latest.json.sig', $ReleaseConfig.RehearseTriggerFile)
-    $missing = @()
-    foreach ($n in $expected) { if (-not (Test-Path -LiteralPath (Join-Path $stagedDir $n))) { $missing += $n } }
-    $deployExists = Test-Path -LiteralPath (Join-Path $stagedDir 'DEPLOY')
-    $ok = ($missing.Count -eq 0) -and (-not $deployExists)
-    $detail = if ($ok) { 'exe/latest.json/latest.json.sig + DEPLOY-DRYRUN present; no DEPLOY trigger' } else { ("missing: [{0}]; DEPLOY exists: {1}" -f ($missing -join ','), $deployExists) }
-    if ($ok) { return @{ Status = 'PASS'; Detail = $detail } }
-    return @{ Status = 'FAIL'; Detail = $detail }
+Invoke-Test 'S1 staging refuses unsigned candidate before any transfer' {
+    $ctx = New-StagingTestContext 's1'
+    Remove-Item -LiteralPath (Join-Path $ctx.Ws '1.2.0\latest.json.sig') -Force
+    $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common
+    $staged = @(Get-ChildItem -LiteralPath (Get-StubStagedDir) -File -ErrorAction SilentlyContinue)
+    $ok = ($r.Exit -ne 0) -and ($r.Output -match 'required candidate artifact missing') -and ($staged.Count -eq 0)
+    if ($ok) { return @{ Status = 'PASS'; Detail = 'unsigned candidate refused; remote staging dir untouched' } }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; staged {1}; tail: {2}" -f $r.Exit, $staged.Count, (@($r.Output -split "`r`n" | Select-Object -Last 2) -join ' | ')) }
 }
 
-Invoke-Test 'S3 failed upload creates no finals and no trigger' {
-    $fx = New-FixtureRepo 's3' -Version '1.2.0' -PendingVersion '1.2.0'
-    $ws = Join-Path $fixtureRoot 's3-workspace'
-    New-Item -ItemType Directory -Path $ws -Force | Out-Null
-    $signing = New-DisposableSigningFixture 's3-keys'
-    New-SignedCandidateFixture $ws '1.2.0' $signing | Out-Null
-    # Isolated mocked-remote root: S2 leaves final artifacts in the shared root, which
-    # would otherwise contaminate this test's "no finals" assertion.
-    $s3Remote = Join-Path $fixtureRoot 's3-remote'
-    New-Item -ItemType Directory -Path $s3Remote -Force | Out-Null
-    $env:STUB_SFTP_ROOT = $s3Remote
-    Set-StubMode 'fail-put' ''
-    $r = Invoke-Tool 'Stage-Release.ps1' @('-Version', '1.2.0', '-Workspace', $ws, '-PendingStatePath', (Join-Path $fx 'tools\pending-release.json'), '-SftpPath', $stub.StubPath, '-TrustKeyPath', $signing.TrustKeyPath)
-    Set-StubMode 'normal' ''
-    $env:STUB_SFTP_ROOT = $stub.RemoteRoot
-    if (($r.Exit -ne 0) -and ($r.Output -match 'production baseline could not be authenticated')) {
-        return @{ Status = 'UNKNOWN'; Detail = 'production baseline unavailable (offline?); re-run online to exercise the fail-put path' }
-    }
-    # The refusal must come from the UPLOAD stage (proving the fail-put path was exercised),
-    # not from an earlier preflight gate.
-    $ok = ($r.Exit -ne 0) -and ($r.Output -match 'SFTP upload failed')
-    # no final artifact names and no trigger may exist in THIS test's isolated mocked remote
-    $stagedRel = $ReleaseConfig.RemoteStagingDir.TrimStart('/') -replace '/', '\'
-    $stagedDir = Join-Path $s3Remote $stagedRel
+Invoke-Test 'S2 staging refuses a candidate signed with a DIFFERENT key' {
+    $ctx = New-StagingTestContext 's2'
+    $other = New-DisposableSigningFixture 's2-other-keys'
+    # re-sign the candidate manifest with an unrelated key: signature verification must fail closed
+    $manifest = Join-Path $ctx.Ws '1.2.0\latest.json'
+    $bytes = [System.IO.File]::ReadAllBytes($manifest)
+    $sig = $other.Rsa.SignData($bytes, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pss)
+    [System.IO.File]::WriteAllText((Join-Path $ctx.Ws '1.2.0\latest.json.sig'), [Convert]::ToBase64String($sig), (New-Object System.Text.UTF8Encoding($false)))
+    $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common
+    $ok = ($r.Exit -ne 0) -and ($r.Output -match 'candidate signature failed verification; refusing to stage')
+    if ($ok) { return @{ Status = 'PASS'; Detail = 'foreign-key signature refused before any upload' } }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; tail: {1}" -f $r.Exit, (@($r.Output -split "`r`n" | Select-Object -Last 2) -join ' | ')) }
+}
+
+Invoke-Test 'S3 rehearsal against an EMPTY remote is refused (never uploads artifacts)' {
+    $ctx = New-StagingTestContext 's3'
+    $r = Invoke-Tool 'Stage-Release.ps1' (@($ctx.Common) + @('-Rehearse'))
+    $ok = ($r.Exit -ne 0) -and ($r.Output -match 'the release artifacts are not staged remotely')
+    if ($ok) { return @{ Status = 'PASS'; Detail = 'rehearsal requires normally-staged artifacts; empty remote refused' } }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; tail: {1}" -f $r.Exit, (@($r.Output -split "`r`n" | Select-Object -Last 2) -join ' | ')) }
+}
+
+Invoke-Test 'S4 failed upload (fail-put) creates no finals and no trigger' {
+    $ctx = New-StagingTestContext 's4'
+    Set-StubEnv 'fail-put' $ctx.Remote ''
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
     $finals = @()
-    if (Test-Path -LiteralPath $stagedDir) { $finals = @(Get-ChildItem -LiteralPath $stagedDir -File | Where-Object { $_.Name -notmatch '\.upload-' }) }
-    if ($ok -and $finals.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'upload failure refused; no final names, no trigger' } }
-    return @{ Status = 'FAIL'; Detail = ("exit {0}; final files found: {1}" -f $r.Exit, $finals.Count) }
+    if (Test-Path -LiteralPath (Get-StubStagedDir)) { $finals = @(Get-ChildItem -LiteralPath (Get-StubStagedDir) -File) }
+    $ok = ($r.Exit -ne 0) -and ($r.Output -match 'SFTP upload failed') -and ($finals.Count -eq 0)
+    if ($ok) { return @{ Status = 'PASS'; Detail = 'upload failure refused; no final names, no trigger' } }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; final files: {1}; tail: {2}" -f $r.Exit, $finals.Count, (@($r.Output -split "`r`n" | Select-Object -Last 2) -join ' | ')) }
 }
 
-Invoke-Test 'S4 WhatIf performs no transfers' {
-    $fx = New-FixtureRepo 's4' -Version '1.2.0' -PendingVersion '1.2.0'
-    $ws = Join-Path $fixtureRoot 's4-workspace'
-    New-Item -ItemType Directory -Path $ws -Force | Out-Null
-    $signing = New-DisposableSigningFixture 's4-keys'
-    New-SignedCandidateFixture $ws '1.2.0' $signing | Out-Null
-    $logFile = Join-Path $fixtureRoot 's4-sftp.log'
-    if (Test-Path -LiteralPath $logFile) { Remove-Item -LiteralPath $logFile -Force }
-    Set-StubMode 'normal' $logFile
-    $r = Invoke-Tool 'Stage-Release.ps1' @('-Version', '1.2.0', '-Rehearse', '-WhatIf', '-Workspace', $ws, '-PendingStatePath', (Join-Path $fx 'tools\pending-release.json'), '-SftpPath', $stub.StubPath, '-TrustKeyPath', $signing.TrustKeyPath)
-    Set-StubMode 'normal' ''
-    if (($r.Exit -ne 0) -and ($r.Output -match 'production baseline could not be authenticated')) {
-        return @{ Status = 'UNKNOWN'; Detail = 'production baseline unavailable (offline?); re-run online to exercise the WhatIf path' }
-    }
+Invoke-Test 'S5 WhatIf passes preflight and performs zero transfers' {
+    $ctx = New-StagingTestContext 's5'
+    $logFile = Join-Path $fixtureRoot 's5-sftp.log'
+    Set-StubEnv 'normal' $ctx.Remote $logFile
+    try { $r = Invoke-Tool 'Stage-Release.ps1' (@($ctx.Common) + @('-WhatIf')) } finally { Set-StubEnv 'normal' $ctx.Remote '' }
     $noTransfers = -not (Test-Path -LiteralPath $logFile)
-    $ok = ($r.Exit -eq 0) -and $noTransfers
-    if ($ok) { return @{ Status = 'PASS'; Detail = 'WhatIf: preflight ran, zero sftp operations' } }
-    return @{ Status = 'FAIL'; Detail = ("exit {0}; no transfers: {1}; tail: {2}" -f $r.Exit, $noTransfers, (@($r.Output -split "`r?`n" | Select-Object -Last 2) -join ' | ')) }
+    $ok = ($r.Exit -eq 0) -and ($r.Output -match 'WhatIf: all preflight checks passed') -and $noTransfers
+    if ($ok) { return @{ Status = 'PASS'; Detail = 'WhatIf: preflight ran, zero sftp operations, no trigger' } }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; noTransfers {1}; tail: {2}" -f $r.Exit, $noTransfers, (@($r.Output -split "`r`n" | Select-Object -Last 2) -join ' | ')) }
+}
+
+Invoke-Test 'S6 normal staging succeeds: finals + VALIDATE trigger, correct ordering' {
+    $ctx = New-StagingTestContext 's6'
+    $logFile = Join-Path $fixtureRoot 's6-sftp.log'
+    Set-StubEnv 'normal' $ctx.Remote $logFile
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $staged = Get-StubStagedDir
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("exit {0}" -f $r.Exit) }
+    foreach ($n in @('ABDiskAnalyzer-1.2.0.exe', 'latest.json', 'latest.json.sig', 'VALIDATE')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $staged $n))) { $problems += "missing $n" }
+    }
+    # finals byte-identical to the local candidate
+    if ((Test-Path -LiteralPath (Join-Path $staged 'ABDiskAnalyzer-1.2.0.exe'))) {
+        if ((Get-Sha256Hex (Join-Path $staged 'ABDiskAnalyzer-1.2.0.exe')) -ne (Get-Sha256Hex (Join-Path $ctx.Ws '1.2.0\ABDiskAnalyzer-1.2.0.exe'))) { $problems += 'remote exe differs' }
+        if ((Get-Sha256Hex (Join-Path $staged 'latest.json.sig')) -ne (Get-Sha256Hex (Join-Path $ctx.Ws '1.2.0\latest.json.sig'))) { $problems += 'remote sig differs' }
+    }
+    # VALIDATE trigger content: "{manifest sha256}  {version}" (two spaces)
+    if ((Test-Path -LiteralPath (Join-Path $staged 'VALIDATE'))) {
+        $tc = [System.IO.File]::ReadAllText((Join-Path $staged 'VALIDATE'))
+        $expected = (Get-Sha256Hex (Join-Path $ctx.Ws '1.2.0\latest.json')) + '  1.2.0'
+        if ($tc -ne $expected) { $problems += 'VALIDATE content mismatch' }
+    }
+    # no DEPLOY trigger ever
+    if (Test-Path -LiteralPath (Join-Path $staged 'DEPLOY')) { $problems += 'DEPLOY trigger exists (must never happen)' }
+    # ordering from the stub log. The trigger is itself uploaded put-then-rename, so the LAST
+    # rename line is the trigger's own rename. The security property is: every artifact put
+    # precedes the artifact finalisation renames, and the trigger is created only AFTER all
+    # three final artifacts are confirmed in place.
+    if (Test-Path -LiteralPath $logFile) {
+        $lines = @(Get-Content -LiteralPath $logFile)
+        $lastArtifactPut = -1; $firstArtifactRename = -1; $lastArtifactRename = -1; $triggerPut = -1; $triggerRename = -1
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            $line = $lines[$i]
+            $isTrigger = $line -match 'VALIDATE'
+            if ($line -match '^put\s') { if ($isTrigger) { $triggerPut = $i } else { $lastArtifactPut = $i } }
+            if ($line -match '^rename\s') {
+                if ($isTrigger) { $triggerRename = $i }
+                else { if ($firstArtifactRename -lt 0) { $firstArtifactRename = $i }; $lastArtifactRename = $i }
+            }
+        }
+        $orderOk = ($lastArtifactPut -ge 0) -and
+                   ($firstArtifactRename -gt $lastArtifactPut) -and
+                   ($triggerPut -gt $lastArtifactRename) -and
+                   ($triggerRename -gt $triggerPut)
+        if (-not $orderOk) {
+            $problems += ("ordering violated (artifactPut {0}, firstArtifactRename {1}, lastArtifactRename {2}, triggerPut {3}, triggerRename {4})" -f $lastArtifactPut, $firstArtifactRename, $lastArtifactRename, $triggerPut, $triggerRename)
+        }
+    } else { $problems += 'stub log missing' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = '3 finals + VALIDATE (exact content); no DEPLOY; puts before renames before trigger' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S7 pre-existing remote collision is backed up locally before replacement' {
+    $ctx = New-StagingTestContext 's7'
+    $staged = Get-StubStagedDir
+    New-Item -ItemType Directory -Path $staged -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $staged 'ABDiskAnalyzer-1.2.0.exe'), 'OLD-EXE-CONTENT', (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText((Join-Path $staged 'latest.json'), 'OLD-MANIFEST', (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText((Join-Path $staged 'latest.json.sig'), 'OLD-SIG', (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText((Join-Path $staged 'VALIDATE'), 'OLD-TRIGGER', (New-Object System.Text.UTF8Encoding($false)))
+    $before = @(Get-ChildItem -Path ([System.IO.Path]::GetTempPath()) -Directory -Filter 'abda-staging-backup-*' -ErrorAction SilentlyContinue)
+    $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common
+    $after = @(Get-ChildItem -Path ([System.IO.Path]::GetTempPath()) -Directory -Filter 'abda-staging-backup-*' -ErrorAction SilentlyContinue)
+    $newBackups = @($after | Where-Object { $before.Name -notcontains $_.Name })
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("exit {0}" -f $r.Exit) }
+    if ($newBackups.Count -ne 1) { $problems += ("{0} new backup dirs" -f $newBackups.Count) }
+    else {
+        $bd = $newBackups[0].FullName
+        if (-not ((Test-Path -LiteralPath (Join-Path $bd 'ABDiskAnalyzer-1.2.0.exe')) -and ([System.IO.File]::ReadAllText((Join-Path $bd 'ABDiskAnalyzer-1.2.0.exe')) -eq 'OLD-EXE-CONTENT'))) { $problems += 'backup exe content wrong' }
+        if (-not ((Test-Path -LiteralPath (Join-Path $bd 'VALIDATE')) -and ([System.IO.File]::ReadAllText((Join-Path $bd 'VALIDATE')) -eq 'OLD-TRIGGER'))) { $problems += 'backup trigger content wrong' }
+        if ((Get-Sha256Hex (Join-Path $staged 'ABDiskAnalyzer-1.2.0.exe')) -eq (Get-Sha256Hex (Join-Path $bd 'ABDiskAnalyzer-1.2.0.exe'))) { $problems += 'final not replaced' }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'old remote content protected in the local backup; finals replaced with the new candidate' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S8 repeated staging is idempotent (no temp-name leftovers)' {
+    $ctx = New-StagingTestContext 's8'
+    $r1 = Invoke-Tool 'Stage-Release.ps1' $ctx.Common
+    $r2 = Invoke-Tool 'Stage-Release.ps1' $ctx.Common
+    $staged = Get-StubStagedDir
+    $leftovers = @(Get-ChildItem -LiteralPath $staged -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.upload-' })
+    $ok = ($r1.Exit -eq 0) -and ($r2.Exit -eq 0) -and ($leftovers.Count -eq 0)
+    if ($ok) { return @{ Status = 'PASS'; Detail = 'two consecutive staging runs succeed; no .upload-* files remain' } }
+    return @{ Status = 'FAIL'; Detail = ("exits {0}/{1}; leftovers {2}" -f $r1.Exit, $r2.Exit, $leftovers.Count) }
+}
+
+Invoke-Test 'S9 truncated upload is caught by remote size verification' {
+    $ctx = New-StagingTestContext 's9'
+    Set-StubEnv 'truncate-put' $ctx.Remote ''
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $ok = ($r.Exit -ne 0) -and ($r.Output -match 'remote size verification failed or was UNKNOWN')
+    if ($ok) { return @{ Status = 'PASS'; Detail = 'truncated transfer refused; no finals confirmed' } }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; tail: {1}" -f $r.Exit, (@($r.Output -split "`r`n" | Select-Object -Last 2) -join ' | ')) }
+}
+
+Invoke-Test 'S10 corrupt upload is caught by download-back hash verification' {
+    $ctx = New-StagingTestContext 's10'
+    Set-StubEnv 'corrupt-put' $ctx.Remote ''
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $ok = ($r.Exit -ne 0) -and ($r.Output -match 'download-back hash verification failed')
+    if ($ok) { return @{ Status = 'PASS'; Detail = 'bit-flipped transfer refused by hash verification' } }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; tail: {1}" -f $r.Exit, (@($r.Output -split "`r`n" | Select-Object -Last 2) -join ' | ')) }
+}
+
+Invoke-Test 'S11 failed remote rename leaves no finals and no trigger' {
+    $ctx = New-StagingTestContext 's11'
+    Set-StubEnv 'fail-rename' $ctx.Remote ''
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $finals = @()
+    if (Test-Path -LiteralPath (Get-StubStagedDir)) { $finals = @(Get-ChildItem -LiteralPath (Get-StubStagedDir) -File) }
+    $ok = ($r.Exit -ne 0) -and ($r.Output -match 'remote rename failed') -and ($finals.Count -eq 0)
+    if ($ok) { return @{ Status = 'PASS'; Detail = 'rename failure refused; no final names, no trigger' } }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; finals {1}; tail: {2}" -f $r.Exit, $finals.Count, (@($r.Output -split "`r`n" | Select-Object -Last 2) -join ' | ')) }
+}
+
+Invoke-Test 'S12 rehearsal after normal staging creates ONLY DEPLOY-DRYRUN' {
+    $ctx = New-StagingTestContext 's12'
+    $r1 = Invoke-Tool 'Stage-Release.ps1' $ctx.Common
+    if ($r1.Exit -ne 0) { return @{ Status = 'FAIL'; Detail = ("prerequisite normal staging failed; exit {0}" -f $r1.Exit) } }
+    $staged = Get-StubStagedDir
+    $validateBefore = [System.IO.File]::ReadAllText((Join-Path $staged 'VALIDATE'))
+    $rehearseLog = Join-Path $fixtureRoot 's12-rehearse.log'
+    Set-StubEnv 'normal' $ctx.Remote $rehearseLog
+    try { $r2 = Invoke-Tool 'Stage-Release.ps1' (@($ctx.Common) + @('-Rehearse')) } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r2.Exit -ne 0) { $problems += ("rehearsal exit {0}" -f $r2.Exit) }
+    if (-not (Test-Path -LiteralPath (Join-Path $staged 'DEPLOY-DRYRUN'))) { $problems += 'DEPLOY-DRYRUN missing' }
+    if (Test-Path -LiteralPath (Join-Path $staged 'DEPLOY')) { $problems += 'DEPLOY trigger exists (must never happen)' }
+    if ((Test-Path -LiteralPath (Join-Path $staged 'VALIDATE')) -and ([System.IO.File]::ReadAllText((Join-Path $staged 'VALIDATE')) -ne $validateBefore)) { $problems += 'VALIDATE modified by rehearsal' }
+    if (Test-Path -LiteralPath $rehearseLog) {
+        $puts = @(Get-Content -LiteralPath $rehearseLog | Where-Object { $_ -match '^put\s' })
+        if ($puts.Count -ne 1) { $problems += ("{0} put lines in rehearsal (expected exactly 1: the trigger)" -f $puts.Count) }
+    } else { $problems += 'rehearsal log missing' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'DEPLOY-DRYRUN created; VALIDATE untouched; no DEPLOY; rehearsal uploaded only the trigger' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
 }
 
 # ---------- status report tests (Get-ReleaseStatus.ps1) -------------------------------------------------------------------
@@ -515,7 +1190,6 @@ Invoke-Test 'G2 status reports FAIL for tampered candidate' {
     New-Item -ItemType Directory -Path $ws -Force | Out-Null
     $signing = New-DisposableSigningFixture 'g2-keys'
     New-SignedCandidateFixture $ws '1.2.0' $signing | Out-Null
-    # tamper: flip a byte in the manifest so signature verification must fail
     $mp = Join-Path $ws '1.2.0\latest.json'
     $bytes = [System.IO.File]::ReadAllBytes($mp)
     $bytes[50] = $bytes[50] -bxor 0xFF
@@ -533,9 +1207,10 @@ Write-Host '============================================='
 $pass = @($script:Results | Where-Object { $_.Status -eq 'PASS' }).Count
 $fail = @($script:Results | Where-Object { $_.Status -eq 'FAIL' }).Count
 $unk = @($script:Results | Where-Object { $_.Status -eq 'UNKNOWN' }).Count
-Write-Host ("Release automation: {0} tests | PASS {1} | FAIL {2} | UNKNOWN {3}" -f $script:Results.Count, $pass, $fail, $unk)
+$skip = @($script:Results | Where-Object { $_.Status -eq 'SKIPPED' }).Count
+Write-Host ("Release automation: {0} tests | PASS {1} | FAIL {2} | UNKNOWN {3} | SKIPPED {4}" -f $script:Results.Count, $pass, $fail, $unk, $skip)
 Write-Host ("Fixtures under: {0}" -f $fixtureRoot)
 Write-Host '============================================='
-Write-ReleaseLog -Tool 'test-release-automation' -Message ("results: {0} tests, PASS {1}, FAIL {2}, UNKNOWN {3}" -f $script:Results.Count, $pass, $fail, $unk)
+Write-ReleaseLog -Tool 'test-release-automation' -Message ("results: {0} tests, PASS {1}, FAIL {2}, UNKNOWN {3}, SKIPPED {4}" -f $script:Results.Count, $pass, $fail, $unk, $skip)
 if ($fail -gt 0) { exit 1 }
 exit 0

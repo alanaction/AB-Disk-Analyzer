@@ -53,6 +53,14 @@ $ReleaseConfig = [ordered]@{
     MaxChangelogEntries    = 200
     MinTrustKeyBits        = 3072
 
+    # ---------- approved production trust anchor -------------------------------------------
+    # SHA-256 of the SubjectPublicKeyInfo (DER) of the PERMANENT production trust key
+    # (RSA-3072, keyOrigin="prod", embedded in the application and installed by the user
+    # 2026-12-17). Sign-PreparedRelease.ps1 verifies the operator's public key copy AND
+    # the embedded application trust key against this value before any key material is
+    # used. A production release must never be signed against any other anchor.
+    ApprovedProductionSpkiFingerprint = 'ffa87ea1d68d21f9ff3a1fe2b653b357ba59eac7a6a9f127372c845c9dcc40e6'
+
     # ---------- version files (single authoritative source: the csproj) ----------------------
     # Relative to the project root.
     VersionSourceRelPath    = 'src\ABDiskAnalyzer\ABDiskAnalyzer.csproj'
@@ -365,4 +373,52 @@ function Get-AppManifestAssemblyVersion {
     $m = [regex]::Match($text, '<assemblyIdentity\s+version="([^"]+)"')
     if (-not $m.Success) { throw "No assemblyIdentity version attribute found in $ManifestPath." }
     return $m.Groups[1].Value
+}
+
+function Get-TrustKeyInfo {
+    <#
+        Parses an UpdateTrustKey XML document and returns its keyOrigin and the
+        whitespace-stripped base64 SPKI. Throws on any structural problem (fail closed).
+        Shared by every tool so there is exactly one parser for the trust-key contract.
+    #>
+    param([Parameter(Mandatory = $true)][string]$TrustKeyXmlPath)
+    if (-not (Test-Path -LiteralPath $TrustKeyXmlPath -PathType Leaf)) {
+        throw "trust key file not found: $TrustKeyXmlPath"
+    }
+    [xml]$xml = [System.IO.File]::ReadAllText($TrustKeyXmlPath)
+    $root = $xml.DocumentElement
+    if ($null -eq $root -or $root.LocalName -ne 'UpdateTrustKey') { throw "not an UpdateTrustKey document: $TrustKeyXmlPath" }
+    $origin = $root.GetAttribute('keyOrigin')
+    $pkNodes = @($root.GetElementsByTagName('PublicKey'))
+    if ($pkNodes.Count -ne 1) { throw "expected exactly one PublicKey element in $TrustKeyXmlPath" }
+    return [pscustomobject]@{ Origin = $origin; Spki = ($pkNodes[0].InnerText -replace '\s', '') }
+}
+
+function Get-SpkiFingerprintHex {
+    <# SHA-256 hex fingerprint of a base64-encoded SPKI (DER) public key. #>
+    param([Parameter(Mandatory = $true)][string]$SpkiBase64)
+    $der = [Convert]::FromBase64String(($SpkiBase64 -replace '\s', ''))
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $hashBytes = $sha.ComputeHash($der) } finally { $sha.Dispose() }
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($b in $hashBytes) { [void]$sb.Append($b.ToString('x2')) }
+    return $sb.ToString()
+}
+
+function Test-ApprovedProductionTrustKey {
+    <#
+        Verifies that a trust-key XML file is the APPROVED production trust anchor:
+        keyOrigin="prod" AND SPKI fingerprint equal to the approved value. Throws on
+        any mismatch (fail closed). Never accepts a test-origin key as production.
+    #>
+    param([Parameter(Mandatory = $true)][string]$TrustKeyXmlPath)
+    $info = Get-TrustKeyInfo -TrustKeyXmlPath $TrustKeyXmlPath
+    if ($info.Origin -ne 'prod') {
+        throw "trust key '$TrustKeyXmlPath' is keyOrigin='$($info.Origin)', not 'prod'; production releases must never be signed against non-production trust material."
+    }
+    $fingerprint = Get-SpkiFingerprintHex -SpkiBase64 $info.Spki
+    if ($fingerprint -ne $ReleaseConfig.ApprovedProductionSpkiFingerprint) {
+        throw "trust key '$TrustKeyXmlPath' SPKI fingerprint $fingerprint does not match the approved production fingerprint $($ReleaseConfig.ApprovedProductionSpkiFingerprint)."
+    }
+    return $info
 }

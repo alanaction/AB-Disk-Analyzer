@@ -16,9 +16,9 @@ fail closed, and never store credentials.
 | `Prepare-Release.ps1` | preflight (pending state, authenticated production baseline, version must be strictly newer), full test-suite gate, mandatory win-x64 publish, artifact assembly + ZIP + SHA-256 + update manifest under `E:\ABServers\Deployment\DiskAnalyzer\<version>\` | yes; never overwrites an existing candidate |
 | `New-UpdateManifest.ps1` | builds the signed update manifest (checksum/size computed from the ACTUAL package; UTF-8 no BOM) | reused by Prepare-Release |
 | `Sign-PreparedRelease.ps1` | **HUMAN-OPERATOR ONLY.** Interactive masked-password signing of a prepared candidate with the production private key. Refuses non-interactive sessions; requires typed `SIGN` confirmation | NEVER by automation |
-| `Stage-Release.ps1` | uploads the signed trio (exe, latest.json, latest.json.sig) to `/staging/disk-analyzer/` over SFTP (OpenSSH, host-key verification intact), unique temp names → size verification → no-clobber rename → trigger file. `-Rehearse` uses the DEPLOY-DRYRUN trigger; never creates VALIDATE or DEPLOY without explicit human action | staging transfer only; the server-side validation outcome stays PENDING |
+| `Stage-Release.ps1` | uploads the signed trio (exe, latest.json, latest.json.sig) to `/staging/disk-analyzer/` over SFTP (OpenSSH, host-key verification intact). Every run: remote pre-inspection of collisions (existing remote finals are backed down to a local backup directory first — backup failure is a hard refusal), upload under unique temporary names, remote size verification AND download-back SHA-256 verification of every temp upload (mismatch = cleanup + refusal), OpenSSH no-clobber rename to finals, finals re-verified by size and download-back hash, trigger content verified by download-back before the run is reported successful. `-Rehearse` uploads NOTHING except the DEPLOY-DRYRUN trigger and refuses unless the artifacts are already staged (verified by download-back hash); never creates VALIDATE or DEPLOY without explicit human action | staging transfer only; the server-side validation outcome stays PENDING |
 | `Get-ReleaseStatus.ps1` | read-only status report (PASS/FAIL/WARNING/PENDING/NOT APPLICABLE/UNKNOWN); never reports unknown as success; exit 1 iff any FAIL row | yes, on request |
-| `Test-ReleaseAutomation.ps1` | §16 self-test harness: 20 tests (V1–V5, C1–C5, P1–P2, SG1–SG2, S1–S4, G1–G2) using fixture repos, disposable in-memory signing keys and a MOCKED sftp stub; production baseline probed read-only over HTTPS | yes, on request |
+| `Test-ReleaseAutomation.ps1` | §16 self-test harness: 42 tests (V1–V10, C1–C5, P1–P6, SG1–SG7, S1–S12, G1–G2) using fixture repos, disposable in-memory signing keys and a MOCKED sftp stub; production baseline probed read-only over HTTPS or via an offline file:/// mock baseline | yes, on request |
 | `Test-UpdateManifest.ps1` | verifies a manifest+signature pair against a trust key (one implementation of the crypto contract) | yes |
 | `Test-EndToEndUpdate.ps1` | isolated end-to-end update suite with disposable keys (99.0.0 → 99.0.1) | yes, on request |
 | `Push-ClaudeChanges.ps1` | Stop-hook: pushes ONLY `development` when unpushed commits exist, after verifying remote URL + PRIVATE visibility (fail closed) | via Claude Code Stop hook |
@@ -38,8 +38,12 @@ Prepare-Release.ps1 ──► preflight: pending state, authenticated production
    │                     version strictly newer than production, no existing candidate
    │                    full C# test suite must pass (gate)
    │                    dotnet publish -p:PublishProfile=win-x64 (MANDATORY)
-   │                    artifacts: ABDiskAnalyzer-<v>.exe, latest.json, latest.json.sig
-   │                    (unsigned), ZIP, SHA-256 files under
+   │                    artifacts: ABDiskAnalyzer-<v>.exe,
+   │                    ABDiskAnalyzer-<v>-win-x64.zip (containing the
+   │                    UNVERSIONED ABDiskAnalyzer.exe), *.sha256 files,
+   │                    latest.json (UNSIGNED — the signature is produced by the
+   │                    separate human signing step), RELEASE-SUMMARY.json,
+   │                    RELEASE-NOTES.md, all under
    │                    E:\ABServers\Deployment\DiskAnalyzer\<v>\
    ▼
 Sign-PreparedRelease.ps1 ──► HUMAN ONLY: masked password prompt, typed 'SIGN',
@@ -100,22 +104,50 @@ above. Refusals are reported honestly, never worked around.
 
 ## 5. Self-test harness (§16)
 
-`Test-ReleaseAutomation.ps1` runs 20 tests, all against FIXTURES — never production:
+`Test-ReleaseAutomation.ps1` runs 42 tests, all against FIXTURES — never production:
 
-- **V1–V5** versioning: auto-patch floor retains the pending version; explicit target
-  applied consistently (csproj/manifest/pending); downgrade refused; MAJOR gated without
-  `-ConfirmMajor`; `-VerifyOnly` leaves bytes unchanged.
+- **V1–V10** versioning: V1 auto-patch floor retains the pending version; V2 explicit
+  target applied consistently (csproj/manifest/pending); V3 downgrade refused; V4 MAJOR
+  gated without `-ConfirmMajor`; V5 `-VerifyOnly` leaves bytes unchanged; V6 typed major
+  approval via stdin (`APPROVE` applies, anything else refuses); V7 published-version
+  transition resets stale classifications; V8 a newer authenticated baseline refuses
+  versioning; V9 explicit target equal to the published baseline refused; V10 offline
+  auto-minor preserves the version and records the classification separately.
 - **C1–C5** changelog: pending-section append; duplicate entry refused; credential-like
   entry refused; drive-path entry refused; `-Release` finalisation + duplicate refusal.
-- **P1–P2** prepare: version mismatch vs pending state refused before any build;
-  malformed version refused.
-- **SG1–SG2** signing guards: missing candidate refused before any prompt or key access;
-  existing signature never overwritten.
-- **S1–S4** staging: unsigned candidate refused before any transfer; full rehearsal
-  staging through a MOCKED sftp (DEPLOY-DRYRUN created, DEPLOY never); failed upload
-  creates no finals and no trigger; `-WhatIf` performs zero transfers.
+- **P1–P6** prepare: P1 version mismatch vs pending state refused before any build;
+  P2 malformed version refused; P3 successful isolated release preparation against a
+  fully offline mock production baseline (7 candidate files; ZIP contains exactly one
+  UNVERSIONED `ABDiskAnalyzer.exe` byte-identical to the standalone exe; RELEASE-SUMMARY
+  contract checked; no staging leftovers); P4 a failing fixture test suite blocks
+  preparation (exit 2, no candidate, no staging leftovers); P5 placeholder-free changelog
+  required for release notes; P6 an existing release candidate is never overwritten.
+- **SG1–SG7** signing: SG1 missing candidate refused before any prompt or key access;
+  SG2 existing signature never overwritten; SG3 pre-sign gate — all 16 validations pass,
+  empty confirmation aborts, nothing signed; SG4 tamper battery — every modified candidate
+  component (summary/exe/zip/manifest/url/origin/fingerprint) refused; SG5 stale executable
+  (old file version) refused; SG6 in-process crypto — encrypted key round-trip, wrong
+  password rejected, PSS signature verifies against the SPKI public half; SG7 the manifest
+  verifier accepts an authentic pair and rejects a tampered one.
+- **S1–S12** staging (mocked sftp): S1 unsigned candidate refused before any transfer;
+  S2 a candidate signed with a DIFFERENT key refused before any upload; S3 rehearsal
+  against an EMPTY remote is refused (never uploads artifacts); S4 failed upload
+  (fail-put) creates no finals and no trigger; S5 `-WhatIf` passes preflight and performs
+  zero transfers; S6 normal staging succeeds — finals + VALIDATE trigger with correct
+  put-then-rename ordering; S7 pre-existing remote collision is backed down to a local
+  backup directory before replacement; S8 repeated staging is idempotent (no temp-name
+  leftovers); S9 truncated upload caught by remote size verification; S10 corrupt upload
+  caught by download-back hash verification; S11 failed remote rename leaves no finals and
+  no trigger; S12 rehearsal after normal staging creates ONLY DEPLOY-DRYRUN (VALIDATE
+  untouched, no DEPLOY ever).
 - **G1–G2** status: missing candidate reported PENDING (not success); tampered manifest
   reported FAIL with non-zero exit.
+
+The harness never uses production credentials. Where a test needs a production baseline it
+uses either the read-only live HTTPS probe (V-group baseline tests) or a fully offline
+`file:///` mock baseline served from the fixture's own disposable signing fixture
+(`-ProductionManifestUrl` / `-ProductionSignatureUrl` / `-TrustKeyPath` seams), so the
+majority of tests are deterministic and proxy-proof.
 
 Tests that depend on the live production baseline report **UNKNOWN** (not PASS) when the
 baseline cannot be authenticated — unknown is never counted as success.

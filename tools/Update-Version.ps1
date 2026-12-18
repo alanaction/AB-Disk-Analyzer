@@ -16,7 +16,18 @@
         and context compaction;
       * the pending version is the HIGHEST applicable classification since the last
         public release; it is never incremented per-commit, never downgraded, and an
-        already-published version is never reused.
+        already-published version is never reused;
+      * AUTOMATIC classification requires a LIVE-AUTHENTICATED production baseline: when
+        authentication fails, the recorded baseline is informational only, the application
+        version is preserved, and the classification is recorded separately;
+      * an explicitly supplied -TargetVersion that increases the MAJOR component ALWAYS
+        requires MAJOR authorization (-ConfirmMajor or a typed interactive approval),
+        regardless of the supplied -ChangeType; explicit targets must also be at least as
+        high as the version implied by the recorded cumulative classification;
+      * published-version transition: when the authenticated production version reaches
+        the current development version, the stale pending classification is reset and a
+        fresh classification cycle begins against the verified baseline (the reset is
+        persisted, so decisions stay consistent across sessions).
 
     Classification values: None (no increment), Patch, Minor, Major (requires explicit
     human approval), Auto (use the recorded cumulative classification), or an explicit
@@ -161,44 +172,65 @@ function Get-ClassificationRank([string]$Value) {
     return 0
 }
 
+function Request-MajorApproval([string]$Context) {
+    <#
+        Returns $true when a MAJOR increment is authorized, via -ConfirmMajor or a typed
+        interactive approval. A MAJOR increment is NEVER applied without one of these,
+        regardless of how the MAJOR component was reached (classification or explicit
+        target version).
+    #>
+    if ($ConfirmMajor) { return $true }
+    Write-Host ''
+    Write-Host ("A MAJOR version increment requires explicit human approval ({0})." -f $Context) -ForegroundColor Yellow
+    Write-Host 'It signals BREAKING changes (settings/snapshot/CLI incompatibility or removed functionality).' -ForegroundColor Yellow
+    $answer = ''
+    try { $answer = Read-Host -Prompt 'Type APPROVE to authorize the MAJOR increment (anything else cancels)' }
+    catch { $answer = '' }
+    if ($answer -ne 'APPROVE') { return $false }
+    return $true
+}
+
 $recorded = if ($state.classification) { $state.classification.ToString().ToLowerInvariant() } else { 'none' }
 $requested = $ChangeType.ToLowerInvariant()
 
-# Merge: the pending classification is the HIGHEST of recorded and requested (rule 7),
-# except an explicit target version, which replaces the classification outright.
+# Published-version transition: when the AUTHENTICATED production baseline has reached the
+# current development version, the previous release has been published. Its pending
+# classification is now STALE and must never carry forward into the next cycle: it is
+# reset here so a fresh classification begins from a verified baseline. This makes the
+# decision consistent across sessions (the reset is persisted in the pending state).
+$transitionDetected = $false
+if ($baselineAuthenticated) {
+    $cmpBaseDev = Compare-ReleaseVersion -Left $baselineVersion -Right $devVersion
+    if ($cmpBaseDev -gt 0) {
+        Fail-Version ("the authenticated production version {0} is NEWER than the development version {1}; the development tree is behind production - reconcile before versioning." -f $baselineVersion, $devVersion)
+    }
+    if ($cmpBaseDev -eq 0) {
+        $transitionDetected = $true
+        if ($recorded -ne 'none') {
+            Write-Host ("[NOTE] transition detected: authenticated production {0} == development {1}; the stale pending classification '{2}' is reset (a published version is never re-versioned by a stale classification)." -f $baselineVersion, $devVersion, $recorded) -ForegroundColor Yellow
+            $recorded = 'none'
+        }
+    }
+}
+
+# Merge: the pending classification is the HIGHEST of recorded and requested (rule 7).
 $effective = $recorded
 if ($requested -ne 'none' -and $requested -ne 'auto') {
     if ((Get-ClassificationRank $requested) -gt (Get-ClassificationRank $effective)) { $effective = $requested }
 }
 
-$majorAuthorized = $false
 if ($effective -eq 'major') {
-    if ($ConfirmMajor) {
-        $majorAuthorized = $true
-    }
-    else {
-        Write-Host ''
-        Write-Host 'A MAJOR version increment requires explicit human approval.' -ForegroundColor Yellow
-        Write-Host 'It signals BREAKING changes (settings/snapshot/CLI incompatibility or removed functionality).' -ForegroundColor Yellow
-        try {
-            $answer = Read-Host -Prompt 'Type APPROVE to authorize the MAJOR increment (anything else cancels)'
-        }
-        catch {
-            $answer = ''
-        }
-        if ($answer -ne 'APPROVE') {
-            Fail-Version 'MAJOR increment not authorized; version unchanged.'
-        }
-        $majorAuthorized = $true
+    if (-not (Request-MajorApproval ("cumulative classification '{0}'" -f $effective))) {
+        Fail-Version 'MAJOR increment not authorized; version unchanged.'
     }
 }
-if ($requested -eq 'major' -and -not $majorAuthorized) { Fail-Version 'MAJOR increment not authorized.' }
 
 # ---------- 4. compute the proposed version --------------------------------------------------------
 
 $proposed = $devVersion
 $reason = ''
 $applyClassification = $effective
+$offlineRecord = $false
 
 if ($TargetVersion) {
     # Explicit, operator-requested target (policy rule 14: respect valid requests).
@@ -209,6 +241,42 @@ if ($TargetVersion) {
     if ($cmpDev -lt 0) {
         Fail-Version ("target version {0} would DOWNGRADE the current development version {1}; refusing." -f $TargetVersion, $devVersion)
     }
+    # Authorization/policy baseline: the AUTHENTICATED production version first; a recorded
+    # baseline is informational when live authentication failed; the development version
+    # is the last resort when no baseline of any kind is known.
+    $policyBaseline = $null
+    if ($baselineAuthenticated) { $policyBaseline = $baselineVersion }
+    elseif ($state.baselineProductionVersion) { $policyBaseline = $state.baselineProductionVersion }
+    else { $policyBaseline = $devVersion }
+
+    # An explicitly supplied target that INCREASES the MAJOR component ALWAYS requires
+    # explicit MAJOR authorization, regardless of the supplied ChangeType.
+    $targetMajor = [int](($TargetVersion -split '\.')[0])
+    $policyMajor = [int](($policyBaseline -split '\.')[0])
+    if ($targetMajor -gt $policyMajor) {
+        if (-not (Request-MajorApproval ("explicit target version {0}" -f $TargetVersion))) {
+            Fail-Version 'MAJOR target version not authorized; nothing applied.'
+        }
+    }
+
+    # Explicit targets must satisfy the CUMULATIVE pending classification policy: the
+    # target may not be lower than the version implied by the recorded cumulative
+    # classification relative to the production baseline (a recorded minor classification
+    # cannot be satisfied by a patch-level target).
+    $recordedRank = Get-ClassificationRank $recorded
+    if ($recordedRank -gt 0) {
+        $bs = ConvertTo-VersionSegments -Version $policyBaseline
+        switch ($recordedRank) {
+            1 { $bs[2] = $bs[2] + 1 }
+            2 { $bs[1] = $bs[1] + 1; $bs[2] = 0 }
+            3 { $bs[0] = $bs[0] + 1; $bs[1] = 0; $bs[2] = 0 }
+        }
+        $impliedMinimum = ($bs -join '.')
+        if ((Compare-ReleaseVersion -Left $TargetVersion -Right $impliedMinimum) -lt 0) {
+            Fail-Version ("target version {0} is below the version implied by the recorded cumulative classification '{1}' (minimum {2} relative to baseline {3}); refusing." -f $TargetVersion, $recorded, $impliedMinimum, $policyBaseline)
+        }
+    }
+
     if ($baselineAuthenticated) {
         $cmpBase = Compare-ReleaseVersion -Left $TargetVersion -Right $baselineVersion
         if ($cmpBase -le 0) {
@@ -222,8 +290,11 @@ if ($TargetVersion) {
     $applyClassification = 'explicit-target'
     $reason = "operator requested target version $TargetVersion"
 }
-elseif ($baselineAuthenticated -or $state.baselineProductionVersion) {
-    $base = if ($baselineAuthenticated) { $baselineVersion } else { $state.baselineProductionVersion }
+elseif ($baselineAuthenticated) {
+    # Automatic classification REQUIRES a live-authenticated production baseline. A
+    # recorded baseline alone is informational and must never authorize automatic
+    # application-version modifications.
+    $base = $baselineVersion
     $segments = ConvertTo-VersionSegments -Version $base
     switch ($effective) {
         'patch' { $segments[2] = $segments[2] + 1; $reason = "PATCH increment (bug-fix/security/reliability classification) relative to baseline $base" }
@@ -245,7 +316,14 @@ elseif ($baselineAuthenticated -or $state.baselineProductionVersion) {
     }
 }
 else {
-    $reason = 'no authenticated or recorded production baseline; current version preserved (rule: never invent a production version)'
+    # Live production authentication FAILED (and no explicit target was supplied). The
+    # recorded baseline may be DISPLAYED informationally but must NOT authorize automatic
+    # application-version modifications: the current development version is preserved and
+    # the pending classification is recorded separately for the next authenticated session.
+    $proposed = $devVersion
+    $applyClassification = $effective
+    $reason = 'production baseline could not be authenticated; the application version is PRESERVED and the pending classification is recorded separately (recorded baseline is informational only)'
+    $offlineRecord = $true
 }
 
 # Auto with nothing recorded yet: explain the uncertainty and preserve (policy requirement).
@@ -269,6 +347,41 @@ if ($VerifyOnly) {
 }
 
 if (-not $changed) {
+    # The application version is retained - but the pending state may still need to be
+    # FINALIZED (published-version transition) or RECORDED (offline classification
+    # capture). Both persist the decision without touching any version file, so the
+    # outcome is consistent across sessions.
+    $stateFinalizeNeeded = $false
+    $finalizeReason = ''
+    if ($offlineRecord) {
+        $stateFinalizeNeeded = $true
+        $finalizeReason = 'offline classification recorded; application version preserved pending an authenticated production baseline'
+    }
+    elseif ($transitionDetected) {
+        $recordedBefore = if ($state.classification) { $state.classification.ToString().ToLowerInvariant() } else { 'none' }
+        if ($recordedBefore -ne 'none' -and $applyClassification -ne $recordedBefore) {
+            $stateFinalizeNeeded = $true
+            $finalizeReason = ("published-version transition: stale classification '{0}' reset to '{1}' against verified baseline {2}" -f $recordedBefore, $applyClassification, $baselineVersion)
+        }
+    }
+    if ($stateFinalizeNeeded) {
+        if (-not $PSCmdlet.ShouldProcess($statePath, 'Finalize pending release state (no version change)')) {
+            Write-Host 'WhatIf: pending state not finalized.'
+            exit 0
+        }
+        $finalizeState = [pscustomobject]@{
+            schemaVersion              = 1
+            pendingVersion             = $devVersion
+            classification             = $applyClassification
+            baselineProductionVersion  = $(if ($baselineAuthenticated) { $baselineVersion } else { $state.baselineProductionVersion })
+            lastUpdatedUtc             = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            notes                      = ("Update-Version: {0}" -f $finalizeReason)
+        }
+        try { Write-PendingReleaseState -State $finalizeState -StatePath $statePath }
+        catch { Fail-Version "pending-state finalization failed: $($_.Exception.Message)" }
+        Write-Host ("Pending state finalized/recorded: {0}" -f $finalizeReason) -ForegroundColor Green
+        Write-ReleaseLog -Tool $toolName -Message ("state finalized without version change: {0}" -f $finalizeReason)
+    }
     Write-Host 'No version change required (current development version already accommodates the pending changes).'
     Write-ReleaseLog -Tool $toolName -Message ("no-op: version retained at {0}; classification={1}" -f $devVersion, $applyClassification)
     exit 0

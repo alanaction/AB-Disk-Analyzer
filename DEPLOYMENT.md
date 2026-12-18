@@ -25,13 +25,17 @@ E:\ABServers\Deployment\DiskAnalyzer\
                                             VALIDATE  (or DEPLOY-DRYRUN for rehearsal)
         ── server-side validation (human/server process) ──
                                             /updates/disk-analyzer/latest.json[.sig]
-                                            /downloads/disk-analyzer/ABDiskAnalyzer.exe
+                                            /downloads/disk-analyzer/ABDiskAnalyzer-<v>.exe
 ```
 
 - **Staging area:** `/staging/disk-analyzer/` on the production server. Uploads always go
-  under unique temporary names first, are size-verified remotely, and only then renamed to
-  their final names with OpenSSH's no-clobber rename. A failed upload therefore leaves no
-  final-named artifact and no trigger (verified by harness test S3).
+  under unique temporary names first, are size-verified remotely AND download-back
+  SHA-256 verified (mismatch = cleanup + refusal), and only then renamed to their final
+  names with OpenSSH's no-clobber rename; the renamed finals are re-verified by size and
+  download-back hash before the run is reported successful. Existing remote finals are
+  backed down to a local backup directory before being replaced (backup failure is a hard
+  refusal). A failed upload therefore leaves no final-named artifact and no trigger
+  (verified by harness tests S3, S8–S12).
 - **Trigger contract:** the presence of a trigger file is the signal for the next stage.
   - `DEPLOY-DRYRUN` — rehearsal only; created by `Stage-Release.ps1 -Rehearse`.
   - `VALIDATE` — requests server-side validation; created only by an explicit human

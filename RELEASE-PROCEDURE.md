@@ -119,7 +119,7 @@ The following paths must be served over HTTPS at abservers.com:
 |-----|---------|
 | `/updates/disk-analyzer/latest.json` | the signed manifest (exact bytes that were signed) |
 | `/updates/disk-analyzer/latest.json.sig` | the detached Base64 signature of those exact bytes |
-| `/downloads/disk-analyzer/ABDiskAnalyzer.exe` | the published single-file exe |
+| `/downloads/disk-analyzer/ABDiskAnalyzer-<version>.exe` | the published single-file exe (versioned name — the app's download URL is built from `ReleaseConfiguration.ps1` `DownloadUrlFormat`, which is the authoritative form: `https://abservers.com/downloads/disk-analyzer/ABDiskAnalyzer-{Version}.exe`; the manifest's `downloadUrl` must match it exactly) |
 
 Notes:
 - Serve `latest.json` as UTF-8 WITHOUT BOM; do not re-serialize, pretty-print or
