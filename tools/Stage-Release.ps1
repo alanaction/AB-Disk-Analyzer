@@ -32,6 +32,13 @@
         unparseable listing ABORTS staging before ANY transfer - remote state that is
         UNKNOWN is never treated as "empty", and a genuinely empty directory (listing
         succeeds, zero entries) is the only empty state accepted;
+      * ONE shared structural listing parser (used by the initial inspection AND every
+        recovery inspection/confirmation) accepts both conventional Unix `ls -l` output
+        and Windows OpenSSH output (masked permissions, '?' link counts, numeric uid/gid,
+        absolute remote paths, 'sftp>' command echoes, 'Mon DD HH:MM' and 'Mon DD YYYY'
+        dates, filenames containing spaces) and normalizes everything to the exact
+        immediate-child filenames of the configured staging directory; foreign paths,
+        traversal, ambiguous duplicates and unsupported file types are rejected fail-closed;
       * trigger files (VALIDATE / DEPLOY-DRYRUN) NEVER participate in artifact backup
         or failure recovery: an unsuccessful staging operation cannot rewrite, remove
         or re-activate an existing trigger; recovery restores RELEASE ARTIFACTS only;
@@ -199,30 +206,107 @@ function Invoke-SftpBatch([string[]]$Lines, [string]$What) {
     return (Invoke-SftpBatchCapture -Lines $Lines -What $What).Exit
 }
 
+function Resolve-RemoteListingName {
+    <#
+        SHARED structural parser for one `ls -l` output line, used by BOTH the initial
+        remote-directory inspection and every recovery inspection. It accepts the two
+        real-world OpenSSH sftp formats without guessing:
+          * conventional Unix:  -rw-r--r-- 1 user group <size> Mon DD HH:MM <name>
+          * Windows OpenSSH:   -rw-******    ? 1001 1001 <size> Mon DD HH:MM <path>
+            (masked permissions, '?' link count, numeric uid/gid, absolute remote paths)
+        and both 'Mon DD HH:MM' and 'Mon DD YYYY' date fields. Recognized command
+        echoes of the commands this tool actually issues ('sftp>' prompt lines for
+        ls and session termination) are ignored; ANY other line is untrusted.
+
+        Returns:
+          'echo'                          - a recognized command echo (ignored by callers)
+          [pscustomobject]@{Name; Size}    - a trusted regular-file entry; Name is the
+                                             EXACT immediate-child filename, normalized
+                                             against $ExpectedDir
+          $null                             - untrusted line (malformed, ambiguous,
+                                             unsupported file type, unexpected path or
+                                             traversal). Callers MUST fail closed on $null.
+    #>
+    param([string]$Line, [string]$ExpectedDir)
+
+    # Command echoes: only echoes of commands this tool issues are recognized. An echo
+    # of anything else makes the whole listing untrusted (fail closed).
+    if ($Line -match '^\s*sftp>') {
+        if (($Line -match '^\s*sftp>\s*ls(\s+-l)?(\s+.*)?$') -or ($Line -match '^\s*sftp>\s*(bye|quit|exit)\s*$')) { return 'echo' }
+        return $null
+    }
+
+    # OpenSSH ls -l layout: perms links owner group size month day time-or-year name...
+    $tokens = @($Line -split '\s+' | Where-Object { $_ -ne '' })
+    if ($tokens.Count -lt 9) { return $null }
+    if ($tokens[0] -notmatch '^-') { return $null }                 # regular files only
+    if ($tokens[4] -notmatch '^\d+$') { return $null }               # size must be numeric
+    if ($tokens[5] -notmatch '^[A-Za-z]{3}$') { return $null }        # month abbreviation
+    if ($tokens[6] -notmatch '^\d{1,2}$') { return $null }             # day of month
+    if ($tokens[7] -notmatch '^(\d{1,2}:\d{2}|\d{2,4})$') { return $null }  # time or year
+
+    # Name field: tokens 8..N joined with single spaces (filenames may contain spaces).
+    $raw = ($tokens[8..($tokens.Count - 1)] -join ' ')
+    if ($raw.Trim() -eq '') { return $null }
+
+    # Normalize to the exact immediate-child filename. Absolute remote paths are accepted
+    # ONLY when they are direct children of the configured staging directory; anything
+    # else (foreign paths, traversal, embedded separators) is rejected - fail closed.
+    $dir = $ExpectedDir.TrimEnd('/')
+    if (($raw.IndexOf('/') -ge 0) -or ($raw.IndexOf('\') -ge 0)) {
+        if (-not $raw.StartsWith($dir + '/', [System.StringComparison]::Ordinal)) { return $null }
+        $child = $raw.Substring($dir.Length + 1)
+    }
+    else {
+        $child = $raw
+    }
+    if (($child -eq '') -or ($child -eq '.') -or ($child -eq '..')) { return $null }
+    if (($child.IndexOf('/') -ge 0) -or ($child.IndexOf('\') -ge 0)) { return $null }
+    return [pscustomobject]@{ Name = $child; Size = [long]$tokens[4] }
+}
+
+function Convert-RemoteListingToChildNames {
+    <#
+        Shared fail-closed wrapper around Resolve-RemoteListingName for DIRECTORY
+        listings: returns the array of exact immediate-child filenames, or $null when
+        ANY line is untrusted or entries are ambiguous (duplicate normalized names).
+        A fully trusted listing with zero entries is a genuinely empty directory and
+        returns an EMPTY ARRAY - never $null. (The comma-output idiom keeps the
+        0-element case non-null; a plain 'return ,$names' collapses a 1-element array
+        to $null on Windows PowerShell 5.1.)
+    #>
+    param([AllowNull()][object[]]$Lines, [string]$ExpectedDir)
+    $names = @()
+    $seen = @{}
+    foreach ($line in @($Lines)) {
+        if ($null -eq $line) { continue }
+        $text = $line.ToString()
+        if ($text.Trim() -eq '') { continue }
+        $r = Resolve-RemoteListingName -Line $text -ExpectedDir $ExpectedDir
+        if ($null -eq $r) { return $null }        # untrusted line: fail closed
+        if ($r -is [string]) { continue }         # recognized command echo
+        if ($seen.ContainsKey($r.Name)) { return $null }   # ambiguous duplicate entry
+        $seen[$r.Name] = $true
+        $names += $r.Name
+    }
+    , $names
+}
+
 function Get-RemoteChildNames([string]$RemoteDirPath) {
     <#
-        Returns the array of child NAMES currently present in a remote directory
-        ($null when the listing failed). Absence of a file is confirmed by a
-        SUCCESSFUL directory listing that omits the name - never by a failed
-        single-path probe (whose exit code cannot distinguish "absent" from
-        "listing failed").
+        Returns the array of exact child NAMES currently present in a remote directory
+        ($null when the listing failed or its output cannot be established reliably).
+        Absence of a file is confirmed by a SUCCESSFUL directory listing that omits
+        the name - never by a failed single-path probe (whose exit code cannot
+        distinguish "absent" from "listing failed").
     #>
     $dir = $RemoteDirPath.TrimEnd('/')
     $res = Invoke-SftpBatchCapture -Lines @('ls -l "{0}"' -f $dir) -What ('listing ' + $dir)
     if ($res.Exit -ne 0) { return $null }
-    # FAIL CLOSED: an exit-0 listing whose output contains an unparseable, non-empty
-    # line is not a trustworthy enumeration - remote state is UNKNOWN. Only a fully
-    # parseable listing (including a listing with zero entries = genuinely empty) is
-    # accepted; anything else returns $null so callers can never treat unknown as "absent".
-    $names = @()
-    foreach ($line in $res.Output) {
-        $text = $line.ToString()
-        if ($text.Trim() -eq '') { continue }
-        $tokens = @($text -split '\s+' | Where-Object { $_ -ne '' })
-        if ($tokens.Count -ge 8 -and $tokens[0] -match '^[d-]') { $names += $tokens[$tokens.Count - 1] }
-        else { return $null }
-    }
-    return ,$names
+    # FAIL CLOSED: only a fully trusted listing (every line parsed, no ambiguous
+    # duplicates) is accepted; anything else returns $null so callers can never treat
+    # unknown as "absent".
+    Convert-RemoteListingToChildNames -Lines $res.Output -ExpectedDir $dir
 }
 
 function Restore-RemoteFinalsFromBackup {
@@ -324,8 +408,12 @@ function Invoke-StagingFailureRecovery {
 function Get-SftpLsSizes([string[]]$RemotePaths) {
     <#
         Returns a hashtable remote-path -> size (or -1 when the listing did not show
-        the file). Remote glob support varies by server, so each path is listed
-        explicitly; UNKNOWN never counts as success.
+        the file exactly once). Remote glob support varies by server, so each path is
+        listed explicitly; UNKNOWN never counts as success. EVERY output line is
+        parsed structurally by the shared listing parser (command echoes ignored,
+        absolute paths normalized to the configured staging directory); an untrusted
+        line makes the whole result $null - the caller then fails closed. Matching is
+        by exact normalized child filename, never by a loose end-of-line regex.
     #>
     $result = @{}
     foreach ($p in $RemotePaths) { $result[$p] = -1 }
@@ -338,14 +426,21 @@ function Get-SftpLsSizes([string[]]$RemotePaths) {
     }
     finally { try { Remove-Item -LiteralPath $batch -Force } catch { } }
     if ($code -ne 0) { return $null }
+    $entries = @()
+    foreach ($line in @($out)) {
+        if ($null -eq $line) { continue }
+        $text = $line.ToString()
+        if ($text.Trim() -eq '') { continue }
+        $r = Resolve-RemoteListingName -Line $text -ExpectedDir $remoteDir
+        if ($null -eq $r) { return $null }   # untrusted line: fail closed
+        if ($r -is [string]) { continue }    # recognized command echo
+        $entries += $r
+    }
     foreach ($p in $RemotePaths) {
         $leaf = Split-Path -Leaf $p
-        $match = @($out | Where-Object { "$_" -match ([regex]::Escape($leaf) + '\s*$') } | Select-Object -First 1)
-        if ($match.Count -eq 1) {
-            # OpenSSH ls -l layout: perms links owner group size month day time name -> size is token 4.
-            $tokens = @($match[0].ToString() -split '\s+' | Where-Object { $_ -ne '' })
-            if ($tokens.Count -ge 5 -and $tokens[4] -match '^\d+$') { $result[$p] = [long]$tokens[4] }
-        }
+        $hits = @($entries | Where-Object { $_.Name -eq $leaf })
+        if ($hits.Count -eq 1) { $result[$p] = [long]$hits[0].Size }
+        # 0 hits or ambiguous duplicates leave -1 (UNKNOWN never counts as success).
     }
     return $result
 }
@@ -389,17 +484,16 @@ $existingRemote = @()
 if ($lsDirExit -ne 0) {
     Fail-Stage ("initial remote directory listing of {0} failed (exit {1}); remote state is UNKNOWN - staging is BLOCKED. An unknown listing is never treated as 'empty'; no upload, rename, removal, restoration or trigger operation was performed." -f $remoteDir, $lsDirExit)
 }
-foreach ($line in $remoteListing) {
-    $text = $line.ToString()
-    if ($text.Trim() -eq '') { continue }
-    $tokens = @($text -split '\s+' | Where-Object { $_ -ne '' })
-    if ($tokens.Count -ge 8 -and $tokens[0] -match '^[d-]') {
-        $existingRemote += $tokens[$tokens.Count - 1]
-    }
-    else {
-        Fail-Stage ("initial remote directory listing of {0} produced an unexpected, unparseable line ('{1}'); remote state cannot be established reliably - staging is BLOCKED. No upload, rename, removal, restoration or trigger operation was performed." -f $remoteDir, $text)
-    }
+# The shared structural parser (Resolve-RemoteListingName / Convert-RemoteListingToChildNames)
+# normalizes BOTH conventional Unix and Windows OpenSSH listing output (masked
+# permissions, '?' link counts, numeric uid/gid, absolute remote paths, command
+# echoes) to exact immediate-child filenames, and rejects foreign paths, traversal,
+# ambiguous duplicates and unsupported file types.
+$parsedListing = Convert-RemoteListingToChildNames -Lines $remoteListing -ExpectedDir $remoteDir
+if ($null -eq $parsedListing) {
+    Fail-Stage ("initial remote directory listing of {0} produced unexpected, unparseable line(s) or entries that cannot be established reliably - remote state is UNKNOWN; staging is BLOCKED. No upload, rename, removal, restoration or trigger operation was performed." -f $remoteDir)
 }
+$existingRemote = @($parsedListing)
 $colliding = @($finalNames | Where-Object { $existingRemote -contains $_ })
 if ($existingRemote -contains $triggerName) { $colliding += $triggerName }
 if ($colliding.Count -gt 0) {
@@ -603,7 +697,7 @@ foreach ($a in $artifacts) {
         $finalsOk = $false
     }
 }
-if (-not $finalsOk) { Fail-Stage 'one or more final artifacts were not confirmed in place; the VALIDATE trigger was NOT created.' }
+if (-not $finalsOk) { Invoke-StagingFailureRecovery -Headline 'final artifact size verification failed (one or more finals were missing or had the wrong size); the VALIDATE trigger was NOT created' }
 
 $finalVerifyDir = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-final-verify-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $finalVerifyDir | Out-Null

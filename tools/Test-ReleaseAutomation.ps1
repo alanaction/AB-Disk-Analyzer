@@ -357,7 +357,8 @@ function New-SignedCandidateFixture([string]$Root, [string]$Version, $SigningFix
 # Mocked sftp: a local stub implementing put/rename/get/rm/ls -l against per-test
 # isolated directory trees. Modes (comma-separated to combine): normal | fail-put |
 # truncate-put | corrupt-put | fail-rename | fail-rename-partial | fail-put-final |
-# fail-ls-dir | timeout-ls-dir | junk-ls-dir | corrupt-final.
+# fail-ls-dir | timeout-ls-dir | junk-ls-dir | corrupt-final | winopenssh-ls |
+# size-final | fail-rm | badpath-ls | dup-ls | bad-echo-ls.
 # fail-rename-partial fails the Nth-and-later rename of each batch (N from
 # STUB_SFTP_FAIL_RENAME_AT; unset/invalid fails ALL renames - fail closed).
 # fail-put-final fails every put whose REMOTE target leaf is listed in
@@ -369,6 +370,21 @@ function New-SignedCandidateFixture([string]$Root, [string]$Version, $SigningFix
 # container listing (counter persisted in a file across stub invocations).
 # corrupt-final flips the last byte of every rename OUTPUT (sizes unchanged), so the
 # final download-back hash verification fails while size verification passes.
+# winopenssh-ls makes EVERY ls -l (file and container targets) print the Windows
+# OpenSSH client shape: an 'sftp>' command echo, masked permissions (-rw-******),
+# '?' link counts, numeric uid/gid, ABSOLUTE remote paths, 'Dec 17 11:09' dates,
+# and a final 'sftp> bye' echo - the shared parser must normalize all of it.
+# size-final appends one byte to every rename OUTPUT, so the final SIZE verification
+# fails (after successful renames) while hashes would still pass.
+# fail-rm fails every rm command (exit 1), so recovery removal confirmations must
+# report the files as still PRESENT (UNRESOLVED), never as removed.
+# badpath-ls prints listing lines with FOREIGN (/etc/passwd) and TRAVERSAL
+# (../evil) paths but exits 0 (the CALLER must fail closed).
+# dup-ls prints the SAME entry twice (ambiguous duplicate names); exits 0 (the
+# CALLER must fail closed rather than trust an ambiguous listing).
+# bad-echo-ls prints an UNRECOGNIZED command echo ('sftp> rm ...' - a command
+# this tool never issues as an echo); exits 0 (the CALLER must fail closed: only
+# echoes of the commands the tool itself issues may be ignored).
 # Normal-mode rename is POSIX-overwrite (copy + delete) so repeated staging works.
 # Every batch line is appended to the log for ordering assertions.
 function New-SftpStub {
@@ -394,9 +410,15 @@ $failLsAt = 0
 if ($env:STUB_SFTP_FAIL_LS_AT) { [void][int]::TryParse($env:STUB_SFTP_FAIL_LS_AT, [ref]$failLsAt) }
 $lsCounterFile = $env:STUB_SFTP_LS_COUNTER
 $renameSeen = 0
+$winMode = $modes -contains 'winopenssh-ls'
 function Map-Remote([string]$remote) {
     $rel = $remote.TrimStart('/') -replace '/', '\'
     return (Join-Path $root $rel)
+}
+function Show-RemotePath([string]$localPath) {
+    # Inverse of Map-Remote: rebuild the ABSOLUTE remote path for display.
+    $rel = $localPath.Substring($root.Length).TrimStart('\')
+    return ('/' + ($rel -replace '\\', '/'))
 }
 function Write-RemoteBytes([string]$src, [string]$dst) {
     $parent = Split-Path -Parent $dst
@@ -444,6 +466,13 @@ foreach ($line in $lines) {
             $nb = [System.IO.File]::ReadAllBytes($new)
             if ($nb.Length -gt 0) { $nb[$nb.Length - 1] = ($nb[$nb.Length - 1] -bxor 0xFF); [System.IO.File]::WriteAllBytes($new, $nb) }
         }
+        if ($modes -contains 'size-final') {
+            # Append one byte so the final SIZE verification fails while hashes would pass.
+            $nb = [System.IO.File]::ReadAllBytes($new)
+            $padded = New-Object byte[] ($nb.Length + 1)
+            [Array]::Copy($nb, $padded, $nb.Length)
+            [System.IO.File]::WriteAllBytes($new, $padded)
+        }
     }
     elseif ($line -match '^get\s+"([^"]+)"\s+"([^"]+)"$') {
         $src = Map-Remote $Matches[1]; $dst = $Matches[2]
@@ -454,14 +483,20 @@ foreach ($line in $lines) {
     }
     elseif ($line -match '^rm\s+"([^"]+)"$') {
         $p = Map-Remote $Matches[1]
+        if ($modes -contains 'fail-rm') { $fail = 1; continue }
         if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { $fail = 1; continue }
         Remove-Item -LiteralPath $p -Force
     }
     elseif ($line -match '^ls -l\s+"([^"]+)"$') {
         $p = Map-Remote $Matches[1]
+        if ($winMode) { Write-Output ('sftp> ls -l ' + $Matches[1]) }
         if (Test-Path -LiteralPath $p -PathType Leaf) {
             $fi = Get-Item -LiteralPath $p
-            Write-Output ('-rw-r--r-- 1 stub stub ' + $fi.Length + ' Dec 17 00:00 ' + $fi.Name)
+            if ($winMode) {
+                Write-Output ('-rw-******    ? 1001 1001 ' + $fi.Length + ' Dec 17 11:09 ' + (Show-RemotePath $p))
+            } else {
+                Write-Output ('-rw-r--r-- 1 stub stub ' + $fi.Length + ' Dec 17 00:00 ' + $fi.Name)
+            }
         }
         elseif (Test-Path -LiteralPath $p -PathType Container) {
             # Directory-listing failure-injection modes (container targets only;
@@ -486,9 +521,31 @@ foreach ($line in $lines) {
                 # Exit stays 0: unparseable output must fail CLOSED in the caller.
                 Write-Output 'LS-OUTPUT-CORRUPTED-DO-NOT-TRUST'
             }
+            elseif ($modes -contains 'badpath-ls') {
+                # Exit stays 0: foreign paths and traversal must fail CLOSED in the caller.
+                Write-Output '-rw-******    ? 1001 1001 10 Dec 17 11:09 /etc/passwd'
+                Write-Output '-rw-******    ? 1001 1001 10 Dec 17 11:09 /staging/disk-analyzer/../evil.exe'
+                Write-Output '-rw-******    ? 1001 1001 10 Dec 17 11:09 /staging/disk-analyzer/ABDiskAnalyzer-1.2.0.exe'
+            }
+            elseif ($modes -contains 'dup-ls') {
+                # Exit stays 0: AMBIGUOUS duplicate entries must fail CLOSED in the caller.
+                Write-Output '-rw-r--r-- 1 stub stub 10 Dec 17 00:00 ABDiskAnalyzer-1.2.0.exe'
+                Write-Output '-rw-r--r-- 1 stub stub 10 Dec 17 00:00 ABDiskAnalyzer-1.2.0.exe'
+            }
+            elseif ($modes -contains 'bad-echo-ls') {
+                # Exit stays 0: an echo of a command the tool NEVER issues must fail
+                # CLOSED in the caller (only recognized echoes of the tool's own
+                # commands may be ignored).
+                Write-Output 'sftp> rm /staging/disk-analyzer/VALIDATE'
+            }
             else {
                 foreach ($child in @(Get-ChildItem -LiteralPath $p -Force)) {
-                    if ($child.PSIsContainer) { Write-Output ('drwxr-xr-x 1 stub stub 0 Dec 17 00:00 ' + $child.Name) }
+                    if ($winMode) {
+                        $rpath = Show-RemotePath (Join-Path $p $child.Name)
+                        if ($child.PSIsContainer) { Write-Output ('drwx------    ? 1001 1001 0 Dec 17 11:09 ' + $rpath) }
+                        else { Write-Output ('-rw-******    ? 1001 1001 ' + $child.Length + ' Dec 17 11:09 ' + $rpath) }
+                    }
+                    elseif ($child.PSIsContainer) { Write-Output ('drwxr-xr-x 1 stub stub 0 Dec 17 00:00 ' + $child.Name) }
                     else { Write-Output ('-rw-r--r-- 1 stub stub ' + $child.Length + ' Dec 17 00:00 ' + $child.Name) }
                 }
             }
@@ -497,6 +554,7 @@ foreach ($line in $lines) {
     }
     else { $fail = 1 }
 }
+if ($winMode) { Write-Output 'sftp> bye' }
 exit $fail
 '@
     [System.IO.File]::WriteAllText($stubPath, $code, (New-Object System.Text.UTF8Encoding($false)))
@@ -1671,6 +1729,261 @@ Invoke-Test 'S26 an unsuccessful staging never requests validation (log-level gu
     if ([System.IO.File]::ReadAllText((Join-Path $staged 'DEPLOY-DRYRUN')) -ne 'OLD-DRYRUN') { $problems += 'DEPLOY-DRYRUN modified' }
     if (Test-Path -LiteralPath (Join-Path $staged 'DEPLOY')) { $problems += 'DEPLOY trigger exists (must never happen)' }
     if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'no put/rename/rm of any trigger after unsuccessful staging; pre-existing triggers untouched' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+# ---------- Windows OpenSSH listing compatibility + size-verification recovery tests ----------------------------
+
+Invoke-Test 'S27 Windows OpenSSH listing shape (echoes, masked perms, absolute paths) stages end-to-end with correct collision backups' {
+    $ctx = New-StagingTestContext 's27'
+    $staged = Get-StubStagedDir
+    $logFile = Join-Path $fixtureRoot 's27-sftp.log'
+    # Pre-state: OLD latest.json/.sig collide with the new finals; an old VALIDATE
+    # trigger exists. The exe final does NOT pre-exist (new artifact of this run).
+    $pre = [ordered]@{ 'latest.json' = 'OLD-MANIFEST'; 'latest.json.sig' = 'OLD-SIG'; 'VALIDATE' = 'OLD-TRIGGER' }
+    foreach ($k in $pre.Keys) { [System.IO.File]::WriteAllText((Join-Path $staged $k), $pre[$k], (New-Object System.Text.UTF8Encoding($false))) }
+    $backupsBefore = @(Get-ChildItem -Path ([System.IO.Path]::GetTempPath()) -Directory -Filter 'abda-staging-backup-*' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    Set-StubEnv 'winopenssh-ls' $ctx.Remote $logFile
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("exit {0}; tail: {1}" -f $r.Exit, (@($r.Output -split "`r`n" | Select-Object -Last 2) -join ' | ')) }
+    # Collision detection must work even though the listing prints ABSOLUTE remote paths
+    # (the old parser stored full paths, so name-based collision detection silently failed).
+    if ($r.Output -notmatch 'Remote collisions.*latest\.json\.sig.*VALIDATE') { $problems += 'collisions not detected/reported through the Windows-format listing' }
+    # Size + hash verification must PASS through the echoed/masked/absolute-path output
+    if ($r.Output -notmatch 'Remote size verification: PASS') { $problems += 'step-2 size verification did not pass through the Windows-format listing' }
+    if ($r.Output -notmatch 'Download-back hash verification: PASS') { $problems += 'step-3 hash verification did not pass' }
+    # All finals present; the exe is byte-identical to the local candidate; trigger re-authorized
+    foreach ($n in @('ABDiskAnalyzer-1.2.0.exe', 'latest.json', 'latest.json.sig', 'VALIDATE')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $staged $n))) { $problems += "missing $n" }
+    }
+    if ((Test-Path -LiteralPath (Join-Path $staged 'ABDiskAnalyzer-1.2.0.exe'))) {
+        if ((Get-Sha256Hex (Join-Path $staged 'ABDiskAnalyzer-1.2.0.exe')) -ne (Get-Sha256Hex (Join-Path $ctx.Ws '1.2.0\ABDiskAnalyzer-1.2.0.exe'))) { $problems += 'remote exe differs from the candidate' }
+    }
+    $expectedTrigger = ((Get-Sha256Hex (Join-Path $ctx.Ws '1.2.0\latest.json')) + '  1.2.0')
+    if ((Test-Path -LiteralPath (Join-Path $staged 'VALIDATE'))) {
+        if ([System.IO.File]::ReadAllText((Join-Path $staged 'VALIDATE')) -ne $expectedTrigger) { $problems += 'VALIDATE content is not the exact publication-authorization hash' }
+    }
+    # Exactly ONE new backup dir, containing exactly the two replaced FINAL files (never the trigger)
+    $backupsAfter = @(Get-ChildItem -Path ([System.IO.Path]::GetTempPath()) -Directory -Filter 'abda-staging-backup-*' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    $newBackups = @($backupsAfter | Where-Object { $backupsBefore -notcontains $_ })
+    if ($newBackups.Count -ne 1) { $problems += ("{0} new backup dirs (expected exactly 1)" -f $newBackups.Count) }
+    else {
+        $bnames = @((Get-ChildItem -LiteralPath $newBackups[0] -File) | ForEach-Object { $_.Name } | Sort-Object)
+        if (($bnames -join ',') -ne 'latest.json,latest.json.sig') { $problems += ("backup contains [{0}] (expected exactly latest.json,latest.json.sig - triggers are NEVER backed up)" -f ($bnames -join ',')) }
+        if (-not ((Test-Path -LiteralPath (Join-Path $newBackups[0] 'latest.json')) -and ([System.IO.File]::ReadAllText((Join-Path $newBackups[0] 'latest.json')) -eq 'OLD-MANIFEST'))) { $problems += 'backup latest.json is not the verified pre-run content' }
+        if (-not ((Test-Path -LiteralPath (Join-Path $newBackups[0] 'latest.json.sig')) -and ([System.IO.File]::ReadAllText((Join-Path $newBackups[0] 'latest.json.sig')) -eq 'OLD-SIG'))) { $problems += 'backup latest.json.sig is not the verified pre-run content' }
+    }
+    if (Test-Path -LiteralPath (Join-Path $staged 'DEPLOY')) { $problems += 'DEPLOY trigger exists (must never happen)' }
+    if (Test-Path -LiteralPath (Join-Path $staged 'DEPLOY-DRYRUN')) { $problems += 'DEPLOY-DRYRUN exists (must never appear after a plain staging run)' }
+    $leftovers = @(Get-ChildItem -LiteralPath $staged -File | Where-Object { $_.Name -match '\.upload-' })
+    if ($leftovers.Count -gt 0) { $problems += ("tmp leftovers: {0}" -f (@($leftovers | ForEach-Object { $_.Name }) -join ',')) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'Windows OpenSSH listing shape fully normalized: echoes ignored, collisions detected by name, backups correct, size verification accurate' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S28 Windows OpenSSH listing of a genuinely empty remote directory (echo-only output) is accepted as empty' {
+    $ctx = New-StagingTestContext 's28'
+    $staged = Get-StubStagedDir
+    $pre = @(Get-ChildItem -LiteralPath $staged -File -ErrorAction SilentlyContinue)
+    $problems = @()
+    if ($pre.Count -ne 0) { $problems += ("pre-state not empty: {0}" -f $pre.Count) }
+    Set-StubEnv 'winopenssh-ls' $ctx.Remote ''
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    if ($r.Exit -ne 0) { $problems += ("exit {0}; tail: {1}" -f $r.Exit, (@($r.Output -split "`r`n" | Select-Object -Last 2) -join ' | ')) }
+    if ($r.Output -notmatch 'No remote collisions') { $problems += 'empty remote should report no collisions' }
+    foreach ($n in @('ABDiskAnalyzer-1.2.0.exe', 'latest.json', 'latest.json.sig', 'VALIDATE')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $staged $n))) { $problems += "missing $n" }
+    }
+    if (Test-Path -LiteralPath (Join-Path $staged 'DEPLOY')) { $problems += 'DEPLOY trigger exists (must never happen)' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'echo-only listing of an empty directory is a trusted empty state (never UNKNOWN); staging succeeds' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S29 a remote filename containing spaces survives staging intact (Windows OpenSSH absolute-path listing)' {
+    $ctx = New-StagingTestContext 's29'
+    $staged = Get-StubStagedDir
+    [System.IO.File]::WriteAllText((Join-Path $staged 'release notes final.txt'), 'KEEP-ME', (New-Object System.Text.UTF8Encoding($false)))
+    Set-StubEnv 'winopenssh-ls' $ctx.Remote ''
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("exit {0}; tail: {1}" -f $r.Exit, (@($r.Output -split "`r`n" | Select-Object -Last 2) -join ' | ')) }
+    $p = Join-Path $staged 'release notes final.txt'
+    if (-not (Test-Path -LiteralPath $p)) { $problems += 'spaced filename was removed' }
+    elseif ([System.IO.File]::ReadAllText($p) -ne 'KEEP-ME') { $problems += 'spaced filename content changed' }
+    foreach ($n in @('ABDiskAnalyzer-1.2.0.exe', 'latest.json', 'latest.json.sig', 'VALIDATE')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $staged $n))) { $problems += "missing $n" }
+    }
+    if (Test-Path -LiteralPath (Join-Path $staged 'DEPLOY')) { $problems += 'DEPLOY trigger exists (must never happen)' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'filename with spaces parsed from the absolute-path listing and preserved byte-identically' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S30 listing output with foreign paths and traversal fails closed before ANY transfer' {
+    $ctx = New-StagingTestContext 's30'
+    $logFile = Join-Path $fixtureRoot 's30-sftp.log'
+    Set-StubEnv 'badpath-ls' $ctx.Remote $logFile
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0 (foreign/traversal listing output must abort staging)' }
+    if ($r.Output -notmatch 'unexpected, unparseable line') { $problems += 'missing unparseable-line phrase' }
+    if ($r.Output -notmatch 'staging is BLOCKED') { $problems += 'missing BLOCKED phrase' }
+    $staged = @(Get-ChildItem -LiteralPath (Get-StubStagedDir) -File -ErrorAction SilentlyContinue)
+    if ($staged.Count -ne 0) { $problems += ("{0} files in remote staging dir (expected 0)" -f $staged.Count) }
+    if (Test-Path -LiteralPath $logFile) {
+        $transferLines = @(Get-Content -LiteralPath $logFile | Where-Object { $_ -notmatch '^ls -l\s' })
+        if ($transferLines.Count -ne 0) { $problems += ("{0} non-listing sftp operations logged (expected 0): {1}" -f $transferLines.Count, (@($transferLines | Select-Object -First 3) -join ' | ')) }
+    } else { $problems += 'stub log missing' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'foreign (/etc/passwd) and traversal (../evil) listing lines rejected; staging blocked before any transfer' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S31 ambiguous duplicate listing entries fail closed even when the listing exits 0' {
+    $ctx = New-StagingTestContext 's31'
+    $logFile = Join-Path $fixtureRoot 's31-sftp.log'
+    Set-StubEnv 'dup-ls' $ctx.Remote $logFile
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0 (ambiguous duplicate entries must abort staging)' }
+    if ($r.Output -notmatch 'unexpected, unparseable line') { $problems += 'missing unparseable-line phrase' }
+    if ($r.Output -notmatch 'staging is BLOCKED') { $problems += 'missing BLOCKED phrase' }
+    $staged = @(Get-ChildItem -LiteralPath (Get-StubStagedDir) -File -ErrorAction SilentlyContinue)
+    if ($staged.Count -ne 0) { $problems += ("{0} files in remote staging dir (expected 0)" -f $staged.Count) }
+    if (Test-Path -LiteralPath $logFile) {
+        $transferLines = @(Get-Content -LiteralPath $logFile | Where-Object { $_ -notmatch '^ls -l\s' })
+        if ($transferLines.Count -ne 0) { $problems += ("{0} non-listing sftp operations logged (expected 0)" -f $transferLines.Count) }
+    } else { $problems += 'stub log missing' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'duplicate normalized names are ambiguous and fail closed; staging blocked before any transfer' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S32 an unrecognized command echo in listing output fails closed (only echoes of commands the tool itself issues are ignored)' {
+    $ctx = New-StagingTestContext 's32'
+    $logFile = Join-Path $fixtureRoot 's32-sftp.log'
+    Set-StubEnv 'bad-echo-ls' $ctx.Remote $logFile
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0 (an unrecognized echo must abort staging)' }
+    if ($r.Output -notmatch 'unexpected, unparseable line') { $problems += 'missing unparseable-line phrase' }
+    if ($r.Output -notmatch 'staging is BLOCKED') { $problems += 'missing BLOCKED phrase' }
+    $staged = @(Get-ChildItem -LiteralPath (Get-StubStagedDir) -File -ErrorAction SilentlyContinue)
+    if ($staged.Count -ne 0) { $problems += ("{0} files in remote staging dir (expected 0)" -f $staged.Count) }
+    if (Test-Path -LiteralPath $logFile) {
+        $transferLines = @(Get-Content -LiteralPath $logFile | Where-Object { $_ -notmatch '^ls -l\s' })
+        if ($transferLines.Count -ne 0) { $problems += ("{0} non-listing sftp operations logged (expected 0)" -f $transferLines.Count) }
+    } else { $problems += 'stub log missing' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'an echo of a command the tool never issues (sftp> rm ...) is untrusted; staging blocked' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S33 final size mismatch after successful renames routes through automatic recovery (empty pre-state)' {
+    $ctx = New-StagingTestContext 's33'
+    $staged = Get-StubStagedDir
+    # size-final appends one byte to every rename OUTPUT: renames succeed, so step 5's
+    # final SIZE verification is the first failure point - it must now route through
+    # Invoke-StagingFailureRecovery (previously it bypassed recovery entirely).
+    Set-StubEnv 'size-final' $ctx.Remote ''
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0 (staging must fail)' }
+    if ($r.Output -notmatch 'final artifact size verification failed') { $problems += 'missing size-verification failure phrase' }
+    if ($r.Output -notmatch 'automatic restoration COMPLETED') { $problems += 'missing restoration-completed report' }
+    if ($r.Output -notmatch 'removed: ABDiskAnalyzer-1\.2\.0\.exe, latest\.json, latest\.json\.sig') { $problems += 'removed list does not name all three run-created finals' }
+    $files = @(Get-ChildItem -LiteralPath $staged -File -ErrorAction SilentlyContinue)
+    if ($files.Count -ne 0) { $problems += ("remote files after recovery: {0}" -f (@($files | ForEach-Object { $_.Name }) -join ',')) }
+    foreach ($forbidden in @('VALIDATE', 'DEPLOY', 'DEPLOY-DRYRUN')) {
+        if (Test-Path -LiteralPath (Join-Path $staged $forbidden)) { $problems += "unexpected remote file: $forbidden" }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'final size mismatch after successful renames triggered recovery; all three run-created finals removed+confirmed absent; no trigger' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S34 final size mismatch restores replaced pre-run finals byte-identically' {
+    $ctx = New-StagingTestContext 's34'
+    $staged = Get-StubStagedDir
+    $pre = [ordered]@{ 'ABDiskAnalyzer-1.2.0.exe' = 'OLD-EXE-CONTENT'; 'latest.json' = 'OLD-MANIFEST'; 'latest.json.sig' = 'OLD-SIG' }
+    foreach ($k in $pre.Keys) { [System.IO.File]::WriteAllText((Join-Path $staged $k), $pre[$k], (New-Object System.Text.UTF8Encoding($false))) }
+    $backupsBefore = @(Get-ChildItem -Path ([System.IO.Path]::GetTempPath()) -Directory -Filter 'abda-staging-backup-*' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    Set-StubEnv 'size-final' $ctx.Remote ''
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0 (staging must fail)' }
+    if ($r.Output -notmatch 'final artifact size verification failed') { $problems += 'missing size-verification failure phrase' }
+    if ($r.Output -notmatch 'automatic restoration COMPLETED') { $problems += 'missing restoration-completed report' }
+    if ($r.Output -notmatch 'restored: ABDiskAnalyzer-1\.2\.0\.exe, latest\.json, latest\.json\.sig; removed: none') { $problems += 'restored list does not name all three replaced finals' }
+    foreach ($k in $pre.Keys) {
+        $p = Join-Path $staged $k
+        if (-not (Test-Path -LiteralPath $p)) { $problems += "pre-existing remote file lost: $k" }
+        elseif ([System.IO.File]::ReadAllText($p) -ne $pre[$k]) { $problems += "restored content differs: $k" }
+    }
+    $files = @(Get-ChildItem -LiteralPath $staged -File -ErrorAction SilentlyContinue)
+    if ($files.Count -ne 3) { $problems += ("remote file count {0} (expected exactly the 3 pre-existing finals)" -f $files.Count) }
+    foreach ($forbidden in @('VALIDATE', 'DEPLOY', 'DEPLOY-DRYRUN')) {
+        if (Test-Path -LiteralPath (Join-Path $staged $forbidden)) { $problems += "unexpected remote file: $forbidden" }
+    }
+    # The verified pre-run backup must exist with exactly the three replaced finals.
+    $backupsAfter = @(Get-ChildItem -Path ([System.IO.Path]::GetTempPath()) -Directory -Filter 'abda-staging-backup-*' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    $newBackups = @($backupsAfter | Where-Object { $backupsBefore -notcontains $_ })
+    if ($newBackups.Count -ne 1) { $problems += ("{0} new backup dirs (expected exactly 1)" -f $newBackups.Count) }
+    else {
+        $bnames = @((Get-ChildItem -LiteralPath $newBackups[0] -File) | ForEach-Object { $_.Name } | Sort-Object)
+        if (($bnames -join ',') -ne 'ABDiskAnalyzer-1.2.0.exe,latest.json,latest.json.sig') { $problems += ("backup contains [{0}]" -f ($bnames -join ',')) }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'size mismatch after renames restored all replaced finals byte-identically from the verified backup; no trigger' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S35 unresolved removal failures are reported verbatim after a final size mismatch (fail-rm)' {
+    $ctx = New-StagingTestContext 's35'
+    $staged = Get-StubStagedDir
+    # size-final fails step 5; fail-rm makes every recovery rm fail, so the three
+    # run-created finals REMAIN and must be reported as UNRESOLVED - never as removed.
+    Set-StubEnv 'size-final,fail-rm' $ctx.Remote ''
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0 (staging must fail)' }
+    if ($r.Output -notmatch 'final artifact size verification failed') { $problems += 'missing size-verification failure phrase' }
+    if ($r.Output -notmatch 'could NOT be completed') { $problems += 'missing incomplete-restoration report' }
+    if ($r.Output -notmatch 'UNRESOLVED: ABDiskAnalyzer-1\.2\.0\.exe, latest\.json, latest\.json\.sig') { $problems += 'UNRESOLVED list does not name all three remaining finals' }
+    $files = @(Get-ChildItem -LiteralPath $staged -File -ErrorAction SilentlyContinue)
+    if ($files.Count -ne 3) { $problems += ("remote file count {0} (expected exactly the 3 unresolved finals)" -f $files.Count) }
+    foreach ($forbidden in @('VALIDATE', 'DEPLOY', 'DEPLOY-DRYRUN')) {
+        if (Test-Path -LiteralPath (Join-Path $staged $forbidden)) { $problems += "unexpected remote file: $forbidden" }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'rm failures during recovery are never reported as success; exact remaining state listed verbatim; no trigger' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'S36 unresolved restoration failures are reported verbatim after a final size mismatch (fail-put-final)' {
+    $ctx = New-StagingTestContext 's36'
+    $staged = Get-StubStagedDir
+    # Pre-state: only latest.json collides. size-final fails step 5; fail-put-final
+    # refuses the restoration put of latest.json, so it must be reported UNRESOLVED
+    # while the two run-created finals (exe, sig) are removed and confirmed absent.
+    [System.IO.File]::WriteAllText((Join-Path $staged 'latest.json'), 'OLD-MANIFEST', (New-Object System.Text.UTF8Encoding($false)))
+    $backupsBefore = @(Get-ChildItem -Path ([System.IO.Path]::GetTempPath()) -Directory -Filter 'abda-staging-backup-*' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    Set-StubEnv 'size-final,fail-put-final' $ctx.Remote '' 0 'latest.json'
+    try { $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common } finally { Set-StubEnv 'normal' $ctx.Remote '' }
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'exit was 0 (staging must fail)' }
+    if ($r.Output -notmatch 'final artifact size verification failed') { $problems += 'missing size-verification failure phrase' }
+    if ($r.Output -notmatch 'could NOT be completed') { $problems += 'missing incomplete-restoration report' }
+    if ($r.Output -notmatch 'UNRESOLVED: latest\.json') { $problems += 'UNRESOLVED list does not name latest.json' }
+    if ($r.Output -notmatch 'removed\+confirmed absent: ABDiskAnalyzer-1\.2\.0\.exe, latest\.json\.sig') { $problems += 'removed list does not name the two removed finals' }
+    $files = @(Get-ChildItem -LiteralPath $staged -File -ErrorAction SilentlyContinue)
+    if ($files.Count -ne 1 -or $files[0].Name -ne 'latest.json') { $problems += ("remote files after recovery: {0}" -f (@($files | ForEach-Object { $_.Name }) -join ',')) }
+    foreach ($forbidden in @('VALIDATE', 'DEPLOY', 'DEPLOY-DRYRUN')) {
+        if (Test-Path -LiteralPath (Join-Path $staged $forbidden)) { $problems += "unexpected remote file: $forbidden" }
+    }
+    # The pre-run backup of the replaced final must still hold the verified OLD content.
+    $backupsAfter = @(Get-ChildItem -Path ([System.IO.Path]::GetTempPath()) -Directory -Filter 'abda-staging-backup-*' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    $newBackups = @($backupsAfter | Where-Object { $backupsBefore -notcontains $_ })
+    if ($newBackups.Count -ne 1) { $problems += ("{0} new backup dirs (expected exactly 1)" -f $newBackups.Count) }
+    else {
+        $bp = Join-Path $newBackups[0] 'latest.json'
+        if (-not ((Test-Path -LiteralPath $bp) -and ([System.IO.File]::ReadAllText($bp) -eq 'OLD-MANIFEST'))) { $problems += 'backup latest.json is not the verified pre-run content' }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'failed restoration put reported UNRESOLVED verbatim; removed finals confirmed absent; backup preserved; no trigger' } }
     return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
 }
 

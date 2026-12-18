@@ -1,8 +1,14 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
-## v1.2.0 update system — unit suite (2026-12-17, CURRENT)
+## v1.2.0 update system — unit suite (2026-12-18, CURRENT)
 
 - **Command:** `dotnet run --project tests/ABDiskAnalyzer.Tests -c Release`
+- **Result (2026-12-18, staging-automation correction task):**
+  **Passed: 49 — Failed: 0 — Skipped: 0 — Elapsed: 8.2 s.** T08 PASSED in this run
+  (this session's token was verified ELEVATED — WindowsPrincipal IsInRole(Administrator)
+  = True — confirming the documented environment-sensitive nature of T08's deny-ACL
+  premise; the test was not modified, weakened or skipped). No application source file
+  was modified by that task (only tools\ and documentation).
 - **Result (after the production trust key was installed and T45 was corrected):**
   **Passed: 48 — Failed: 0 — Skipped: 0 — Elapsed: 7.3 s**
 - **Result (2026-12-17, after the release-automation hardening added T46):**
@@ -64,9 +70,29 @@
 | T45 | E2E update channel gate is fail-closed on production builds (argument parsing; embedded production key verified as valid RSA-3072 keyOrigin="prod"; gate shut for production/empty/invalid/unknown-origin keys, open only for embedded disposable TEST keys) | PASS |
 | T46 | E2E channel gate requires structurally valid, sufficiently strong TEST key material (weak/malformed test-origin material rejected) | PASS |
 
-## Release-automation toolchain self-test (2026-12-17, CURRENT)
+## Release-automation toolchain self-test (2026-12-18, CURRENT)
 
 - **Command:** `powershell -NoProfile -ExecutionPolicy Bypass -File tools\Test-ReleaseAutomation.ps1`
+- **Result (2026-12-18, Windows OpenSSH listing compatibility + final size verification
+  recovery correction; suite expanded 63 → 73 tests with S27–S36): 73 tests — PASS 73 /
+  FAIL 0 / UNKNOWN 0 / SKIPPED 0 — harness exit 0.** All staging tests ran exclusively
+  against the MOCKED sftp stub; no production connection, upload, trigger or signing
+  occurred. Defects corrected in this task (found by an independent review of commit
+  478989a, confirmed real, all fixed): (1) the fail-closed listing parser rejected the
+  REAL Windows OpenSSH client's listing shape (sftp> command echoes, masked permissions
+  -rw-******, '?' link counts, numeric uid/gid, ABSOLUTE remote paths), which would have
+  blocked ALL real staging; (2) listing names were stored as full remote paths, silently
+  defeating name-based collision detection; (3) the step-5 final SIZE verification failure
+  bypassed automatic failure recovery. Fixes: one shared robust parser
+  (Resolve-RemoteListingName / Convert-RemoteListingToChildNames) used by BOTH the initial
+  listing and every recovery inspection, normalizing the client shape to exact immediate
+  child names and failing closed on anything unrecognized (foreign paths, traversal,
+  duplicates, malformed lines, echoes of commands the tool never issues); Get-SftpLsSizes
+  given the same structural treatment; the final size verification failure now routes
+  through Invoke-StagingFailureRecovery like every other post-transfer failure. A latent
+  PowerShell 5.1 defect was also fixed: `return ,$names` collapses a single-element array
+  to $null — the listing wrapper now uses the comma-output idiom, correct for 0/1/N
+  entries.
 - **Result (2026-12-17, after the security/reliability/correctness review hardening
   expanded the suite from 20 to 42 tests): 42 tests — PASS 42 / FAIL 0 / UNKNOWN 0 /
   SKIPPED 0 — harness exit 0.** The production baseline was reachable and authenticated
@@ -82,7 +108,7 @@
   63 tests — PASS 63 / FAIL 0 / UNKNOWN 0 / SKIPPED 0 — harness exit 0.** All staging
   tests ran exclusively against the MOCKED sftp stub; no production connection, upload,
   trigger or signing occurred.
-- Coverage (63): V1–V10 semantic versioning (auto-patch floor, explicit target, downgrade
+- Coverage (73): V1–V10 semantic versioning (auto-patch floor, explicit target, downgrade
   refusal, MAJOR gate, typed APPROVE confirmation, VerifyOnly no-op, published-version
   transition resetting stale classifications, newer-baseline refusal, offline
   classification recording), C1–C5 changelog management (pending section, duplicate/
@@ -120,7 +146,21 @@
   automatic restoration (COMPLETED) and leaves the remote staging area empty; S25
   unrelated remote files (README + both triggers) are preserved byte-identical with no
   .upload temp leftovers and exactly the 3 expected finals; S26 log-level guard — after
-  an unsuccessful staging run, no put/rename/rm of any trigger name occurred), G1–G2
+  an unsuccessful staging run, no put/rename/rm of any trigger name occurred), S27–S36
+  Windows OpenSSH listing compatibility + final size verification recovery (S27 the real
+  Windows OpenSSH client listing shape — sftp> echoes, masked perms, '?' link counts,
+  numeric uid/gid, absolute remote paths — stages end-to-end with correct name-based
+  collision detection and backups; S28 an echo-only listing of a genuinely empty directory
+  is a trusted empty state, never UNKNOWN; S29 a remote filename containing spaces survives
+  intact; S30 foreign (/etc/passwd) and traversal (../evil) listing lines fail closed
+  before ANY transfer; S31 ambiguous duplicate listing entries fail closed even when the
+  listing exits 0; S32 an unrecognized command echo (sftp> rm ...) is untrusted and fails
+  closed — only echoes of commands the tool itself issues are ignored; S33 final SIZE
+  mismatch after successful renames routes through automatic recovery (the corrected
+  §2 path); S34 the size mismatch restores the replaced pre-run finals byte-identically
+  from the verified backup; S35 unresolved removal failures (fail-rm) are reported
+  verbatim, never as success; S36 unresolved restoration failures (fail-put-final) are
+  reported verbatim alongside the confirmed-removed finals), G1–G2
   honest status reporting (PENDING never counted as success; tampered manifest FAIL with
   non-zero exit).
   All tests run against fixture repos and a MOCKED sftp stub; no production signing, no

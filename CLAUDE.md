@@ -128,11 +128,16 @@ map, VERSIONING.md for the versioning policy, DEPLOYMENT.md for the production t
   final + trigger download-back verification; local backup of any replaced remote finals;
   -Rehearse uploads NOTHING except DEPLOY-DRYRUN and requires the artifacts to be already
   staged; it hard-refuses to create VALIDATE or DEPLOY without explicit human invocation).
-  SFTP success proves transfer only — never claim server validation succeeded.
+  SFTP success proves transfer only — never claim server validation succeeded. Windows
+  OpenSSH listing output (command echoes, masked permissions, absolute remote paths) is
+  normalized to exact child names by one shared fail-closed parser used for the initial
+  pre-inspection AND every recovery inspection; unrecognized/foreign/traversal output
+  always fails closed.
 - Status: tools\Get-ReleaseStatus.ps1 — report rows verbatim; unknown is never success.
-- Self-test: tools\Test-ReleaseAutomation.ps1 (63 tests — V1–V10, C1–C5, P1–P6, SG1–SG7,
-  EV1–EV7 executable-version comparison, S1–S26 staging incl. failure-recovery,
-  fail-closed listing and trigger preservation, G1–G2;
+- Self-test: tools\Test-ReleaseAutomation.ps1 (73 tests — V1–V10, C1–C5, P1–P6, SG1–SG7,
+  EV1–EV7 executable-version comparison, S1–S36 staging incl. failure-recovery,
+  fail-closed listing, trigger preservation and Windows OpenSSH client listing shapes
+  + final size-verification recovery routing, G1–G2;
   fixture repos + disposable in-memory signing keys + mocked sftp + offline
   file:/// mock production baseline). Run it after any change to the release tooling;
   record real results in TEST-RESULTS.md.

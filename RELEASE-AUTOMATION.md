@@ -18,7 +18,7 @@ fail closed, and never store credentials.
 | `Sign-PreparedRelease.ps1` | **HUMAN-OPERATOR ONLY.** Interactive masked-password signing of a prepared candidate with the production private key. Refuses non-interactive sessions; requires typed `SIGN` confirmation | NEVER by automation |
 | `Stage-Release.ps1` | uploads the signed trio (exe, latest.json, latest.json.sig) to `/staging/disk-analyzer/` over SFTP (OpenSSH, host-key verification intact). Every run: remote pre-inspection of collisions (existing remote finals are backed down to a local backup directory first — backup failure is a hard refusal), upload under unique temporary names, remote size verification AND download-back SHA-256 verification of every temp upload (mismatch = cleanup + refusal), OpenSSH no-clobber rename to finals, finals re-verified by size and download-back hash, trigger content verified by download-back before the run is reported successful. `-Rehearse` uploads NOTHING except the DEPLOY-DRYRUN trigger and refuses unless the artifacts are already staged (verified by download-back hash); never creates VALIDATE or DEPLOY without explicit human action | staging transfer only; the server-side validation outcome stays PENDING |
 | `Get-ReleaseStatus.ps1` | read-only status report (PASS/FAIL/WARNING/PENDING/NOT APPLICABLE/UNKNOWN); never reports unknown as success; exit 1 iff any FAIL row | yes, on request |
-| `Test-ReleaseAutomation.ps1` | §16 self-test harness: 63 tests (V1–V10, C1–C5, P1–P6, SG1–SG7, EV1–EV7, S1–S26, G1–G2) using fixture repos, disposable in-memory signing keys and a MOCKED sftp stub; production baseline probed read-only over HTTPS or via an offline file:/// mock baseline | yes, on request |
+| `Test-ReleaseAutomation.ps1` | §16 self-test harness: 73 tests (V1–V10, C1–C5, P1–P6, SG1–SG7, EV1–EV7, S1–S36, G1–G2) using fixture repos, disposable in-memory signing keys and a MOCKED sftp stub; production baseline probed read-only over HTTPS or via an offline file:/// mock baseline | yes, on request |
 | `Test-UpdateManifest.ps1` | verifies a manifest+signature pair against a trust key (one implementation of the crypto contract) | yes |
 | `Test-EndToEndUpdate.ps1` | isolated end-to-end update suite with disposable keys (99.0.0 → 99.0.1) | yes, on request |
 | `Push-ClaudeChanges.ps1` | Stop-hook: pushes ONLY `development` when unpushed commits exist, after verifying remote URL + PRIVATE visibility (fail closed) | via Claude Code Stop hook |
@@ -77,6 +77,15 @@ GitHub Release. Those remain explicit human approvals (CLAUDE.md branch protecti
   reports the validation outcome as PENDING and never claims server success.
 - **No overwrite.** Prepare-Release refuses to overwrite an existing candidate directory;
   Stage-Release's rename step relies on OpenSSH's no-clobber rename.
+- **Remote listings are normalized at a shared boundary.** Windows OpenSSH client output
+  (command echoes, masked permissions `-rw-******`, `?` link counts, numeric uid/gid,
+  absolute remote paths, timestamp vs year dates) is normalized to exact immediate child
+  names by one shared parser used by BOTH the initial collision pre-inspection and every
+  recovery inspection. Only recognized echoes of commands the tool itself issues are
+  ignored; foreign paths, traversal entries, ambiguous duplicates, malformed lines and
+  unsupported file types all fail closed. Conventional Unix `ls -l` output parses
+  identically, and a genuinely empty remote directory remains the only accepted empty
+  state.
 - **Logging.** Every tool appends a structured line to
   `E:\ABServers\Deployment\DiskAnalyzer\Logs\<tool>.log` via `Write-ReleaseLog`
   (size-based rotation, .1–.3). Logs never contain secrets, passwords or private key
@@ -104,7 +113,7 @@ above. Refusals are reported honestly, never worked around.
 
 ## 5. Self-test harness (§16)
 
-`Test-ReleaseAutomation.ps1` runs 63 tests, all against FIXTURES — never production:
+`Test-ReleaseAutomation.ps1` runs 73 tests, all against FIXTURES — never production:
 
 - **V1–V10** versioning: V1 auto-patch floor retains the pending version; V2 explicit
   target applied consistently (csproj/manifest/pending); V3 downgrade refused; V4 MAJOR
@@ -166,6 +175,23 @@ above. Refusals are reported honestly, never worked around.
   triggers automatic restoration and leaves the remote staging area empty; S25 unrelated
   remote files are preserved byte-identical (no .upload leftovers, exactly the 3 finals);
   S26 log-level guard — after an unsuccessful run, no put/rename/rm of any trigger name.
+- **S27–S36** Windows OpenSSH listing compatibility / recovery routing (mocked sftp):
+  S27 an end-to-end staging run against a stub emitting REAL Windows OpenSSH client
+  output shape (`sftp>` command echoes, masked permissions `-rw-******`, `?` link
+  counts, numeric uid/gid, `Dec 17 11:09` timestamps, ABSOLUTE remote paths) succeeds —
+  pre-existing latest.json/.sig collisions are still detected by NAME and backed down,
+  backups land byte-identical, and the VALIDATE trigger carries the manifest SHA +
+  version; S28 an echo-only listing (remote directory genuinely empty) is accepted and
+  normal staging succeeds; S29 a remote filename containing spaces is preserved exactly;
+  S30–S32 fail-closed listing — foreign paths / traversal entries (S30), ambiguous
+  duplicate normalized names (S31), and an UNRECOGNIZED command echo such as `sftp> rm
+  ...` (S32) all abort staging (only echoes of commands the tool itself issues are
+  ignored); S33–S36 final size verification failure now routes through
+  Invoke-StagingFailureRecovery — a size mismatch against an EMPTY remote pre-state
+  removes all three finals and confirms absence (S33), against a populated pre-state it
+  restores byte-identical finals (S34), an unremovable unexpected final is reported
+  verbatim as UNRESOLVED (S35), and a failing restoration put yields an exact UNRESOLVED
+  + removed+confirmed-absent report (S36).
 - **G1–G2** status: missing candidate reported PENDING (not success); tampered manifest
   reported FAIL with non-zero exit.
 

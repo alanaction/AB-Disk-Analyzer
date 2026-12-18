@@ -91,6 +91,34 @@ Mandatory Level; no application source modified, so unrelated to these tooling c
 the test was not weakened). Nothing staged, signed, published, merged or tagged; pending
 version remains 1.2.0.
 
+**Staging-automation correction after an independent review of 478989a (2026-12-18,
+COMPLETE).** All three defects the review identified in the SFTP staging hardening commit
+were confirmed real and corrected; the human-signed v1.2.0 candidate was NOT touched
+(verified unchanged against SIGNING-RECEIPT.txt: exe 911A5207…05B2 / 66,135,098 bytes,
+zip 8DBFABD5…61B5 / 60,558,140 bytes, latest.json 23713f04…89F8, latest.json.sig
+2adc0f03…c14c — all four hashes match; trust anchor keyOrigin=prod SPKI ffa87ea1…c40e6).
+(1) Windows OpenSSH client compatibility — the defect that blocked ALL real staging: the
+fail-closed remote-listing parser accepted only the conventional Unix `ls -l` shape, but
+the real Windows OpenSSH client emits `sftp>` command echoes, masked permissions
+`-rw-******`, `?` link counts, numeric uid/gid, `Dec 17 11:09` timestamps and ABSOLUTE
+remote paths, so every real listing was rejected and full paths broke collision detection.
+A shared robust parser (Resolve-RemoteListingName / Convert-RemoteListingToChildNames in
+Stage-Release.ps1) now normalizes BOTH client shapes to exact immediate child names and is
+used by the initial pre-inspection AND every recovery inspection; it ignores only
+recognized echoes of commands the tool itself issues and fails closed on foreign/traversal
+paths, ambiguous duplicates, malformed lines and unsupported types; Get-SftpLsSizes got
+the same structural treatment. (2) The step-5 final size verification failure now routes
+through Invoke-StagingFailureRecovery (previously a bare Fail-Stage bypassing recovery).
+(3) Latent PS 5.1 defect fixed: `return ,$names` collapses a single-element array to
+$null (now a comma-output idiom). Harness expanded 63 → 73 tests (S27–S36: real Windows
+OpenSSH output shape end-to-end, echo-only empty directory, filename with spaces,
+fail-closed foreign/traversal/duplicate/unrecognized-echo, size-mismatch recovery routing
+— byte-identical restoration, removal+confirmed-absence, verbatim UNRESOLVED reporting) —
+73/73 PASS, mocked sftp only; all 63 pre-existing tests retained and passing. Application
+suite: 49/0 in two consecutive runs this session (T08 PASSED; session verified elevated —
+the test was not modified or weakened). No real SFTP connection, upload, trigger, signing
+or app source change; version remains 1.2.0.
+
 **v1.2.0 in progress: application update system (user authorization 2026-12-16 — an
 intentional, spec-amending change to the original "no auto-update" rule).** Implemented:
 Services/Updates engine (UpdateService, UpdateManifest, UpdateVerificationService,
@@ -286,31 +314,40 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
   manual single-file build crashes at startup)
 
 ## Next action
-**v1.2.0 UNSIGNED release candidate prepared 2026-12-17/18 (commit 7085a12) at
-E:\ABServers\Deployment\DiskAnalyzer\1.2.0\ via Prepare-Release.ps1 — 7 artifacts,
-all gates PASS: preflight (version 1.2.0 > authenticated production 1.1.0, trust key
-origin=prod fingerprint ffa87ea1…c40e6, changelog 10 entries), app suite 49/49,
-win-x64 publish (66,135,098 bytes, SHA-256 911A5207…05B2), PE x64 + embedded
-production trust key, smoke test, ZIP single unversioned entry byte-identical to the
-standalone exe (zip 60,558,140 bytes, SHA-256 8DBFABD5…61B5), manifest contract OK.
-Get-ReleaseStatus: 11 rows, 0 FAIL, 0 WARNING, 1 PENDING (candidate unsigned —
-human-operated signing is the next step).**
-Awaiting the human operator to manually test the packaged application, then authorize:
-signing (Sign-PreparedRelease.ps1 — HUMAN-OPERATOR ONLY), staging, publication.
+**v1.2.0 release candidate at E:\ABServers\Deployment\DiskAnalyzer\1.2.0\: prepared
+2026-12-17/18 (commit 7085a12) via Prepare-Release.ps1 — 7 artifacts, all gates PASS:
+preflight (version 1.2.0 > authenticated production 1.1.0, trust key origin=prod
+fingerprint ffa87ea1…c40e6, changelog 10 entries), app suite 49/49, win-x64 publish
+(66,135,098 bytes, SHA-256 911A5207…05B2), PE x64 + embedded production trust key,
+smoke test, ZIP single unversioned entry byte-identical to the standalone exe (zip
+60,558,140 bytes, SHA-256 8DBFABD5…61B5), manifest contract OK. SIGNED by the human
+operator 2026-12-18 (SIGNING-RECEIPT.txt: keyOrigin=prod, SPKI SHA-256 ffa87ea1…c40e6,
+signature verification PASS) and successfully manually application-tested (user report
+2026-12-18). All four hashes re-verified unchanged 2026-12-18 against the receipt:
+exe 911A5207…05B2, zip 8DBFABD5…61B5, latest.json 23713f04…89F8, latest.json.sig
+2adc0f03…c14c.**
+**Staging automation corrections complete (harness 73/73 PASS — see Current phase
+above): the staging toolchain is READY for the first real v1.2.0 staging, which is a
+HUMAN step:**
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools\Stage-Release.ps1 -Version 1.2.0
+(run from E:\Claude\AB-Disk-Analyzer; all other parameters are defaulted. The run creates
+the VALIDATE trigger only after every artifact transferred AND was independently verified;
+SFTP success proves TRANSFER only — the server-side validation outcome stays PENDING until
+a human verifies it.)
 **v1.2.0 update system + release-automation toolchain + final release-readiness
 corrections (public CHANGELOG notes, exact numeric executable-version comparison,
-staging failure recovery) complete on development; automation harness 52/52 PASS;
-C# suite 49/49 (T08 passed in the 2026-12-17 verification runs — environment-
+staging failure recovery) complete on development; automation harness 73/73 PASS;
+C# suite 49/49 (T08 passed in the 2026-12-18 verification runs — environment-
 sensitive under some elevated sessions, never weakened); production PUBLIC
 trust key installed (2026-12-17); production baseline authenticated 1.1.0;
 pending version remains 1.2.0.**
-Remaining before a public release (all require explicit user approval): human-operated
-signing of the prepared candidate (Sign-PreparedRelease.ps1), staging (Stage-Release.ps1),
-publishing the signed manifest pair to abservers.com (RELEASE-PROCEDURE.md §4),
-end-to-end verify with a real client, then commit/merge per the normal workflow. Do not
-publish or upload the release anywhere; do not touch the production web server; do not
-merge to main. Note: 1.1.0 predates the update system — the first 1.2.0 installation
-must be obtained manually (DEPLOYMENT.md §4).
+Remaining before a public release (all require explicit user approval): ~~human-operated
+signing of the prepared candidate~~ DONE 2026-12-18 → staging (Stage-Release.ps1 —
+command above) → publishing the signed manifest pair to abservers.com
+(RELEASE-PROCEDURE.md §4), end-to-end verify with a real client, then commit/merge per
+the normal workflow. Do not publish or upload the release anywhere; do not touch the
+production web server; do not merge to main. Note: 1.1.0 predates the update system —
+the first 1.2.0 installation must be obtained manually (DEPLOYMENT.md §4).
 
 ## Decision log
 See CLAUDE.md "Key architectural decisions" (D-001..D-009).
@@ -372,3 +409,14 @@ correct confirmation. The signing tools now compare secret CONTENTS directly
 (Test-SecureStringEqual, unmanaged buffers, XOR accumulator, zero-freed in finally) and
 reject empty passwords. Verify password-confirmation logic with disposable credentials
 only; never compare encrypted envelopes for equality.
+Lesson (2026-12-18): remote file formats must be normalized at a SHARED boundary, once.
+The fail-closed SFTP listing parser had two shapes of failure — it rejected the real
+Windows OpenSSH client output format (command echoes, masked permissions, `?` links,
+numeric uid/gid, absolute paths) and it stored full paths where child names were needed.
+Normalize both client shapes to exact immediate child names in one shared parser used by
+the initial inspection AND every recovery inspection; fail closed on anything unrecognized
+rather than special-casing each caller.
+Lesson (2026-12-18): PowerShell 5.1 does NOT concatenate adjacent quoted string literals
+in argument mode the way bash does — a bash-style `'"'"'` escape inside a single-quoted
+argument splits into THREE separate arguments and breaks parameter binding. Keep harness
+test names plain (no apostrophes/quote escapes).
