@@ -1,12 +1,19 @@
 # LINUX-TESTING.md — Linux testing procedure for the server-side Python components
 
-Status: DOCUMENTED PROCEDURE (Step 69B.1.3, 2026-12-19). This document describes how to
-run the Linux-facing test suites. It does NOT claim that the POSIX permission battery has
-ever completed end-to-end on Linux — it has not. The owner's independent Linux verification
-of 2026-12-18 confirmed the Python CONTRACT suite (`test_contract.py`) passes all 76
-applicable checks on Linux with zero failures; the POSIX battery (`test_posix_permissions.py`)
-remains NOT RUN until it is executed in the environment described below and the real results
-are recorded in TEST-RESULTS.md.
+Status: DOCUMENTED PROCEDURE (Step 69B.1.4, 2026-12-19). This document describes how to
+run the Linux-facing test suites. The owner-executed Debian 13.8 LXC run of
+2026-12-19 (hostname ABServers-Release-Test, IP 10.0.0.149, Python 3.13.5) confirmed the
+Python CONTRACT suite (`test_contract.py`) passes 76 applicable checks with zero failures,
+and ran the POSIX battery (`test_posix_permissions.py`) to 44 passed / 1 failure (PP13,
+the documented missing future processor) on a TEMPORARILY corrected local copy. Step
+69B.1.4 committed the corresponding harness corrections (duplicate makedirs removed,
+getfacl initialization + NOT RUN gate, staging-root ownership mirrored to the
+owner-confirmed environment, the unrelated-application artifact created as a real 0640
+file with PP8h/PP8i positive controls and EACCES-only negative assertions, and the PP13
+split into PP13a static validation / PP13b installed-service readiness with BLOCKED
+semantics). It does NOT claim that the corrected COMMITTED harness has completed
+end-to-end on Linux — a fresh owner-executed run of the committed harness is required;
+record the real results in TEST-RESULTS.md.
 
 Two suites live in `server/linux/`:
 
@@ -93,13 +100,27 @@ NOT RUN (exit 2) and that is the accurate, expected result.
 ### 1.6 Expected successful outcomes
 
 - `test_contract.py`: exit 0; all applicable checks PASS, 0 failures. (On Windows two
-  checks are reported SKIP; on Linux they are applicable and must pass.)
-- `test_posix_permissions.py`: exit 0; every check PASS, including the Step 69B.1.3
-  additions PP0g (trusted-module import provenance), PP7f/PP7g/PP7h (default-ACL
-  inheritance proof on uploader-created request files) and PP14 (restrictive production
-  directory permissions and published-result shape preserved after the whole battery).
-  The battery prints its own identity-verification results (PP0a–PP0c) first; if any
-  identity switch failed it refuses to continue rather than recording false results.
+  checks are reported SKIP; on Linux they are applicable and must pass.) The owner's
+  2026-12-19 Debian run recorded 76 passed / 0 failures for this suite.
+- `test_posix_permissions.py`: exit 0; every executed check PASS, including the
+  Step 69B.1.3 additions PP0g (trusted-module import provenance), PP7f/PP7g/PP7h
+  (default-ACL inheritance proof on uploader-created request files), PP14 (restrictive
+  production directory permissions and published-result shape preserved after the whole
+  battery) and the Step 69B.1.4 additions: PP8h/PP8i (the unrelated application's staged
+  artifact is a real 0640 uploader:uploader file and the uploader can read it — a positive
+  control proving the negative PP8e/PP9e tests deny an EXISTING file, never a missing one)
+  and the PP13 split (PP13a static unit validation, PP13b installed-service readiness).
+  Every negative permission assertion is accepted only on a specific EACCES/EPERM denial
+  (`access_denied()`); a missing file or command error can never count as a passing
+  denial. The battery prints its own identity-verification results (PP0a–PP0c) first; if
+  any identity switch failed it refuses to continue rather than recording false results.
+- BLOCKED lines (Step 69B.1.4): pre-installation the battery is EXPECTED to print BLOCKED
+  status lines for the documented missing future processor
+  `/opt/abservers/scripts/ab-disk-results-process.py` (PP13a findings that concern ONLY
+  that path; PP13b when the unit is not installed). BLOCKED is an accurate reported
+  status — it is never counted as a passing check and never affects the exit code on its
+  own. No dummy processor is created and no executable is fabricated to force a result;
+  full systemd verification remains a mandatory requirement before installation approval.
 
 Record the REAL output in TEST-RESULTS.md after an actual run. Do not record a Linux pass
 for the battery without executing the complete battery.
@@ -109,7 +130,9 @@ for the battery without executing the complete battery.
 - `NOT RUN: ... requires root` — run under sudo; the battery creates a root-owned sandbox
   and cannot run unprivileged.
 - `NOT RUN: setpriv (util-linux) is required` — `apt-get install -y util-linux`.
-- `NOT RUN: setfacl is required` — `apt-get install -y acl`.
+- `NOT RUN: setfacl is required` / `NOT RUN: getfacl is required` — `apt-get install -y acl`
+  (the `acl` package provides both; Step 69B.1.4 added the getfacl NOT RUN gate — a missing
+  ACL tool is never a false pass).
 - `setfacl: Operation not supported` — the sandbox filesystem does not support POSIX ACLs
   (e.g. a mount with `noacl`). Use the default ext4 root filesystem; do not point TMPDIR
   at a noacl mount.

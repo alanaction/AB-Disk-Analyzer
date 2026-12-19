@@ -1,6 +1,81 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
-## Linux permission harness corrections and reconciliation exit codes (STEP 69B.1.3) — 2026-12-19 (CURRENT)
+## Owner-executed Debian findings incorporated; protected-results infrastructure finalized (STEP 69B.1.4) — 2026-12-19 (CURRENT)
+
+Application version remains 1.2.1 (no increment), NO application source file was modified,
+work on development only. No production connection, upload, trigger, signing or
+publication occurred; no production account or permission change was made; nothing
+installed, enabled or published; no permanent accounts created; no website change was
+made; server-integration gate stays DISABLED (its default); Step 69B.2 NOT started.
+
+- **OWNER-EXECUTED Linux test results (2026-12-19, isolated Debian 13.8 LXC release-
+  testing environment — hostname ABServers-Release-Test, IP 10.0.0.149, Python 3.13.5,
+  unprivileged Proxmox LXC, ACL support confirmed, numeric UID/GID switching and
+  ownership switching confirmed, clean baseline snapshot taken by the owner):**
+  - Server contract suite, executed as an unprivileged user:
+    `python3 -I server/linux/tests/test_contract.py` → **76 passed — 0 failures**.
+  - POSIX permission battery, executed as root:
+    `sudo -H python3 -I server/linux/tests/test_posix_permissions.py` →
+    **44 passed — 1 failure** (PP13 results-writer systemd template verification:
+    "ab-disk-results-writer.service: Command /opt/abservers/scripts/ab-disk-results-
+    process.py is not executable: No such file or directory") — the owner ran a
+    **TEMPORARILY corrected local copy** of the harness; the fixes below were applied
+    to that copy during the owner's session.
+- **Harness corrections committed by this task (owner-executed Debian findings, all
+  eight task sections):**
+  1. Duplicate directory creation removed (`os.makedirs(staging_root)` /
+     `os.makedirs(staging)` after the recursive `os.makedirs(requests_dir)` raised
+     FileExistsError on Linux before any permission assertion ran); the complete
+     production-mirroring hierarchy is still created.
+  2. `getfacl` initialized via `shutil.which("getfacl")` (it was referenced
+     uninitialized — NameError on every ACL comparison); its absence is now a NOT RUN
+     gate (exit 2), alongside the existing setfacl/setpriv gates. getfacl's own numeric
+     output is preferred where the environment maps no names; named qualifiers (group AND
+     user) are normalized back to numeric ids via the system databases.
+  3. Staging-root ownership corrected to mirror the owner-confirmed environment exactly:
+     chroot root + results parent root:root 0755; BOTH staging parents
+     UID_UPLOADER:GID_UPLOADER 0750; requests UID_UPLOADER:GID_READ 2750; results area
+     UID_WRITER:GID_READ 2750; published result files UID_WRITER:GID_READ 0640. ACLs are
+     applied after base ownership/permissions.
+  4. The unrelated application's staged artifact is now a REAL file, created AS the
+     uploader with the production 0640 UID_UPLOADER:GID_UPLOADER shape; PP8h/PP8i verify
+     its existence/shape and the uploader's own read access (positive control) before any
+     unauthorized-access test references it. EVERY negative permission assertion
+     (PP3–PP9e incl. PP8g's inner read check) now requires a specific PERMISSION denial
+     (EACCES/EPERM) via `access_denied()` — a missing file, a command error or an
+     unrelated execution failure can never count as a passing denial.
+  5. systemd verification split into distinct checks: PP13a (static unit validation via
+     `systemd-analyze verify` — findings concerning ONLY the documented missing future
+     processor are reported BLOCKED, never suppressed-as-pass and never counted; ANY
+     other finding is a hard failure; tool absent → BLOCKED) and PP13b (installed-service
+     readiness: a probe battery proves the readiness evaluator fails on missing and on
+     non-executable targets; pre-installation the absent processor is reported BLOCKED —
+     it is absent BY DESIGN per INSTALLATION-PLAN.md §12 and is never fabricated; once
+     the unit IS installed, an absent/non-executable ExecStart target is a hard failure).
+     BLOCKED lines are reported status, never counted as passes, and never affect the exit
+     code on their own. No dummy production processor was created and no executable was
+     fabricated to force a result.
+- **Claude-executed verification on this Windows host (2026-12-19):**
+  - `dotnet build ABDiskAnalyzer.slnx -c Release` — **0 warnings, 0 errors.**
+  - `dotnet run --project tests/ABDiskAnalyzer.Tests -c Release` → **62 passed — 0 failed.**
+  - `py -I server/linux/tests/test_contract.py` → **73 checks passed — 0 failures**
+    (PB3/PB5 correctly report SKIP on this non-POSIX host).
+  - `powershell -NoProfile -ExecutionPolicy Bypass -File tools\Test-ReleaseAutomation.ps1`
+    → **180 tests | PASS 180 | FAIL 0 | UNKNOWN 0 | SKIPPED 0** (exit 0; every retained
+    scenario re-run — none removed, no security assertion weakened).
+  - POSIX permission battery → **NOT RUN on this Windows host (exits 2 by design; no
+    POSIX environment available).** Recorded as NOT RUN here, never as a pass.
+- **IMPORTANT — the corrected COMMITTED harness has NOT yet been run on Linux.** The
+  owner's 44/1 result above was produced on a temporarily corrected LOCAL copy; these
+  committed corrections require a fresh owner-executed Linux run to be confirmed. Exact
+  commands and expected outcomes are documented in server/linux/LINUX-TESTING.md.
+- **Scope confirmation:** no production signing material touched, no production SFTP/HTTPS
+  connection, no production account/permission change, nothing installed, enabled or
+  published; no permanent accounts created; no website change was made; application
+  version remains 1.2.1; Step 69B.2 is NOT started (assessment/planning only — see
+  server/linux/INSTALLATION-PLAN.md §13).
+
+## Linux permission harness corrections and reconciliation exit codes (STEP 69B.1.3) — 2026-12-19
 
 Release tooling + server\linux\ tests + documentation only: application version remains
 1.2.1 (no increment), NO application source file was modified, work on development only.

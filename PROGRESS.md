@@ -1,6 +1,46 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**Owner-executed Debian test findings incorporated; protected-results infrastructure
+finalized — STEP 69B.1.4 (2026-12-19, COMPLETE).** Application version stays 1.2.1
+(no increment), NO application source modified, development branch only; NO production
+connection/account/permission change, nothing installed/enabled/published, no permanent
+accounts created, integration gate stays DISABLED, no website change, Step 69B.2 NOT
+started. The owner established an isolated Debian 13.8 LXC release-testing environment
+(hostname ABServers-Release-Test, IP 10.0.0.149, Python 3.13.5, unprivileged Proxmox
+LXC, ACL support confirmed, numeric UID/GID and ownership switching confirmed, clean
+baseline snapshot) and EXECUTED both Python suites there: contract suite as an
+unprivileged user → 76 passed / 0 failures; POSIX permission battery as root → 44
+passed / 1 failure (PP13, on a TEMPORARILY corrected local copy of the harness). All
+five harness defects the owner's run exposed are now corrected in the COMMITTED harness:
+(1) duplicate directory creation removed (the redundant os.makedirs(staging_root)/
+os.makedirs(staging) raised FileExistsError on Linux before any permission assertion ran;
+the complete production-mirroring hierarchy is still created); (2) getfacl initialized
+via shutil.which with a NOT RUN gate when unavailable (it was referenced
+uninitialized — NameError on every ACL comparison); named user AND group qualifiers are
+normalized to numeric ids via the system databases; (3) staging-root ownership corrected
+to mirror the owner-confirmed environment exactly (chroot root + results parent
+root:root 0755; BOTH staging parents UID_UPLOADER:GID_UPLOADER 0750; requests
+UID_UPLOADER:GID_READ 2750; results area UID_WRITER:GID_READ 2750; published results
+0640 UID_WRITER:GID_READ; ACLs applied after base ownership/modes); (4) the unrelated
+application's staged artifact is now a REAL file created AS the uploader (0640
+UID_UPLOADER:GID_UPLOADER) with PP8h/PP8i positive controls, and EVERY negative
+permission assertion (PP3–PP9e) now requires a specific EACCES/EPERM denial via
+access_denied() — a missing file or command error can never count as a passing denial;
+(5) systemd verification split into PP13a (static unit validation — findings concerning
+ONLY the documented missing future processor are reported BLOCKED, any other finding is
+a hard failure, tool absent → BLOCKED) and PP13b (installed-service readiness — a probe
+battery proves the evaluator fails on missing/non-executable targets; pre-installation
+absence is BLOCKED, never fabricated; post-installation absence is a hard failure).
+BLOCKED is reported status, never counted as a pass, never affects the exit code alone;
+no dummy processor was created and no executable fabricated. Section 7 assessment
+(production script contents/configuration required before Step 69B.2) is recorded as
+PLANNING ONLY in server/linux/INSTALLATION-PLAN.md §13; Step 69B.2 is NOT started.
+Verified on this Windows host: build 0 warnings/0 errors; app suite 62/0/0; Python
+contract 73/0 (PB3/PB5 SKIP on Windows); release-automation harness 180/180 PASS;
+POSIX battery NOT RUN on Windows (exit 2 by design). IMPORTANT: the corrected COMMITTED
+harness has not yet been run on Linux — a fresh owner-executed run is required to
+confirm these corrections (commands in server/linux/LINUX-TESTING.md).
 **Linux permission harness corrections and reconciliation exit-code propagation —
 STEP 69B.1.3 (2026-12-19, COMPLETE).** Release tooling + server\linux\ tests +
 documentation only: application version stays 1.2.1 (no increment), NO application source
@@ -743,6 +783,23 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
   manual single-file build crashes at startup)
 
 ## Next action
+**Owner-executed Debian findings incorporated; protected-results infrastructure finalized —
+STEP 69B.1.4 (2026-12-19) is COMPLETE:** all five harness defects exposed by the owner's
+Debian 13.8 LXC run (contract 76/0; battery 44/1 on a temporarily corrected local copy)
+are corrected in the committed harness — duplicate makedirs removed, getfacl initialized
++ NOT RUN gate, staging-root ownership mirrored to the owner-confirmed environment, the
+unrelated-application artifact is a real 0640 file with PP8h/PP8i positive controls and
+every negative assertion now requires a specific EACCES/EPERM denial, and systemd
+verification is split into PP13a (static validation, processor-only findings → BLOCKED)
+and PP13b (installed-service readiness, probe-proven evaluator, pre-installation absence
+→ BLOCKED, never fabricated). Step 69B.2 preparation recorded as PLANNING ONLY in
+server/linux/INSTALLATION-PLAN.md §13. Harness 180/180 PASS; app suite 62/0/0; build
+0/0; Python contract 73/0 (PB3/PB5 SKIP on Windows); POSIX battery NOT RUN on this
+Windows host. Pending version remains 1.2.1; production remains 1.2.0; nothing prepared,
+signed, staged, validated, deployed, tagged, merged or published. Next human action when
+ready: a FRESH owner-executed Linux run of the committed harness (the owner's 44/1 result
+was produced on a temporarily corrected local copy); then, if approved, Step 69B.2 must be
+explicitly authorized before it begins (it is NOT started here).
 **Linux test portability, final recovery corrections and website automation roadmap —
 STEP 69B.1.2 (2026-12-18) is COMPLETE:** publication permission failures normalized
 fail-closed in the server result store (PB1–PB5); the POSIX battery reworked for

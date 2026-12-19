@@ -83,6 +83,25 @@ the private key is held outside the repository and outside the web server.
   as a dependency with its interface contract (INSTALLATION-PLAN.md §12 — not
   implemented, deliberately not fabricated). Harness 166 → 174 tests (JR11–JR15,
   MG9, SR19–SR20). No production connection; nothing installed or enabled.
+- **Release automation — STEPS 69B.1.2 / 69B.1.3 / 69B.1.4 (DONE 2026-12-18/19)** —
+  Linux test portability + final recovery corrections + website roadmap (69B.1.2:
+  fail-closed publication failures in the server result store, PB1–PB5; POSIX battery
+  reworked for production portability via POSIX ACLs/setpriv; durable never-deleted
+  per-requestId correlation records SR21–SR22; interrupted-staging crash-window
+  recovery WF21–WF22; harness 174 → 178). Harness corrections + reconciliation
+  exit-code propagation (69B.1.3: ABDA_LIB_DIR trusted-module fixture PP0g; setpriv
+  group policy; numeric getfacl normalization; default-ACL inheritance proofs
+  PP7f–PP7h; preservation loop PP14; JR16–JR17; harness 178 → 180; new
+  server\linux\LINUX-TESTING.md). Owner-executed Debian 13.8 LXC findings
+  incorporated (69B.1.4: owner run recorded — contract 76/0, battery 44/1 on a
+  temporarily corrected local copy; committed harness corrections — duplicate
+  makedirs removed, getfacl initialized + NOT RUN gate, staging-root ownership
+  mirrored, real unrelated-application artifact with PP8h/PP8i positive controls and
+  EACCES-only negative assertions, PP13 split into PP13a static validation / PP13b
+  installed-service readiness with BLOCKED semantics; Step 69B.2 preparation
+  assessment recorded as PLANNING ONLY in INSTALLATION-PLAN.md §13). Harness stays
+  180 tests. No production connection; nothing installed, enabled or published;
+  application version remains 1.2.1.
 - **Release automation — STEP 69B.2+ (PROPOSED roadmap, not started)** — recorded
   2026-12-18 as design only; each phase requires a new explicit user authorization
   before it starts. Production website facts (owner assessment 2026-12-18): the

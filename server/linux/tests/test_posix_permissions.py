@@ -112,8 +112,54 @@ Harness corrections applied in Step 69B.1.3 (sections 1-3):
     file carries a group-readable ACL entry), PP14 (restrictive production
     directory permissions preserved after the whole battery).
 
+Harness corrections applied in Step 69B.1.4 (owner-executed Debian 13 run,
+2026-12-19: contract suite 76 PASS / 0 FAIL; POSIX battery 44 PASS / 1 FAIL
+on a TEMPORARILY corrected local copy - the corrected COMMITTED harness has
+not yet been run on Linux; a fresh owner-executed run is required):
+  * DUPLICATE DIRECTORY CREATION (section 1): os.makedirs(requests_dir) already
+    creates the staging parents recursively; the subsequent redundant
+    os.makedirs(staging_root)/os.makedirs(staging) calls raised FileExistsError
+    on Linux BEFORE any permission assertion ran. The redundant calls are
+    removed; the complete production-mirroring hierarchy is still created.
+  * GETFACL INITIALIZATION (section 2): getfacl_numeric referenced an
+    uninitialized getfacl name. The harness now initializes it with
+    shutil.which("getfacl") and reports NOT RUN (exit 2) when it is unavailable,
+    alongside the existing setfacl/setpriv gates. Where the environment maps no
+    name for a numeric id, getfacl's own numeric output is used directly; named
+    output is normalized back to numeric ids via the system databases.
+  * STAGING ROOT OWNERSHIP (section 3): the fixture previously applied
+    root:root 0755 to staging_root, which does not mirror production (and made
+    the unrelated-account traversal test pass for the wrong reason). The
+    fixture now reproduces the owner-confirmed environment exactly: chroot root
+    and results parent root:root 0755; BOTH staging parents
+    UID_UPLOADER:GID_UPLOADER 0750; requests/ UID_UPLOADER:GID_READ 2750;
+    results area UID_WRITER:GID_READ 2750; published result files
+    UID_WRITER:GID_READ 0640. The documented ACLs are applied after the base
+    ownership/permissions.
+  * UNRELATED APPLICATION ARTIFACT (section 4): other_artifact was referenced
+    by negative tests but never created - a missing file made every "denied"
+    result meaningless (it would pass for the wrong reason). The fixture now
+    creates the real artifact AS the uploader with the production shape
+    0640 UID_UPLOADER:GID_UPLOADER (PP8h/PP8i verify existence, shape and the
+    uploader's own read access as a positive control), and EVERY negative
+    permission assertion now requires a specific PERMISSION denial
+    (EACCES/EPERM) via access_denied() - a missing file, a command error or an
+    unrelated execution failure can never count as a passing denial.
+  * SYSTEMD VERIFICATION PP13 (section 5): split into PP13a (static unit
+    validation with systemd-analyze, when available) and PP13b (installed-
+    service readiness: every ExecStart executable exists and is executable).
+    The documented future processor dependency
+    (/opt/abservers/scripts/ab-disk-results-process.py, INSTALLATION-PLAN.md
+    §12 - deliberately NOT implemented) is reported accurately as BLOCKED
+    pre-installation: BLOCKED is never counted as a passing check, unrelated
+    systemd verification errors remain hard failures, and readiness becomes a
+    hard requirement at installation approval. No dummy processor is created
+    and no executable is fabricated to force a result.
+
 Exit codes: 0 = all executed tests passed; 1 = failure; 2 = environment
-insufficient (recorded as NOT RUN, never as a pass).
+insufficient (recorded as NOT RUN, never as a pass). BLOCKED lines are a
+reported status for documented future dependencies / unavailable tools; they
+are never counted as passes and never affect the exit code on their own.
 """
 
 import os
@@ -203,6 +249,16 @@ def main():
         print("Install it with:  apt-get install acl")
         print("A missing ACL tool must never count as a passing permission test.")
         return EXIT_NOT_RUN
+    # Step 69B.1.4 section 2: getfacl_numeric previously referenced an
+    # UNINITIALIZED getfacl name (NameError on every ACL comparison). It is now
+    # initialized here exactly like setfacl/setpriv, and its absence is a NOT
+    # RUN gate - never a false pass.
+    getfacl = shutil.which("getfacl")
+    if not getfacl:
+        print("NOT RUN: getfacl is required for the numeric ACL comparisons; it is unavailable.")
+        print("Install it with:  apt-get install acl")
+        print("A missing ACL tool must never count as a passing permission test.")
+        return EXIT_NOT_RUN
 
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     import ab_server_contract as contract
@@ -210,6 +266,7 @@ def main():
 
     failures = []
     checks = 0
+    blocked = []  # documented future dependencies / unavailable tools (never passes)
 
     def check(name, condition, detail=""):
         nonlocal checks
@@ -281,13 +338,32 @@ def main():
             qual, ident, perms = parts
             if ident and not ident.isdigit():
                 try:
-                    import grp as _grp
                     if qual == "group":
+                        import grp as _grp
                         ident = str(_grp.getgrnam(ident).gr_gid)
+                    elif qual.startswith("user"):
+                        # Step 69B.1.4: named user qualifiers are normalized to
+                        # their numeric uid as well, so EVERY id field is numeric.
+                        import pwd as _pwd
+                        ident = str(_pwd.getpwnam(ident).pw_uid)
                 except (KeyError, ImportError, OverflowError, OSError):
                     pass  # keep the name; numeric comparison degrades gracefully
             entries.append((qual.strip(), ident.strip(), perms.strip()))
         return r.returncode, entries
+
+    def access_denied(r):
+        """Step 69B.1.4 section 4: a NEGATIVE permission assertion is accepted
+        only when the switched process failed with a genuine PERMISSION denial
+        (EACCES 'Permission denied' / EPERM 'Operation not permitted'). A
+        missing file, a command error, a non-zero exit for any other reason, or
+        an unrelated execution failure is NEVER a passing denial - otherwise a
+        broken fixture would masquerade as a proven permission boundary."""
+        if r.returncode == 0:
+            return False
+        err = (r.stderr or "").lower()
+        return ("permission denied" in err or "errno 13" in err
+                or "operation not permitted" in err or "errno 1]" in err
+                or "errno 1:" in err)
 
     # Sandbox layout mirroring the documented production model
     # (INSTALLATION-PLAN.md + the module docstring above): the chroot root,
@@ -305,10 +381,13 @@ def main():
     rejected_dir = os.path.join(results_da, "rejected")
     helper_path = os.path.join(tmp, "helper.py")
     try:
+        # Step 69B.1.4 section 1: os.makedirs(requests_dir) ALREADY creates the
+        # staging parents recursively; the previously present redundant
+        # os.makedirs(staging_root)/os.makedirs(staging) calls raised
+        # FileExistsError on Linux before any permission assertion ran. The
+        # complete production-mirroring hierarchy is still created below.
         os.makedirs(requests_dir)
         os.makedirs(other_app)
-        os.makedirs(staging_root)
-        os.makedirs(staging)
         os.makedirs(results_da)
         os.makedirs(rejected_dir)
         with open(helper_path, "w", encoding="utf-8") as fh:
@@ -333,16 +412,21 @@ def main():
             shutil.copyfile(os.path.join(repo_linux, mod_name), dst)
             os.chmod(dst, 0o644)
 
-        # Ownership/modes: the chroot root and results parent are root:root
-        # 0755 (traversable, not writable by anyone else); BOTH staging parents
-        # are abdeploy:abdeploy 0750 EXACTLY as in production (never loosened);
-        # the request area is setgid 2750 abdeploy:abrelease-read; the results
-        # area is setgid 2750 abresults:abrelease-read.
-        subprocess.run(["chown", "root:root", chroot, results, staging_root], check=True)
-        subprocess.run(["chmod", "0755", chroot, results, staging_root], check=True)
-        subprocess.run(["chown", "%d:%d" % (UID_UPLOADER, GID_UPLOADER), staging],
-                       check=True)
-        subprocess.run(["chmod", "0750", staging], check=True)
+        # Ownership/modes (Step 69B.1.4 section 3 - the fixture now reproduces
+        # the owner-confirmed environment EXACTLY): the chroot root and results
+        # parent are root:root 0755 (traversable, not writable by anyone else);
+        # BOTH staging parents are UID_UPLOADER:GID_UPLOADER 0750 (production:
+        # abdeploy:abdeploy - the previous fixture wrongly applied root:root
+        # 0755 to staging_root, which also let the unrelated account traverse
+        # it, so PP9d could only pass for the wrong reason); the request area is
+        # setgid 2750 UID_UPLOADER:GID_READ (abdeploy:abrelease-read); the
+        # results area is setgid 2750 UID_WRITER:GID_READ (abresults:abrelease-
+        # read). The documented ACLs are applied AFTER base ownership/modes.
+        subprocess.run(["chown", "root:root", chroot, results], check=True)
+        subprocess.run(["chmod", "0755", chroot, results], check=True)
+        subprocess.run(["chown", "%d:%d" % (UID_UPLOADER, GID_UPLOADER),
+                        staging_root, staging], check=True)
+        subprocess.run(["chmod", "0750", staging_root, staging], check=True)
         subprocess.run(["chown", "%d:%d" % (UID_UPLOADER, GID_UPLOADER), other_app],
                        check=True)
         subprocess.run(["chmod", "0750", other_app], check=True)
@@ -359,6 +443,31 @@ def main():
         set_acl(staging_root, ["g:%d:--x" % GID_READ])
         set_acl(staging, ["g:%d:--x" % GID_READ])
         set_acl(requests_dir, ["g::r--"], default=True)
+
+        # Step 69B.1.4 section 4: the unrelated application's staged artifact is
+        # a REAL file, created AS the uploader with the production shape
+        # 0640 UID_UPLOADER:GID_UPLOADER. The previous fixture referenced
+        # other_artifact in PP8e/PP9e without ever creating it - a missing file
+        # makes every "denied" result meaningless (it passes for the wrong
+        # reason). Existence, shape and the uploader's OWN read access are now
+        # verified before any unauthorized-access test references the file, and
+        # every negative assertion below uses access_denied() so only a genuine
+        # EACCES/EPERM counts.
+        r = run_as(UID_UPLOADER, GID_UPLOADER, [GID_READ],
+                   [sys.executable, helper_path, "create-file",
+                    other_artifact], umask="027")
+        check("PP8h the unrelated application's staged artifact exists with the "
+              "production 0640 uploader:uploader shape",
+              r.returncode == 0 and os.path.isfile(other_artifact)
+              and (os.stat(other_artifact).st_mode & 0o777) == 0o640
+              and os.stat(other_artifact).st_uid == UID_UPLOADER
+              and os.stat(other_artifact).st_gid == GID_UPLOADER, r.stderr)
+        check("PP8i the uploader can read its own application's staged artifact "
+              "(positive control: the negative tests below are denials of an "
+              "EXISTING file, never of a missing one)",
+              run_as(UID_UPLOADER, GID_UPLOADER, [GID_READ],
+                     [sys.executable, helper_path, "read-file",
+                      other_artifact]).returncode == 0)
 
         # ---- Harness integrity: verify the identity switch ITSELF succeeded
         # before ANY negative permission test is accepted.
@@ -472,23 +581,27 @@ def main():
 
         # PP3-PP6: the uploader CANNOT create / replace / rename / delete in the
         # protected area (write access to the directory belongs to the writer).
+        # Step 69B.1.4 section 4: each negative assertion is accepted ONLY via
+        # access_denied() - a genuine EACCES/EPERM - never a bare non-zero exit.
         check("PP3 uploader cannot create in the protected results area",
-              run_as(UID_UPLOADER, GID_UPLOADER, [GID_READ],
-                     [sys.executable, helper_path, "create-file",
-                      os.path.join(results_da, "forged.json")]).returncode != 0)
+              access_denied(run_as(UID_UPLOADER, GID_UPLOADER, [GID_READ],
+                                   [sys.executable, helper_path, "create-file",
+                                    os.path.join(results_da, "forged.json")])))
         check("PP4 uploader cannot modify/replace a protected result",
-              run_as(UID_UPLOADER, GID_UPLOADER, [GID_READ],
-                     ["sh", "-c", "echo forged > %s" % result_path]).returncode != 0)
+              access_denied(run_as(UID_UPLOADER, GID_UPLOADER, [GID_READ],
+                                   ["sh", "-c", "echo forged > %s" % result_path])))
         check("PP5 uploader cannot rename within the protected results area",
-              run_as(UID_UPLOADER, GID_UPLOADER, [GID_READ],
-                     ["mv", result_path, os.path.join(results_da, "x.json")]).returncode != 0)
+              access_denied(run_as(UID_UPLOADER, GID_UPLOADER, [GID_READ],
+                                   ["mv", result_path,
+                                    os.path.join(results_da, "x.json")])))
         check("PP6 uploader cannot delete the protected results area or its files",
-              run_as(UID_UPLOADER, GID_UPLOADER, [GID_READ],
-                     ["rm", "-rf", results_da]).returncode != 0
+              access_denied(run_as(UID_UPLOADER, GID_UPLOADER, [GID_READ],
+                                   ["rm", "-rf", results_da]))
               and os.path.isfile(result_path))
         check("PP6b uploader cannot remove the root-owned results parent",
-              run_as(UID_UPLOADER, GID_UPLOADER, [GID_READ],
-                     ["rmdir", results]).returncode != 0 and os.path.isdir(results))
+              access_denied(run_as(UID_UPLOADER, GID_UPLOADER, [GID_READ],
+                                   ["rmdir", results]))
+              and os.path.isdir(results))
 
         # PP7: newly uploaded requests inherit USABLE permissions through the
         # COMPLETE production hierarchy (staging/ -> staging/disk-analyzer/ ->
@@ -519,9 +632,9 @@ def main():
                      ["ls", requests_dir]).returncode == 0)
         check("PP7e the results writer CANNOT create files in the request area "
               "(group is r-x, never w)",
-              run_as(UID_WRITER, GID_WRITER, [GID_READ],
-                     [sys.executable, helper_path, "create-file",
-                      os.path.join(requests_dir, "forged.json")]).returncode != 0)
+              access_denied(run_as(UID_WRITER, GID_WRITER, [GID_READ],
+                                   [sys.executable, helper_path, "create-file",
+                                    os.path.join(requests_dir, "forged.json")])))
 
         # PP7f/PP7g/PP7h: DEFAULT-ACL INHERITANCE (Step 69B.1.3 section 3).
         # The default group ACL on requests/ is the umask-proof defence in
@@ -556,26 +669,26 @@ def main():
         # ACL entry), and cannot traverse into an unrelated application's
         # staging area at all.
         check("PP8 results writer cannot modify the staging/disk-analyzer area",
-              run_as(UID_WRITER, GID_WRITER, [GID_READ],
-                     [sys.executable, helper_path, "create-file",
-                      os.path.join(staging, "forged")]).returncode != 0)
+              access_denied(run_as(UID_WRITER, GID_WRITER, [GID_READ],
+                                   [sys.executable, helper_path, "create-file",
+                                    os.path.join(staging, "forged")])))
         check("PP8b results writer cannot modify the staging root",
-              run_as(UID_WRITER, GID_WRITER, [GID_READ],
-                     [sys.executable, helper_path, "create-file",
-                      os.path.join(staging_root, "forged")]).returncode != 0)
+              access_denied(run_as(UID_WRITER, GID_WRITER, [GID_READ],
+                                   [sys.executable, helper_path, "create-file",
+                                    os.path.join(staging_root, "forged")])))
         check("PP8c results writer cannot LIST staging/ (traverse-only ACL: no read bit)",
-              run_as(UID_WRITER, GID_WRITER, [GID_READ],
-                     ["ls", staging_root]).returncode != 0)
+              access_denied(run_as(UID_WRITER, GID_WRITER, [GID_READ],
+                                   ["ls", staging_root])))
         check("PP8d results writer cannot LIST staging/disk-analyzer/ (traverse-only ACL)",
-              run_as(UID_WRITER, GID_WRITER, [GID_READ],
-                     ["ls", staging]).returncode != 0)
+              access_denied(run_as(UID_WRITER, GID_WRITER, [GID_READ],
+                                   ["ls", staging])))
         check("PP8e results writer cannot read an unrelated application's staged artifact",
-              run_as(UID_WRITER, GID_WRITER, [GID_READ],
-                     [sys.executable, helper_path, "read-file",
-                      other_artifact]).returncode != 0)
+              access_denied(run_as(UID_WRITER, GID_WRITER, [GID_READ],
+                                   [sys.executable, helper_path, "read-file",
+                                    other_artifact])))
         check("PP8f results writer cannot list an unrelated application's staging area",
-              run_as(UID_WRITER, GID_WRITER, [GID_READ],
-                     ["ls", other_app]).returncode != 0)
+              access_denied(run_as(UID_WRITER, GID_WRITER, [GID_READ],
+                                   ["ls", other_app])))
 
         # PP8g: staged artifacts inside the disk-analyzer staging area keep the
         # production 0640 abdeploy:abdeploy shape and stay UNREADABLE by the
@@ -590,31 +703,31 @@ def main():
               and (os.stat(staged_artifact).st_mode & 0o777) == 0o640
               and os.stat(staged_artifact).st_uid == UID_UPLOADER
               and os.stat(staged_artifact).st_gid == GID_UPLOADER
-              and run_as(UID_WRITER, GID_WRITER, [GID_READ],
-                        [sys.executable, helper_path, "read-file",
-                         staged_artifact]).returncode != 0)
+              and access_denied(run_as(UID_WRITER, GID_WRITER, [GID_READ],
+                                       [sys.executable, helper_path, "read-file",
+                                        staged_artifact])))
 
         # PP9: an unrelated unprivileged account has NO access to protected
         # results, the request area, either staging parent or the unrelated
         # application's staging area.
         check("PP9a unrelated account cannot read a protected result",
-              run_as(UID_UNRELATED, GID_UNRELATED, None,
-                     [sys.executable, helper_path, "read-file",
-                      result_path]).returncode != 0)
+              access_denied(run_as(UID_UNRELATED, GID_UNRELATED, None,
+                                   [sys.executable, helper_path, "read-file",
+                                    result_path])))
         check("PP9b unrelated account cannot read the uploaded request",
-              run_as(UID_UNRELATED, GID_UNRELATED, None,
-                     [sys.executable, helper_path, "read-file",
-                      uploaded_request]).returncode != 0)
+              access_denied(run_as(UID_UNRELATED, GID_UNRELATED, None,
+                                   [sys.executable, helper_path, "read-file",
+                                    uploaded_request])))
         check("PP9c unrelated account cannot list the staging uploader area",
-              run_as(UID_UNRELATED, GID_UNRELATED, None,
-                     ["ls", staging]).returncode != 0)
+              access_denied(run_as(UID_UNRELATED, GID_UNRELATED, None,
+                                   ["ls", staging])))
         check("PP9d unrelated account cannot traverse the staging root",
-              run_as(UID_UNRELATED, GID_UNRELATED, None,
-                     ["ls", staging_root]).returncode != 0)
+              access_denied(run_as(UID_UNRELATED, GID_UNRELATED, None,
+                                   ["ls", staging_root])))
         check("PP9e unrelated account cannot read the unrelated application's artifact",
-              run_as(UID_UNRELATED, GID_UNRELATED, None,
-                     [sys.executable, helper_path, "read-file",
-                      other_artifact]).returncode != 0)
+              access_denied(run_as(UID_UNRELATED, GID_UNRELATED, None,
+                                   [sys.executable, helper_path, "read-file",
+                                    other_artifact])))
 
         # PP10: lifecycle transitions performed by the writer preserve the
         # approved permissions on every generated file state, and the uploader
@@ -654,16 +767,105 @@ def main():
         check("PP12 symlink in untrusted area is never trusted",
               verdict["verdict"] != contract.STATE_PASS)
 
-        # PP13: systemd template shape sanity (parse with systemd-analyze if present).
+        # ---- PP13 (Step 69B.1.4 section 5): SPLIT into distinct checks.
+        # PP13a = static unit validation of the template itself; PP13b =
+        # installed-service readiness. Permission testing (PP0-PP12/PP14) is
+        # already a separate concern. Pre-installation the documented future
+        # processor /opt/abservers/scripts/ab-disk-results-process.py does not
+        # exist; its absence is reported accurately as BLOCKED - never
+        # suppressed, never counted as a passing check, and never worked around
+        # with a dummy processor or a fabricated executable.
         template = os.path.join(os.path.dirname(os.path.dirname(
             os.path.abspath(__file__))), "systemd",
             "ab-disk-results-writer.service")
-        if shutil.which("systemd-analyze") and os.path.isfile(template):
-            r = subprocess.run(["systemd-analyze", "verify", template],
+        processor_path = "/opt/abservers/scripts/ab-disk-results-process.py"
+        systemd_analyze = shutil.which("systemd-analyze")
+        if systemd_analyze and os.path.isfile(template):
+            # PP13a: STATIC UNIT VALIDATION. Findings that concern ONLY the
+            # documented missing future processor are reported as BLOCKED (the
+            # dependency is absent by design before installation); ANY other
+            # finding is a hard failure - unrelated verification errors are
+            # never suppressed.
+            r = subprocess.run([systemd_analyze, "verify", template],
                                capture_output=True, text=True)
-            check("PP13 results-writer template verifies", r.returncode == 0, r.stderr)
+            findings = [ln.strip()
+                        for ln in (r.stdout or "").splitlines()
+                        if ln.strip()]
+            findings += [ln.strip()
+                         for ln in (r.stderr or "").splitlines()
+                         if ln.strip() and ln.strip() not in findings]
+            if r.returncode == 0:
+                check("PP13a results-writer service template validates cleanly "
+                      "(systemd-analyze verify)", True)
+            else:
+                foreign = [ln for ln in findings if processor_path not in ln]
+                if not foreign:
+                    blocked.append(
+                        "PP13a static unit validation: systemd-analyze verify failed "
+                        "with findings concerning ONLY the documented missing future "
+                        "processor %s - expected pre-installation, reported accurately "
+                        "as BLOCKED, never as a pass (%s)"
+                        % (processor_path, "; ".join(findings) or "no findings"))
+                    print("BLOCKED PP13a: only the documented missing future processor "
+                          "%s was reported by systemd-analyze verify (expected before "
+                          "installation)." % processor_path)
+                else:
+                    check("PP13a results-writer service template validates cleanly "
+                          "(systemd-analyze verify)", False, "; ".join(findings))
         else:
-            print("SKIP PP13: systemd-analyze unavailable or template not found")
+            blocked.append(
+                "PP13a static unit validation is NOT RUN: systemd-analyze is "
+                "unavailable or the template is missing - a missing tool must never "
+                "count as a passing validation.")
+            print("BLOCKED PP13a: systemd-analyze unavailable or template not found; "
+                  "static unit validation NOT RUN.")
+
+        # PP13b: INSTALLED-SERVICE READINESS. Readiness means the service's
+        # ExecStart executable EXISTS and is EXECUTABLE. The evaluator is proven
+        # with probes first (missing path -> not ready, a real executable ->
+        # ready, a non-executable file -> not ready), so the evaluator itself can
+        # never pass a missing or non-executable processor. Pre-installation the
+        # unit is not installed and the processor is absent BY DESIGN
+        # (INSTALLATION-PLAN.md section 12) -> BLOCKED, never a pass. Once the
+        # unit IS installed, an absent or non-executable ExecStart target is a
+        # hard failure. FULL systemd verification remains a mandatory requirement
+        # before installation approval.
+        def readiness_ok(path):
+            return os.path.isfile(path) and os.access(path, os.X_OK)
+
+        probe_missing = os.path.join(tmp, "no-such-processor.py")
+        probe_nonexec = os.path.join(tmp, "nonexec-processor.py")
+        with open(probe_nonexec, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(probe_nonexec, 0o644)
+        check("PP13b readiness evaluator distinguishes missing / executable / "
+              "non-executable correctly (probe battery)",
+              readiness_ok(probe_missing) is False
+              and readiness_ok(sys.executable) is True
+              and readiness_ok(probe_nonexec) is False)
+
+        unit_installed = False
+        systemctl = shutil.which("systemctl")
+        if systemctl:
+            r = subprocess.run([systemctl, "cat",
+                                "ab-disk-results-writer.service"],
+                               capture_output=True, text=True)
+            unit_installed = r.returncode == 0
+        if unit_installed:
+            check("PP13b installed-service readiness: the required ExecStart "
+                  "executable exists and is executable",
+                  readiness_ok(processor_path), processor_path)
+        else:
+            blocked.append(
+                "PP13b installed-service readiness is BLOCKED pre-installation: the "
+                "ab-disk-results-writer.service unit is not installed and its "
+                "ExecStart target %s is absent BY DESIGN (INSTALLATION-PLAN.md "
+                "section 12 documents the future processor). It is never fabricated "
+                "to force a result; full systemd verification is a mandatory "
+                "requirement before installation approval." % processor_path)
+            print("BLOCKED PP13b: ab-disk-results-writer.service is not installed and "
+                  "the documented future processor %s is absent by design (never "
+                  "fabricated)." % processor_path)
 
         # PP14: RESTRICTIVE PERMISSION PRESERVATION after the whole battery
         # (Step 69B.1.3 section 3): no check above loosened a production-shape
@@ -699,6 +901,11 @@ def main():
         print("posix permission failures: %d" % len(failures))
         for f in failures:
             print("  FAIL: %s" % f)
+        if blocked:
+            print("blocked (documented future dependencies / unavailable tools; "
+                  "NEVER counted as passing): %d" % len(blocked))
+            for b in blocked:
+                print("  BLOCKED: %s" % b)
         return 1 if failures else 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

@@ -385,6 +385,97 @@ their contents are deliberately NOT invented in this repository (M-3):
 
 ---
 
+## 13. Step 69B.2 preparation assessment (PLANNING ONLY — recorded 2026-12-19,
+## STEP 69B.1.4; Step 69B.2 is NOT started and requires its own explicit authorization)
+
+The owner's isolated Debian 13.8 LXC test environment (ABServers-Release-Test,
+10.0.0.149, Python 3.13.5, clean baseline snapshot) has executed the contract
+suite (76/0) and the POSIX battery (44/1 on a temporarily corrected local copy);
+the harness corrections are committed and a fresh owner-executed run of the
+COMMITTED harness is required before any production-facing phase. The concise list
+below is the production script content / configuration information a human
+operator must collect (read-only) before Step 69B.2 can begin. Nothing here is
+invented, guessed or connected to; every item is a collection requirement.
+
+### 13.1 Real protected server results processing
+
+1. The future `/opt/abservers/scripts/ab-disk-results-process.py` itself (§12) —
+   its full contents must be designed and reviewed in an explicitly authorized
+   step; it is deliberately NOT implemented here.
+2. The effective unit text and `User=`/`Group=` of the production validation and
+   rehearsal units (M-1 residual) — the results-writer templates must be verified
+   against them before installation; the signed-validation override
+   `10-signed-validation.conf` and the public trust key
+   `/opt/abservers/keys/disk-analyzer.xml` are preserved byte-identical (§7).
+3. Host UID/GID allocation policy (M-5) — confirm the proposed `abresults` UID
+   and `abrelease-read` GID are free, and confirm the staging area modes
+   (abdeploy:abdeploy 0750, artifacts 0640) stay PRESERVED (never loosened).
+4. SFTP chroot layout confirmation for the results path
+   (`/srv/sftp/abdeploy/results/disk-analyzer` reachable from the writer's
+   ProtectSystem=strict ReadWritePaths), including whether `/srv/sftp` is the
+   production chroot root or a bind.
+
+### 13.2 Authenticated portable ZIP verification
+
+5. The signed-manifest field set the server will accept for ZIP trust: the
+   OPTIONAL `zipSha256`/`zipSize` fields are PROPOSED in
+   SERVER-INTEGRATION-CONTRACT.md §3 — the owner must decide whether the Windows
+   manifest generator starts emitting them (client change = new authorization),
+   or whether ZIP trust stays client-side only.
+6. The canonical portable-ZIP download URL contract (already implemented
+   client-side in tools\Test-ProductionRelease.ps1) — confirm the production
+   URL layout matches, read-only, before any server-side ZIP handling exists.
+7. Whether the production server will EVER verify ZIP contents (new capability)
+   or only record client-computed digests (no server change) — a decision, not
+   an assumption.
+
+### 13.3 Validation result integration
+
+8. How `validate-signed-release.py` records its outcome today (M-3): outcome
+   file, journal log, exit code, or nothing — the processor must not assume.
+9. The exact request-file identity fields the server should echo into protected
+   results (requestId 32-hex, version, manifest/signature/exe/ZIP SHA-256s) —
+   already fixed in ab_server_contract.py; confirm the server side can carry
+   them without schema drift.
+
+### 13.4 Deployment rehearsal integration
+
+10. How `rehearse-disk-analyzer.py` reports rehearsal outcomes today (M-3/M-4),
+    and the effective `abservers-rehearse.service` unit text (M-1 residual) —
+    rehearsal must never be able to satisfy a validation query; the two result
+    kinds stay separate (SR19–SR20 client-side separation is the model).
+11. The DEPLOY-DRYRUN trigger preservation requirement: confirm the existing
+    trigger file content/semantics are unchanged after installation (§10 legacy
+    test).
+
+### 13.5 Interruption recovery
+
+12. Confirmation that the client-side durable journal + per-requestId correlation
+    records (STEP 69B.1/69B.1.2, tests JR1–JR17/WF21–WF22) are sufficient for
+    the owner's recovery expectations, and whether the server needs its own
+    durable record (PROPOSED; not designed here).
+13. The owner's rollback expectations for the protected area (retention window,
+    `retain_results` policy) — embedded timestamps only, never mtimes.
+
+### 13.6 Preservation of the existing signed update contract
+
+14. Nothing in 69B.2 may change the RSA-3072/PSS-SHA256 verification order
+    (signature verified BEFORE any field is trusted), the embedded public trust
+    key, or the HTTPS-only abservers.com origin. The collection list above must
+    be reviewed against CLAUDE.md scope rules and UPDATE-SYSTEM.md at 69B.2
+    authorization time.
+15. The 1.1.0→1.2.0 manual first-install constraint stays documented wherever
+    update behaviour is described (DEPLOYMENT.md §4); 69B.2 must not imply
+    otherwise.
+
+Standing rules for 69B.2 (from ROADMAP.md / CLAUDE.md): screenshots never
+fabricated; local preview before publication; unrelated website content
+protected; no unrestricted production website access for Claude; production
+publication always requires explicit human authorization; previous-version
+downloads preserved.
+
+---
+
 *This file is planning material checked into the repository for review. It does
 not execute anything, does not connect to the production server, and does not
 modify production services.*
