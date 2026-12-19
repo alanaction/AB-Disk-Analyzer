@@ -13,6 +13,24 @@ production 1.2.0). Server: Debian 13, Python 3.13.5. Production SFTP chroot
 systemd PathChanged pairs: `abservers-validate.service/.path`,
 `abservers-rehearse.service/.path`.
 
+**Confirmed production facts (owner read-only assessment, 2026-12-18; resolves
+M-1 for the validation service — see §8):** the effective validation service is
+`abservers-validate.service` with
+`ExecStart=/usr/bin/python3 -I -B /opt/abservers/scripts/validate-signed-release.py`,
+delivered by the drop-in override
+`/etc/systemd/system/abservers-validate.service.d/10-signed-validation.conf`
+(the override clears `ExecStart=` and restates the signed-validation command);
+effective identity `User=abdeploy` / `Group=abdeploy`; `ProtectSystem=strict`
+with `ReadWritePaths` and `ReadOnlyPaths` currently EMPTY. The trusted public
+verification key is `/opt/abservers/keys/disk-analyzer.xml` (root:root, 0644);
+the trusted script directory `/opt/abservers/scripts/` is root:root, 0755. Both
+existing PathChanged watchers are ACTIVE. Filesystem capacity at assessment
+time: 25 GB total, 24 GB available, with the staging, website and deployment
+backup directories all on the SAME filesystem. The assessment was read-only and
+modified nothing. No installation step in this plan may alter the
+signed-validation override, the public-key trust configuration or the existing
+units (preservation requirements: §7, §8, §9).
+
 ---
 
 ## 1. Why staging-owned status files are insufficient
@@ -30,7 +48,7 @@ a separate restricted identity.
 |---|---|---|
 | `abdeploy` (UID 1001) | EXISTS | SFTP upload account. Writes staging ONLY. Gets read-only (others-bits) access to the protected results area. No write rights anywhere in the protected area. No sudo. No shell hardening change. |
 | `webadmin` (UID 1000) | EXISTS | Website identity. **Gains nothing new.** Publication remains an explicit human action. |
-| `abresults` (UID proposed 1002) | **TO CREATE** | Restricted server-side identity that owns the protected results area and runs the results-writer unit. System account: no login shell (`/usr/sbin/nologin`), no home directory requirements, no sudo, no SSH key. |
+| `abresults` (UID proposed 1002) | **TO CREATE** | Restricted server-side identity that owns the protected results area and runs the results-writer unit. System account: no login shell (`/usr/sbin/nologin`), no home directory requirements, no sudo, no SSH key. **Narrowly scoped access (requirement):** its ONLY staging access is traverse + read of `staging/disk-analyzer/requests/`; it has NO write access anywhere under staging, and its only WRITE location is the protected results area. |
 | root | EXISTS | Owns the chroot root and all `/opt/abservers/scripts/` content. Only root can create the new account and directories below. |
 
 Neither `abdeploy` nor `abresults` gets publication rights. Publication of
@@ -56,6 +74,26 @@ root-owned `results/` parent (0755 = traverse + read for others). Because the
 parent directory itself is root-owned and mode 0755, `abdeploy` cannot `rm -rf`
 or `mkdir` anything inside `results/` — directory write permission comes from
 ownership, and `abdeploy` does not own it.
+
+Restricted-identity scoping (confirmed requirement, 2026-12-18): `abresults`
+may traverse `/srv/sftp/abdeploy` and read ONLY the request directory
+(`staging/disk-analyzer/requests/`); it never writes under staging. Its only
+writable location is the protected results area. The results-writer unit runs
+with `ProtectSystem=strict` — confirmed as the shape the existing production
+validation unit already uses — which makes the whole hierarchy read-only for the
+service, so the unit template explicitly defines its single required writable
+path: `ReadWritePaths=/srv/sftp/abdeploy/results/disk-analyzer` (§5). The
+confirmed production validation unit runs `ProtectSystem=strict` with EMPTY
+`ReadWritePaths`/`ReadOnlyPaths`, consistent with a read-only validation role;
+this plan does not change it.
+
+**Capacity (confirmed 2026-12-18):** 25 GB total / 24 GB available, with
+staging, website and deployment backups all sharing the SAME filesystem. Every
+new path in this plan lives on that filesystem. The design keeps the protected
+area bounded (one small JSON result per request; retention by embedded
+timestamps in `ab_result_store.py`; `rejected/` quarantine is bounded the same
+way). No separate volume is assumed or required. Free space must be re-checked
+immediately before the future installation (§9 step 1).
 
 **No sudo is granted to any account.** The root-owned chroot is preserved. No
 SSH host-key verification is weakened anywhere in this plan. There is no public
@@ -91,6 +129,17 @@ Existing production units are **not modified by this step**. A later migration
 (replacement or drop-in `Restart=`/hardening additions) requires its own
 authorization, backup and checksum verification (see §7 order of operations).
 
+Confirmed 2026-12-18 (owner read-only assessment): the effective validation
+unit `abservers-validate.service` runs as `User=abdeploy`/`Group=abdeploy`
+with `ProtectSystem=strict` and EMPTY `ReadWritePaths`/`ReadOnlyPaths`; its
+`ExecStart` is delivered by the drop-in override
+`/etc/systemd/system/abservers-validate.service.d/10-signed-validation.conf`,
+which must be preserved exactly (§7). The results-writer template above already
+defines its writable paths explicitly for the same `ProtectSystem=strict`
+reason: strict mode makes `/srv` read-only for the service, so
+`ReadWritePaths=/srv/sftp/abdeploy/results/disk-analyzer` is the unit's ONLY
+writable location and must stay exactly that — never broadened.
+
 ## 6. Script and trigger compatibility
 
 - Legacy triggers keep working: `VALIDATE` content remains
@@ -122,45 +171,80 @@ Before any future installation step replaces or modifies a production file:
 4. Never replace: unrelated website files under `/var/www/abservers.com/`,
    existing deployment backups, SSH host keys, or any file this step did not
    explicitly plan to change.
+5. **Preservation requirements (confirmed production configuration, 2026-12-18):**
+   the signed-validation override
+   `/etc/systemd/system/abservers-validate.service.d/10-signed-validation.conf`
+   and the trusted public verification key `/opt/abservers/keys/disk-analyzer.xml`
+   (root:root, 0644) must be PRESERVED EXACTLY — never replaced, regenerated,
+   moved or re-permissioned by any future installation step. The proposed
+   migration accommodates the existing override (it leaves the validation unit
+   and its drop-in untouched); record both files' SHA-256 before installation
+   and verify they are byte-identical afterwards (§9 step 3, §10).
 
 No installer in this repository assumes ownership of unrelated website files or
 existing deployment backups.
 
 ## 8. Missing production information (flagged explicitly)
 
-The following are NOT known and must be collected by a human operator before
-installation. They are deliberately NOT invented here:
+Status after the owner's read-only production assessment of 2026-12-18. Items
+still open must be collected by a human operator before installation; they are
+deliberately NOT invented here:
 
-- **M-1**: Effective `User=`/`Group=` and full unit text of the existing
-  `abservers-validate.service` and `abservers-rehearse.service` (the validation
-  drop-in contents have not been collected). The results-writer template assumes
-  the same hardening shape; verify before copying.
-- **M-2**: Actual ownership/mode of the chroot root `/srv/sftp/abdeploy/` and
-  of `staging/disk-analyzer/` (must be confirmed root-owned/0755 for §3 to
-  hold; if `abdeploy` owns the chroot root, the protected-area guarantee weakens
-  and §3 must be redesigned, not assumed).
-- **M-3**: Contents of the trusted production scripts
+- **M-1 — RESOLVED for the validation service (2026-12-18 assessment);
+  residual open.** Confirmed: `abservers-validate.service` runs
+  `User=abdeploy`/`Group=abdeploy`; `ExecStart=/usr/bin/python3 -I -B
+  /opt/abservers/scripts/validate-signed-release.py` delivered by the drop-in
+  override `/etc/systemd/system/abservers-validate.service.d/10-signed-validation.conf`
+  (clears `ExecStart=` then restates it); `ProtectSystem=strict` with EMPTY
+  `ReadWritePaths`/`ReadOnlyPaths`; both existing PathChanged watchers ACTIVE.
+  RESIDUAL (still not collected): the effective `User=`/`Group=` and full unit
+  text of `abservers-rehearse.service`. The results-writer template mirrors the
+  confirmed validation shape plus its explicit `ReadWritePaths`; verify against
+  the rehearse unit before copying anything to it.
+- **M-2 — OPEN.** Actual ownership/mode of the chroot root
+  `/srv/sftp/abdeploy/` and of `staging/disk-analyzer/` (must be confirmed
+  root-owned/0755 for §3 to hold; if `abdeploy` owns the chroot root, the
+  protected-area guarantee weakens and §3 must be redesigned, not assumed).
+- **M-3 — PARTIALLY RESOLVED (2026-12-18).** Confirmed: the trusted script
+  directory `/opt/abservers/scripts/` is root:root, 0755; the trusted public
+  verification key `/opt/abservers/keys/disk-analyzer.xml` is root:root, 0644;
+  the effective validation entry point is `validate-signed-release.py` (via the
+  drop-in). STILL OPEN: the contents of the trusted production scripts
   (`ab-first-signature.py`, `ab-publish.py`, `install-disk-page.py`,
   `rehearse-disk-analyzer.py`, `validate-release.py`,
   `validate-signed-release.py`). Their behaviour is inventoried by description
   only; this repository does not reimplement or replace them.
-- **M-4**: Whether the existing validation script already writes any status
-  output, and where. If it does, the restricted results area must absorb it in a
-  later, authorized step — not silently in this one.
-- **M-5**: The UID/GID allocation policy on the host (proposed `abresults` =
-  1002 must be confirmed free).
+- **M-4 — OPEN (sharpened by the 2026-12-18 assessment).** Whether the
+  existing validation script already writes any status output, and where. The
+  confirmed service shape (`ProtectSystem=strict`, EMPTY `ReadWritePaths`) means
+  the validation service cannot persist writes into the chroot filesystem at
+  all — any status it produces would be transient (PrivateTmp) or delivered by
+  another mechanism. If persistent status exists, the restricted results area
+  must absorb it in a later, authorized step — not silently in this one.
+- **M-5 — OPEN.** The UID/GID allocation policy on the host (proposed
+  `abresults` = 1002 must be confirmed free).
 
 ## 9. Installation order (future, human-executed)
 
-1. Collect M-1..M-5 and record answers in this file.
+1. Collect the REMAINING missing information (M-2, M-4, M-5 and the M-3 script
+   contents; M-1 is resolved for the validation service and recorded in §8) and
+   record the answers in this file. Re-check filesystem free space (24 GB was
+   available at the 2026-12-18 assessment; staging, website and backups share
+   that one filesystem — §3 capacity note).
 2. Create account `abresults` (no shell, no sudo) with confirmed free UID.
 3. Back up every file/directory that will be touched (root-owned backup dir +
-   SHA-256 manifest, §7).
+   SHA-256 manifest, §7). Record the SHA-256 of the signed-validation override
+   `/etc/systemd/system/abservers-validate.service.d/10-signed-validation.conf`
+   and the trusted public key `/opt/abservers/keys/disk-analyzer.xml`; both are
+   PRESERVATION-ONLY files (§7 item 5) — they are never replaced, and their
+   hashes must be re-verified byte-identical after every step (§10).
 4. Create `staging/disk-analyzer/requests/` (owned by `abdeploy`, 0755).
 5. Create `results/` and `results/disk-analyzer/` (root-owned parent,
    `abresults`-owned area, 0755) and `results/disk-analyzer/rejected/`.
 6. Install the two systemd templates from §5 **after** they have been reviewed
-   against M-1; `systemctl daemon-reload`; enable the `.path` unit.
+   against the confirmed production unit shape (M-1, §8); `systemctl
+   daemon-reload`; enable the `.path` unit. The existing validation/rehearse
+   units and the signed-validation override are NOT modified.
 7. Install the results processing script (contents TBD — see M-3/M-4) under
    `/opt/abservers/scripts/`, root-owned, mode 0755, and verify SHA-256.
 8. Verify: as `abdeploy`, attempt to write inside `results/disk-analyzer/`
@@ -175,7 +259,14 @@ installation. They are deliberately NOT invented here:
   path in §3, compared against the table; any mismatch fails closed.
 - Negative tests: `abdeploy` create/replace/rename/delete attempts inside the
   protected area must all fail with EACCES/EPERM; symlink creation by `abdeploy`
-  inside staging must be rejected by the reader (fail closed).
+  inside staging must be rejected by the reader (fail closed). `abresults` write
+  attempts anywhere under `staging/` must also FAIL with EACCES/EPERM (its only
+  writable location is the protected results area — §2/§3).
+- Preservation checks: the SHA-256 of the signed-validation override
+  `/etc/systemd/system/abservers-validate.service.d/10-signed-validation.conf`
+  and of the trusted public key `/opt/abservers/keys/disk-analyzer.xml` must be
+  byte-identical before and after the installation (§7 item 5); any change is a
+  hard failure and the installation must be rolled back (§11).
 - Functional test: drop one correlated request, confirm exactly one protected
   result transitions PENDING → RUNNING → terminal; drop a malformed request,
   confirm it lands in `rejected/` and never produces a PASS.

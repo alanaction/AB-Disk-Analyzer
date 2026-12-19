@@ -46,7 +46,21 @@ temps); any later unresolved state ALWAYS refuses; a missing server result alone
 proves a request was never received; human gates preserved. Harness expanded 138 →
 166 tests (SR1–SR18 protected server status client; JR1–JR10 journal recovery) —
 results recorded in TEST-RESULTS.md. App suite and build re-verified this session
-(recorded in TEST-RESULTS.md). No production action: nothing prepared, signed, staged,
+(recorded in TEST-RESULTS.md). Owner read-only production assessment (2026-12-18)
+RESOLVED M-1 for the validation service and was incorporated into the plan
+documents: effective validation unit User=abdeploy/Group=abdeploy, ExecStart
+validate-signed-release.py delivered by the drop-in override
+10-signed-validation.conf, ProtectSystem=strict with empty ReadWritePaths,
+trusted public key /opt/abservers/keys/disk-analyzer.xml (root:root 0644),
+trusted scripts dir /opt/abservers/scripts/ (root:root 0755), both path watchers
+ACTIVE, single 25 GB filesystem (24 GB free) shared by staging/website/backups.
+INSTALLATION-PLAN.md §§2-3, 5, 7-10 updated accordingly: narrowly scoped
+abresults staging access (traverse+read of requests/ only, write only to the
+protected area), explicit ReadWritePaths for the strict-mode unit, preservation
+requirements (override + public key never replaced; SHA-256 verified before/
+after), capacity note, M-list statuses (M-1 resolved/rehearse residual, M-3
+partial, M-2/M-4/M-5 open). Production was NOT modified. No production action:
+nothing prepared, signed, staged,
 validated, deployed, tagged, merged or published; production remains 1.2.0; server-side
 infrastructure PROPOSED, not installed; integration stays DISABLED until a human
 enables it after installation.
@@ -584,9 +598,11 @@ integration gate, durable staging journal, human reconciliation and the server\l
 component set are implemented and tested on development. The production integration
 stays DISABLED: no server infrastructure is installed, nothing connected to
 abservers.com, no live trigger was created, production remains 1.2.0. Next human
-action when ready: review server\linux\INSTALLATION-PLAN.md (collect M-1..M-5), then
-execute the documented installation procedure MANUALLY on the server, and only then
-enable the gate via tools\Manage-Release.ps1 -Action enable-server-integration. Stop
+action when ready: review server\linux\INSTALLATION-PLAN.md (M-1 resolved for the
+validation service by the 2026-12-18 read-only assessment; collect the remaining
+M-2, M-4, M-5 and the M-3 script contents), then execute the documented
+installation procedure MANUALLY on the server, and only then enable the gate via
+tools\Manage-Release.ps1 -Action enable-server-integration. Stop
 after Step 69B.1 and await owner review; do not start Step 69B.2 (server-side
 installation, ZIP trust fields, website metadata) without a new explicit authorization.
 **Release-tooling hardening — STEP 69A.2 (2026-12-18) is COMPLETE:** resume identity-

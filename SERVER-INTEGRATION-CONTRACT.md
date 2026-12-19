@@ -190,6 +190,22 @@ results identity gets publication rights; parent-traversal protection is part of
 matrix (a writable parent directory would defeat child permissions, so the chroot
 root stays root-owned).
 
+Confirmed 2026-12-18 (owner read-only production assessment): the effective
+validation service runs as `User=abdeploy`/`Group=abdeploy` with
+`ProtectSystem=strict` and EMPTY `ReadWritePaths`/`ReadOnlyPaths`; its `ExecStart`
+is delivered by the drop-in override `10-signed-validation.conf`
+(`validate-signed-release.py`); both PathChanged watchers are ACTIVE; the trusted
+public key `/opt/abservers/keys/disk-analyzer.xml` is root:root 0644 and the
+trusted scripts directory is root:root 0755; staging, website and backups share one
+25 GB filesystem (24 GB available). Because `ProtectSystem=strict` makes the
+hierarchy read-only for the service, the results-writer unit template defines its
+writable paths explicitly (`ReadWritePaths=/srv/sftp/abdeploy/results/disk-analyzer`)
+and the restricted identity's staging access is narrowly scoped (traverse + read of
+the request directory only; never write). The signed-validation override and the
+public trust key are preservation requirements: never replaced by any future
+installation, checksum-verified before/after. Production was not modified. See
+server\linux\INSTALLATION-PLAN.md §§2-3, 7-8.
+
 ### 2.5 Migration strategy (legacy compatibility)
 
 1. Legacy triggers VALIDATE / DEPLOY-DRYRUN keep their exact existing content and

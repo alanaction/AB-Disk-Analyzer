@@ -27,6 +27,22 @@ Windows release tooling (`tools/`).
 - It never imports or executes anything supplied through staging; staging
   content is treated as untrusted input validated fail-closed.
 
+## Confirmed production facts (owner read-only assessment, 2026-12-18)
+
+M-1 is RESOLVED for the validation service: `abservers-validate.service` runs
+`/usr/bin/python3 -I -B /opt/abservers/scripts/validate-signed-release.py` as
+`User=abdeploy`/`Group=abdeploy`, delivered by the drop-in override
+`10-signed-validation.conf`, with `ProtectSystem=strict` and EMPTY
+`ReadWritePaths`/`ReadOnlyPaths`; both PathChanged watchers are ACTIVE; the
+trusted public key `/opt/abservers/keys/disk-analyzer.xml` is root:root 0644;
+the trusted scripts directory `/opt/abservers/scripts/` is root:root 0755;
+staging, website and deployment backups share one 25 GB filesystem (24 GB
+available at assessment time). The assessment was read-only — production was
+NOT modified. Details, the updated permission matrix, the preservation
+requirements (the override and the public key are never replaced) and the
+remaining open items (M-2, M-4, M-5, M-3 script contents, rehearse-unit
+identity) are in `INSTALLATION-PLAN.md` §§2-3, 7-8.
+
 ## Design constraints honoured
 
 - Production integration is DISABLED by default on the Windows side until the

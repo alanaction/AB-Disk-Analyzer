@@ -15,6 +15,16 @@
 #      information"),
 #   3. confirmation of the effective User= of the existing
 #      abservers-validate.service / abservers-rehearse.service units.
+#      PARTIALLY RESOLVED (owner read-only assessment, 2026-12-18):
+#      abservers-validate.service is CONFIRMED as User=abdeploy /
+#      Group=abdeploy, ProtectSystem=strict with EMPTY ReadWritePaths /
+#      ReadOnlyPaths, ExecStart delivered by the drop-in override
+#      /etc/systemd/system/abservers-validate.service.d/10-signed-validation.conf
+#      (validate-signed-release.py). RESIDUAL: the rehearse unit's effective
+#      identity is still unconfirmed (M-1 residual, INSTALLATION-PLAN.md §8).
+#      The signed-validation override and the trusted public key
+#      /opt/abservers/keys/disk-analyzer.xml are PRESERVATION-ONLY files:
+#      never replaced, regenerated or re-permissioned by any installation.
 #
 # Hardening below mirrors the existing production validation units
 # (NoNewPrivileges, ProtectSystem=strict, etc.) plus RestrictAddressFamilies.
@@ -43,6 +53,12 @@ RestrictAddressFamilies=AF_UNIX
 MemoryMax=256M
 CPUQuota=50%
 UMask=0022
+# ProtectSystem=strict makes the WHOLE hierarchy read-only for this unit, so
+# the one writable location is defined explicitly and must stay exactly this
+# path - never broadened (INSTALLATION-PLAN.md §3/§5). The confirmed
+# production validation unit runs the same strict mode with EMPTY
+# ReadWritePaths; this unit writes the protected results area, hence the
+# explicit entry.
 ReadWritePaths=/srv/sftp/abdeploy/results/disk-analyzer
 
 [Install]

@@ -161,7 +161,14 @@ map, VERSIONING.md for the versioning policy, DEPLOYMENT.md for the production t
   connects to production unless a human explicitly enables the gate. Server-side Python
   components live in server\linux\ (contract library, intake classification, result
   store); production scripts in /opt/abservers/scripts/ are NOT in the repository and
-  their contents are deliberately not invented.
+  their contents are deliberately not invented. The owner's READ-ONLY production
+  assessment (2026-12-18) confirmed M-1 for the validation service (User=abdeploy;
+  signed-validation drop-in override 10-signed-validation.conf; ProtectSystem=strict
+  with empty ReadWritePaths), the root:root 0755 scripts directory, the root:root 0644
+  public trust key /opt/abservers/keys/disk-analyzer.xml, and single-filesystem
+  capacity (24 GB free); recorded in server\linux\INSTALLATION-PLAN.md §§2-3, 7-8 with
+  preservation requirements (the override and the public key are never replaced).
+  Production was NOT modified; M-2/M-4/M-5 and the script contents remain open.
 - Self-test: tools\Test-ReleaseAutomation.ps1 (166 tests — V1–V10, C1–C5, P1–P6, SG1–SG7,
   EV1–EV7 executable-version comparison, S1–S36 staging incl. failure-recovery,
   fail-closed listing, trigger preservation and Windows OpenSSH client listing shapes
