@@ -4016,6 +4016,85 @@ Invoke-Test 'SR18 the enable-gate round-trips ENABLE then DISABLE explicitly' {
     return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
 }
 
+Invoke-Test 'WF23 enabled gate: a correlated server PASS advances server-validation and the workflow pauses at the next external stage' {
+    # STEP 69B.2 section 10: with the integration gate EXPLICITLY enabled and a
+    # fully correlated PASS result in the protected store, the server-validation
+    # stage advances on positive evidence only. The rehearsal stages still have no
+    # evidence, so the workflow must pause at 'rehearsal-request' (exit 3) - the
+    # gate never advances a stage without its own correlated result.
+    $ev = New-EvidenceWorkflowFixture 'wf23'
+    $log = Join-Path $fixtureRoot 'wf23-sftp.log'
+    if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log -Force }
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'wf23-remote') $log
+    Set-ServerIntegrationGateFixture $ev.Ws $true
+    # Correlation identity via the journal compatibility fallback + a correlated
+    # PASS result for operation 'validate' (fixture defaults all agree).
+    Write-TextNoBom -Path (Join-Path $ev.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'REQUEST_SENT' -Operation 'validate')
+    $results = Get-StubResultsDir
+    New-Item -ItemType Directory -Path $results -Force | Out-Null
+    Write-TextNoBom -Path (Join-Path $results ('result-' + $script:SRTestId + '.json')) -Text (New-ServerResultDoc -State 'PASS' -Operation 'validate')
+    $fields = @{ baselineVersion = '1.2.0'; sourceCommit = $ev.Head; exeSha256 = $ev.ExeSha; manifestSha256 = $ev.ManifestSha; signatureSha256 = $ev.SignatureSha; zipSha256 = $ev.ZipSha; signingReceiptSha256 = $ev.ReceiptSha; includeZip = 'false' }
+    Seed-WorkflowState $ev.Ws (Get-StagePrefix 14) $fields
+    $r = Invoke-Tool 'Manage-Release.ps1' (@('-Action', 'guided') + $ev.Args + $ev.SeamArgs + @('-SftpPath', $stub.StubPath))
+    $problems = @()
+    if ($r.Exit -ne 3) { $problems += ("exit {0}; expected 3 (the rehearsal stages still have no evidence)" -f $r.Exit) }
+    if ($r.Output -notmatch 'Authoritative server evidence') { $problems += 'no authoritative-evidence notice for server-validation' }
+    if ($r.Output -notmatch "Workflow PAUSED at stage 'rehearsal-request'") { $problems += 'workflow did not pause at rehearsal-request' }
+    if ($r.Output -match "Workflow PAUSED at stage 'server-validation'") { $problems += 'server-validation paused despite the correlated PASS evidence' }
+    $hist = @(Read-HistoryLines $ev.Ws)
+    $svVerified = @($hist | Where-Object { $_.operation -eq 'guided-workflow-stage' -and $_.result -eq 'Verified' -and [string]$_.detail -match 'server-validation' })
+    if ($svVerified.Count -ne 1) { $problems += ("{0} Verified history line(s) for server-validation; expected 1" -f $svVerified.Count) }
+    if (@($hist | Where-Object { $_.operation -eq 'guided-workflow-stage' -and $_.result -eq 'Verified' -and [string]$_.detail -match 'rehearsal' }).Count -ne 0) { $problems += 'a rehearsal stage was recorded as Verified without evidence' }
+    $got = @(Read-WorkflowStateCompleted $ev.Ws)
+    if (($got -join ',') -ne ((Get-StagePrefix 15) -join ',')) { $problems += ("state completedStages = '{0}'" -f ($got -join ',')) }
+    if (@($got | Where-Object { $_ -eq 'rehearsal-request' }).Count -ne 0) { $problems += 'rehearsal-request was recorded as completed' }
+    if (-not (Test-Path -LiteralPath $log)) { $problems += 'the sftp stub was never contacted although the gate was enabled' }
+    else {
+        $bad = @([System.IO.File]::ReadAllLines($log) | Where-Object { $_ -notmatch '^(ls -l|get) ' })
+        if ($bad.Count -gt 0) { $problems += ("non-read-only stub traffic: {0}" -f ($bad -join ' | ')) }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'enabled gate + correlated PASS advanced server-validation only; workflow paused at rehearsal-request (exit 3); retrieval read-only' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'WF24 enabled gate without correlated evidence still pauses (absence is never success)' {
+    # STEP 69B.2 section 10: even with the gate ENABLED, a missing / uncorrelated
+    # protected result must NOT advance the external stage. The workflow pauses at
+    # server-validation exactly as with the gate disabled - enablement alone is
+    # never success.
+    $ev = New-EvidenceWorkflowFixture 'wf24'
+    $log = Join-Path $fixtureRoot 'wf24-sftp.log'
+    if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log -Force }
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'wf24-remote') $log
+    Set-ServerIntegrationGateFixture $ev.Ws $true
+    # Journal identity present, but the protected store holds only a FOREIGN
+    # requestId result and a malformed child - neither may establish anything.
+    Write-TextNoBom -Path (Join-Path $ev.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'REQUEST_SENT' -Operation 'validate')
+    $results = Get-StubResultsDir
+    New-Item -ItemType Directory -Path $results -Force | Out-Null
+    Write-TextNoBom -Path (Join-Path $results 'result-fedcba9876543210fedcba9876543210.json') -Text (New-ServerResultDoc -RequestId 'fedcba9876543210fedcba9876543210' -State 'PASS' -Operation 'validate')
+    Write-TextNoBom -Path (Join-Path $results 'result-not-a-valid-name.json') -Text '{ not valid json'
+    $fields = @{ baselineVersion = '1.2.0'; sourceCommit = $ev.Head; exeSha256 = $ev.ExeSha; manifestSha256 = $ev.ManifestSha; signatureSha256 = $ev.SignatureSha; zipSha256 = $ev.ZipSha; signingReceiptSha256 = $ev.ReceiptSha; includeZip = 'false' }
+    Seed-WorkflowState $ev.Ws (Get-StagePrefix 14) $fields
+    $r = Invoke-Tool 'Manage-Release.ps1' (@('-Action', 'guided') + $ev.Args + $ev.SeamArgs + @('-SftpPath', $stub.StubPath))
+    $problems = @()
+    if ($r.Exit -ne 3) { $problems += ("exit {0}; expected 3 (halted-pending-external-confirmation)" -f $r.Exit) }
+    if ($r.Output -notmatch "Workflow PAUSED at stage 'server-validation'") { $problems += 'workflow did not pause at server-validation' }
+    if ($r.Output -match 'Authoritative server evidence') { $problems += 'evidence was established without a correlated result' }
+    $hist = @(Read-HistoryLines $ev.Ws)
+    if (@($hist | Where-Object { $_.operation -eq 'guided-workflow-stage' -and $_.result -eq 'Verified' }).Count -ne 0) { $problems += 'an external stage was recorded as Verified without evidence' }
+    $got = @(Read-WorkflowStateCompleted $ev.Ws)
+    if (($got -join ',') -ne ((Get-StagePrefix 14) -join ',')) { $problems += ("state completedStages = '{0}'" -f ($got -join ',')) }
+    if (@($got | Where-Object { $_ -in @('server-validation', 'rehearsal-request', 'rehearsal-confirm') }).Count -ne 0) { $problems += 'an external stage was recorded as completed' }
+    if (-not (Test-Path -LiteralPath $log)) { $problems += 'the sftp stub was never contacted although the gate was enabled' }
+    else {
+        $bad = @([System.IO.File]::ReadAllLines($log) | Where-Object { $_ -notmatch '^(ls -l|get) ' })
+        if ($bad.Count -gt 0) { $problems += ("non-read-only stub traffic: {0}" -f ($bad -join ' | ')) }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'enabled gate alone never establishes success; workflow paused at server-validation (exit 3); retrieval read-only' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
 # ---------- interrupted staging recovery tests (STEP 69B.1 journal) ----------------------------------------
 
 Invoke-Test 'JR1 reconcile with no journal reports nothing to reconcile and connects nowhere' {
@@ -4743,6 +4822,32 @@ Invoke-Test 'SR22 malformed and foreign correlation records are never evidence; 
     if ($final.Count -ne 3) { $problems += ("correlation children changed: {0} remain (expected 3)" -f $final.Count) }
     if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'malformed + foreign records warned and never trusted; the valid record resolves to a correlated PASS; lookups fail closed; nothing deleted' } }
     return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+# ---------- historical updater compatibility (STEP 69B.2 section 4) ------------------------------------------------
+
+Invoke-Test 'HV1 released v1.2.0 updater accepts the additional authenticated JSON fields (historical-source proof)' {
+    # STEP 69B.2 section 4: the OPTIONAL zipSha256/zipSize manifest fields must not break the
+    # RELEASED v1.2.0 client. This test does not assume compatibility - it extracts the exact
+    # v1.2.0 updater source bytes from the historical release commit, compiles ONLY that source
+    # into a disposable harness and proves the released parser tolerates the additional fields.
+    $h = Invoke-Tool 'Test-HistoricalUpdaterCompat.ps1' @()
+    if ($h.Exit -eq 0 -and $h.Output -match 'HISTORICAL-COMPAT: PASS') {
+        return @{ Status = 'PASS'; Detail = 'historical v1.2.0 parser accepts the legacy field set, tolerates additional zip fields + unknown members, and still rejects invalid identity' }
+    }
+    $tail = (@($h.Output -split "`r?`n") | Select-Object -Last 3) -join ' | '
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; tail: {1}" -f $h.Exit, $tail) }
+}
+
+Invoke-Test 'HV2 historical compatibility harness fails closed on a missing historical commit' {
+    # If the historical commit is not present locally the harness must FAIL CLOSED (non-zero
+    # exit) rather than silently skip the proof. Never weaken this: an absent proof is not a pass.
+    $h = Invoke-Tool 'Test-HistoricalUpdaterCompat.ps1' @('-CommitHash', '0000000000000000000000000000000000000000')
+    if ($h.Exit -ne 0 -and $h.Output -match 'is not present in the local repository') {
+        return @{ Status = 'PASS'; Detail = 'absent historical commit is refused fail-closed; the compatibility proof is never silently skipped' }
+    }
+    $tail = (@($h.Output -split "`r?`n") | Select-Object -Last 3) -join ' | '
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; tail: {1}" -f $h.Exit, $tail) }
 }
 
 # ---------- summary ------------------------------------------------------------------------------------------------

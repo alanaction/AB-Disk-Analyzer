@@ -1,6 +1,34 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**Authenticated portable-ZIP validation, protected results processing and deployment
+rehearsal engine — STEP 69B.2 (2026-12-19, COMPLETE: development and isolated testing
+only).** Application version stays 1.2.1 (no increment), NO application source modified,
+development branch only; NO production connection/account/permission change, nothing
+installed/enabled/published, no permanent accounts created, integration gate stays
+DISABLED, no website change, Step 69B.3 NOT started. Delivered: (1) backward-compatible
+authenticated portable-ZIP trust — optional zipSha256/zipSize fields in the signed
+manifest (tools\New-UpdateManifest.ps1, tools\Test-UpdateManifest.ps1,
+tools\Test-ProductionRelease.ps1); HV1/HV2 PROVE tolerance against the ACTUAL historical
+v1.2.0 released updater (tools\Test-HistoricalUpdaterCompat.ps1 extracts the exact
+released client source from commit 7085a129382fe567cf5e9c735fa6caa880ba2919 — the
+harness fails closed if that commit is absent; no official production candidate prepared
+during 69B.2). (2) server/linux/ab_zip_verify.py — server-side portable-ZIP verification
+(ZV01–ZV15, 47 checks). (3) server/linux/ab_disk_results_process.py — protected results
+processor (66 checks; implemented in this repository, NOT installed on any server).
+(4) server/linux/ab_deployment_rehearsal.py — deployment rehearsal engine (142 checks;
+downgrade/same-version refusal, baseline mismatch, ZIP byte verification, canonical ZIP
+copy name). (5) Windows client external-stage evidence gating (Manage-Release.ps1:
+guided-workflow external stages advance ONLY on authoritative correlated PASS evidence
+with the gate enabled; WF23/WF24 prove advancement and that absence never succeeds).
+(6) Two real library bugs fixed in server/linux/ab_request_intake.py during processor
+testing. (7) Documentation: trusted validation evidence architecture (INSTALLATION-PLAN.md
+§14, verbatim "Do not grant" list), test-only installation procedure GENERATED NOT
+EXECUTED (INSTALLATION-PLAN.md §15, scope guard: ABServers-Release-Test 10.0.0.149 ONLY;
+production Web-Server 10.0.0.148 never targeted). Harness 180 → 184 tests (WF23/WF24,
+HV1/HV2); automation suite 184/184 PASS (EXIT=0); app suite 62/0/0; Python contract
+73/0 (Windows), zip-verify 47/0, processor 66/0, rehearsal 142/0; POSIX battery remains
+owner-run Linux-only. STOP for owner review after Step 69B.2.
 **Owner-executed Debian test findings incorporated; protected-results infrastructure
 finalized — STEP 69B.1.4 (2026-12-19, COMPLETE).** Application version stays 1.2.1
 (no increment), NO application source modified, development branch only; NO production
@@ -783,6 +811,22 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
   manual single-file build crashes at startup)
 
 ## Next action
+**Authenticated ZIP validation, protected results processing and deployment rehearsal —
+STEP 69B.2 (2026-12-19) is COMPLETE (development and isolated testing only):**
+backward-compatible authenticated portable-ZIP trust (HV1/HV2 proven against the actual
+historical v1.2.0 released updater), server-side ZIP verification (47/0), protected
+results processor (66/0; implemented NOT installed), deployment rehearsal engine (142/0),
+client external-stage evidence gating (WF23/WF24; harness 180 → 184, suite 184/184
+EXIT=0), app suite 62/0/0, build 0/0, Python contract 73/0. Trusted validation evidence
+architecture recorded (INSTALLATION-PLAN.md §14); test-only installation procedure
+GENERATED, NOT EXECUTED (INSTALLATION-PLAN.md §15). Pending version remains 1.2.1;
+production remains 1.2.0; nothing prepared, signed, staged, validated, deployed, tagged,
+merged or published; the integration gate stays DISABLED; NO production or test-server
+access occurred. Next human action when ready: owner review of this step; then, if
+approved, the human-executed test-container installation per INSTALLATION-PLAN.md §15
+(production Web-Server 10.0.0.148 must never be targeted by that procedure), followed by
+gate enablement and an explicit authorization for Step 69B.3. STOP after Step 69B.2 and
+await owner review; do not start Step 69B.3 (it is NOT started here).
 **Owner-executed Debian findings incorporated; protected-results infrastructure finalized —
 STEP 69B.1.4 (2026-12-19) is COMPLETE:** all five harness defects exposed by the owner's
 Debian 13.8 LXC run (contract 76/0; battery 44/1 on a temporarily corrected local copy)

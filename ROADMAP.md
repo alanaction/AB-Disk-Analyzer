@@ -102,7 +102,23 @@ the private key is held outside the repository and outside the web server.
   assessment recorded as PLANNING ONLY in INSTALLATION-PLAN.md §13). Harness stays
   180 tests. No production connection; nothing installed, enabled or published;
   application version remains 1.2.1.
-- **Release automation — STEP 69B.2+ (PROPOSED roadmap, not started)** — recorded
+- **Release automation — STEP 69B.2 (DONE 2026-12-19, development and isolated
+  testing only)** — authenticated portable-ZIP validation + protected server results
+  processing + deployment rehearsal engine, all implemented and regression-tested
+  IN THIS REPOSITORY: optional authenticated zipSha256/zipSize fields in the signed
+  manifest (New-UpdateManifest / Test-UpdateManifest; HV1/HV2 tolerance proven
+  against the actual historical v1.2.0 released updater), server-side portable-ZIP
+  verification (ab_zip_verify.py, 47 checks), protected results processor
+  (ab_disk_results_process.py, 66 checks — implemented but NOT installed), deployment
+  rehearsal engine (ab_deployment_rehearsal.py, 142 checks), Windows client external-
+  stage evidence gating (WF23/WF24: guided-workflow external stages advance only on
+  authoritative correlated PASS evidence with the gate enabled). Harness 180 → 184
+  tests. Trusted validation evidence architecture documented (INSTALLATION-PLAN.md
+  §14); test-only installation procedure GENERATED, NOT EXECUTED (INSTALLATION-PLAN.md
+  §15). No production connection; nothing installed, enabled or published; the
+  integration gate stays DISABLED; application version remains 1.2.1. Server-side
+  installation on the test container and production remains human-executed and pending.
+- **Release automation — STEP 69B.3+ (PROPOSED roadmap, not started)** — recorded
   2026-12-18 as design only; each phase requires a new explicit user authorization
   before it starts. Production website facts (owner assessment 2026-12-18): the
   site is static HTML maintained under the webadmin account — web root
@@ -111,12 +127,17 @@ the private key is held outside the repository and outside the web server.
   product page carries nine WebP screenshots; the homepage features AB Disk Analyzer
   alongside other tools (MiniRack is deferred — it must NOT be restored to the
   homepage without owner approval). Planned phases:
-  - **STEP 69B.2** — authenticated ZIP validation + deployment rehearsal. Server-
-    side installation of the protected-results infrastructure (human-executed, per
-    server\linux\INSTALLATION-PLAN.md); backward-compatible ZIP trust mechanism
-    (optional authenticated zipSha256/zipSize fields in the existing signed
-    manifest — SERVER-INTEGRATION-CONTRACT.md §3); integration-gate enablement;
-    automated deployment rehearsal correlated end-to-end. Automate ZIP publication.
+  - **STEP 69B.2** — authenticated ZIP validation + deployment rehearsal. DONE as
+    repository development on 2026-12-19 (development and isolated testing only):
+    backward-compatible ZIP trust mechanism (optional authenticated zipSha256/
+    zipSize fields in the existing signed manifest — SERVER-INTEGRATION-CONTRACT.md
+    §3), server-side portable-ZIP verification, protected results processor,
+    deployment rehearsal engine, client-side external-stage evidence gating. STILL
+    OPEN (human-executed, never automatic): server-side installation of the
+    protected-results infrastructure (per server\linux\INSTALLATION-PLAN.md §15,
+    test container first); integration-gate enablement (Manage-Release -Action
+    enable-server-integration); automated deployment rehearsal correlated
+    end-to-end against the installed infrastructure; production ZIP publication.
   - **STEP 69B.3** — website content management + release automation. A proposed
     version-controlled website source directory in this repository (single source of
     truth for the product page and homepage metadata, generated at build time from

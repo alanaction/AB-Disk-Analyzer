@@ -23,12 +23,29 @@
     manifest is written as UTF-8 WITHOUT BOM; the signature (Sign-UpdateManifest.ps1)
     covers the EXACT raw bytes of this file.
 
+    STEP 69B.2 (authenticated portable ZIP metadata): when -ZipPath is supplied, the
+    manifest ALSO carries the two OPTIONAL fields "zipSha256" (64 hex, UPPERCASE,
+    computed from the ACTUAL final archive bytes) and "zipSize" (exact byte length).
+    The two fields are ALWAYS emitted together or not at all — a partial ZIP metadata
+    pair is refused. Releases without -ZipPath keep the exact historical field set
+    (legacy ZIP authentication stays unavailable and is never claimed). The detached
+    production signature covers the COMPLETE manifest bytes including these fields;
+    no additional key, no key rotation and no manifest rewriting are involved.
+    Backward compatibility of the v1.2.0 released client with these additional fields
+    is proven by tools\Test-HistoricalUpdaterCompat.ps1 (historical-source fixture),
+    never assumed.
+
     The changelog may be supplied as -Changelog entries (repeatable) or a text file
     (-ChangelogFile, one entry per line). Entries are plain text.
 
 .EXAMPLE
     .\tools\New-UpdateManifest.ps1 -Version 1.2.0 -PackagePath .\publish\ABDiskAnalyzer-win-x64-1.2.0.zip `
         -ChangelogFile .\changelog-1.2.0.txt -OutputPath .\latest.json
+
+.EXAMPLE
+    # ZIP-enabled release (Step 69B.2): authenticate the portable ZIP as well
+    .\tools\New-UpdateManifest.ps1 -Version 1.2.1 -PackagePath .\candidate\ABDiskAnalyzer.exe `
+        -ZipPath .\candidate\ABDiskAnalyzer-1.2.1-win-x64.zip -OutputPath .\latest.json
 #>
 [CmdletBinding()]
 param(
@@ -51,6 +68,11 @@ param(
 
     [string]$PackagePath = '',
 
+    # STEP 69B.2: the FINAL portable ZIP whose bytes must be authenticated. When
+    # supplied, zipSha256 + zipSize are computed from the actual archive and emitted
+    # together. The pair is all-or-nothing; a partial ZIP metadata pair is refused.
+    [string]$ZipPath = '',
+
     [string]$ApplicationName = 'AB Disk Analyzer'
 )
 
@@ -72,6 +94,21 @@ if ($PackagePath) {
 }
 else {
     Write-Warning 'No -PackagePath supplied: sha256/fileSize will be empty placeholders. Fill them in before publishing, or re-run with the package.'
+}
+
+# STEP 69B.2: authenticated portable ZIP metadata — computed from the ACTUAL final
+# archive bytes; never hardcoded, never partial.
+$zipSha256 = ''
+$zipSize = -1
+if ($ZipPath) {
+    if (-not (Test-Path -LiteralPath $ZipPath -PathType Leaf)) {
+        throw "Portable ZIP not found: $ZipPath"
+    }
+    $zipItem = Get-Item -LiteralPath $ZipPath
+    $zipSize = $zipItem.Length
+    if ($zipSize -le 0) { throw "Portable ZIP is empty (0 bytes): $ZipPath" }
+    $zipSha256 = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToUpperInvariant()
+    Write-Host ("Portable ZIP: {0} ({1} bytes, SHA-256 {2})" -f $zipItem.FullName, $zipSize, $zipSha256) -ForegroundColor Gray
 }
 
 $entries = New-Object System.Collections.Generic.List[string]
@@ -107,6 +144,12 @@ $manifest = [ordered]@{
     fileSize        = $fileSize
     mandatory       = [bool]$Mandatory
     changelog       = @($entries.ToArray())
+}
+
+# The ZIP pair is emitted together or not at all (all-or-nothing rule).
+if ($ZipPath) {
+    $manifest['zipSha256'] = $zipSha256
+    $manifest['zipSize'] = $zipSize
 }
 
 $json = $manifest | ConvertTo-Json -Depth 5

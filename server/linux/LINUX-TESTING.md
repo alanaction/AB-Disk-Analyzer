@@ -1,26 +1,31 @@
 # LINUX-TESTING.md — Linux testing procedure for the server-side Python components
 
-Status: DOCUMENTED PROCEDURE (Step 69B.1.4, 2026-12-19). This document describes how to
+Status: DOCUMENTED PROCEDURE (Step 69B.2, 2026-12-19). This document describes how to
 run the Linux-facing test suites. The owner-executed Debian 13.8 LXC run of
-2026-12-19 (hostname ABServers-Release-Test, IP 10.0.0.149, Python 3.13.5) confirmed the
-Python CONTRACT suite (`test_contract.py`) passes 76 applicable checks with zero failures,
-and ran the POSIX battery (`test_posix_permissions.py`) to 44 passed / 1 failure (PP13,
-the documented missing future processor) on a TEMPORARILY corrected local copy. Step
-69B.1.4 committed the corresponding harness corrections (duplicate makedirs removed,
+2026-12-19 (hostname ABServers-Release-Test, IP 10.0.0.149, Python 3.13.5) ran the
+UNMODIFIED COMMITTED harness from 5368566: the Python CONTRACT suite
+(`test_contract.py`) → 76 passed / 0 failures, and the POSIX battery
+(`test_posix_permissions.py`) → 47 passed / 0 failures / 2 BLOCKED (PP13a/PP13b —
+accurate pre-installation status: the results processor is not installed at
+`/opt/abservers/scripts/` and the results-writer unit is not installed; BLOCKED is
+never counted as a pass). An earlier 44/1 run on a temporarily corrected LOCAL copy
+(Step 69B.1.4 era) is preserved in TEST-RESULTS.md as history and is superseded by the
+committed-harness run. Step 69B.1.4's harness corrections (duplicate makedirs removed,
 getfacl initialization + NOT RUN gate, staging-root ownership mirrored to the
 owner-confirmed environment, the unrelated-application artifact created as a real 0640
 file with PP8h/PP8i positive controls and EACCES-only negative assertions, and the PP13
 split into PP13a static validation / PP13b installed-service readiness with BLOCKED
-semantics). It does NOT claim that the corrected COMMITTED harness has completed
-end-to-end on Linux — a fresh owner-executed run of the committed harness is required;
-record the real results in TEST-RESULTS.md.
+semantics) are CONFIRMED working on real Linux by that run.
 
-Two suites live in `server/linux/`:
+Five suites live in `server/linux/`:
 
 | Suite | File | Requirements | Exit codes |
 |---|---|---|---|
 | Python contract tests (= server-side contract regression) | `tests/test_contract.py` | plain user account; Python 3; stdlib only | 0 pass / 1 failure |
 | POSIX permission battery | `tests/test_posix_permissions.py` | POSIX OS; root (euid 0); `setpriv`; `setfacl`/`getfacl`; ACL-capable filesystem | 0 pass / 1 failure / 2 NOT RUN |
+| Portable-ZIP verification (Step 69B.2) | `tests/test_zip_verify.py` | Python 3; stdlib only | 0 pass / 1 failure |
+| Protected results processor (Step 69B.2) | `tests/test_disk_results_process.py` | Python 3; stdlib only | 0 pass / 1 failure |
+| Deployment rehearsal (Step 69B.2) | `tests/test_deployment_rehearsal.py` | Python 3; stdlib only | 0 pass / 1 failure |
 
 Both run under `python3 -I` (isolated mode): no user site-packages, no cwd injection, no
 environment-dependent imports. The production modules (`ab_server_contract.py`,
@@ -91,6 +96,9 @@ path derived from `__file__`):
 ```
 python3 -I server/linux/tests/test_contract.py
 sudo -H python3 -I server/linux/tests/test_posix_permissions.py
+python3 -I server/linux/tests/test_zip_verify.py
+python3 -I server/linux/tests/test_disk_results_process.py
+python3 -I server/linux/tests/test_deployment_rehearsal.py
 ```
 
 (If already root, drop the `sudo -H`.) PowerShell-equivalent on the development workstation
@@ -114,13 +122,16 @@ NOT RUN (exit 2) and that is the accurate, expected result.
   (`access_denied()`); a missing file or command error can never count as a passing
   denial. The battery prints its own identity-verification results (PP0a–PP0c) first; if
   any identity switch failed it refuses to continue rather than recording false results.
-- BLOCKED lines (Step 69B.1.4): pre-installation the battery is EXPECTED to print BLOCKED
-  status lines for the documented missing future processor
+- BLOCKED lines (Step 69B.1.4, wording updated in Step 69B.2): pre-installation the
+  battery is EXPECTED to print BLOCKED status lines for the results processor at
   `/opt/abservers/scripts/ab-disk-results-process.py` (PP13a findings that concern ONLY
-  that path; PP13b when the unit is not installed). BLOCKED is an accurate reported
-  status — it is never counted as a passing check and never affects the exit code on its
-  own. No dummy processor is created and no executable is fabricated to force a result;
-  full systemd verification remains a mandatory requirement before installation approval.
+  that path; PP13b when the unit is not installed). The processor IS implemented in this
+  repository (`server/linux/ab_disk_results_process.py`, tested by
+  `tests/test_disk_results_process.py`) but is NOT INSTALLED on any server — BLOCKED is
+  the accurate pre-installation status, not a harness defect. BLOCKED is never counted as
+  a passing check and never affects the exit code on its own. No dummy processor is
+  created and no executable is fabricated to force a result; full systemd verification
+  remains a mandatory requirement before installation approval.
 
 Record the REAL output in TEST-RESULTS.md after an actual run. Do not record a Linux pass
 for the battery without executing the complete battery.

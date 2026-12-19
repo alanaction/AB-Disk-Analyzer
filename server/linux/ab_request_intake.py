@@ -71,7 +71,10 @@ def classify_request_bytes(raw: bytes) -> tuple:
         return (MALFORMED, "", ["request exceeds %d-byte bound" % contract.MAX_REQUEST_BYTES], None)
     try:
         obj = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        # RecursionError: deeply nested arrays make the JSON scanner recurse
+        # past the interpreter limit; untrusted content must classify MALFORMED,
+        # never raise through to the caller.
         return (MALFORMED, "", ["request is not valid UTF-8 JSON"], None)
     errors = contract.validate_request(obj)
     if errors:
@@ -147,7 +150,9 @@ def intake_scan(
                 "accepted": True,
             }
             identity_store[request_id] = identity
-            decisions.append(IntakeDecision(name, ACCEPT, request_id, []))
+            # raw_state MUST travel with ACCEPT decisions: downstream consumers
+            # (the results processor) authenticate the parsed content itself.
+            decisions.append(IntakeDecision(name, ACCEPT, request_id, [], raw_state=obj))
         elif identity_store.get(request_id) != identity:
             decisions.append(IntakeDecision(
                 name, CONFLICT, request_id,

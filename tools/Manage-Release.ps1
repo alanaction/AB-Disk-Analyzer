@@ -1160,6 +1160,73 @@ function Get-ProtectedResultSnapshot {
     return $snap
 }
 
+function Get-ExternalStageEvidence {
+    <#
+        STEP 69B.2 section 10: authoritative external-evidence decision for the
+        guided workflow's external-confirmation stages ('server-validation' /
+        'rehearsal-request' / 'rehearsal-confirm'). Fail-closed by design:
+          * the server integration gate is DISABLED (the default) -> never
+            established; NO remote connection is made and the legacy
+            out-of-band confirmation behaviour is preserved;
+          * the gate is ENABLED -> the protected result store is retrieved
+            read-only and a stage may advance ONLY when the store contains a
+            result whose operation matches exactly, whose contract shape is
+            valid, and which fully correlates to the locally resolved identity
+            (durable correlation records preferred, active journal as the
+            compatibility fallback). Absence, PENDING, UNKNOWN, malformed or
+            uncorrelated results NEVER establish a stage advance.
+        Returns [pscustomobject]@{ Established; GateEnabled; IdentityResolved; Reason; ResultName }.
+        This function performs read-only retrieval only and never mutates anything.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Operation)
+    $out = [pscustomobject]@{ Established = $false; GateEnabled = $false; IdentityResolved = $false; Reason = ''; ResultName = '' }
+    $gate = Get-ServerIntegrationState -WorkspaceOverride $script:Workspace
+    $out.GateEnabled = [bool]$gate.Enabled
+    if (-not $gate.Enabled) {
+        $out.Reason = 'server integration gate is DISABLED (the default) - the external outcome remains PENDING and legacy out-of-band confirmation applies'
+        return $out
+    }
+    # Local identity resolution: durable per-request correlation records first
+    # (they survive independently of the single-file journal), active journal as
+    # the compatibility fallback - the same resolution order as the status actions.
+    $identity = $null
+    $resolved = Resolve-CorrelationIdentity -Operation $Operation
+    if ($null -ne $resolved.Identity) { $identity = $resolved.Identity; $out.IdentityResolved = $true }
+    else {
+        $journal = Read-ManageJournal
+        if ($null -ne $journal -and -not $journal.Malformed -and [string]$journal.operation -eq $Operation) {
+            $identity = Get-JournalCorrelationIdentity $journal
+            if ($null -ne $identity) { $out.IdentityResolved = $true }
+        }
+    }
+    $snap = Get-ProtectedResultSnapshot -RemoteDir $ReleaseConfig.RemoteResultsDir
+    if (-not $snap.Available) {
+        $out.Reason = ('protected result store could not be established read-only: ' + $snap.ListNote + ' (absence is never success)')
+        return $out
+    }
+    foreach ($r in @($snap.Results)) {
+        if ($null -eq $r.Obj -or @($r.ShapeErrors).Count -gt 0) { continue }   # malformed: never trusted
+        $opProp = Get-ServerContractPropertyValue -Obj $r.Obj -Name 'operation'
+        $rop = if ($null -ne $opProp) { [string]$opProp.Value } else { '' }
+        if ($rop -cne $Operation) { continue }                                   # operations never cross-authorize
+        if ($null -eq $identity) { continue }                                      # no local identity: nothing can correlate
+        $corr = @(Get-ServerResultCorrelationFailures -ResultObj $r.Obj -RequestedIdentity $identity)
+        if ($corr.Count -gt 0) { continue }                                         # mismatched identity: never authorizes
+        $stateProp = Get-ServerContractPropertyValue -Obj $r.Obj -Name 'result'
+        $state = if ($null -ne $stateProp) { [string]$stateProp.Value } else { 'UNKNOWN' }
+        if ($state -ceq 'PASS') {
+            $ridProp = Get-ServerContractPropertyValue -Obj $r.Obj -Name 'requestId'
+            $rid = if ($null -ne $ridProp) { [string]$ridProp.Value } else { '?' }
+            $out.Established = $true
+            $out.ResultName = $r.Name
+            $out.Reason = ('correlated PASS result {0} (requestId={1}) authorizes this stage for the EXACT requested identity' -f $r.Name, $rid)
+            return $out
+        }
+    }
+    $out.Reason = 'no correlated PASS result exists in the protected result store for this operation; the stage remains PENDING (absence is never success)'
+    return $out
+}
+
 function Invoke-ServerOperationStatus([string]$Operation) {
     <#
         validation-status / rehearsal-status. Read-only retrieval + bounded
@@ -2123,28 +2190,59 @@ function Invoke-GuidedWorkflow {
                         } catch { }
                     }
                 }
-                # FAIL-CLOSED EXTERNAL-CONFIRMATION STAGES (Step 69A.1). A successful
-                # SFTP transfer proves TRANSFER ONLY; server validation and rehearsal
-                # outcomes are PENDING until independently confirmed on the server,
-                # and no Windows-side status infrastructure exists yet (Step 69B).
-                # These stages therefore record a de-duplicated PENDING request, state
-                # the integration limitation explicitly, and PAUSE the workflow (exit
-                # code 3). They are never recorded as Verified/Completed and an upload
-                # or trigger is never automatically repeated because a result is
-                # pending. Resume re-enters the same unresolved stage safely.
+                # FAIL-CLOSED EXTERNAL-CONFIRMATION STAGES (Step 69A.1, extended by
+                # Step 69B.2 section 10). A successful SFTP transfer proves TRANSFER
+                # ONLY. STEP 69B.2: the Windows client-side status infrastructure now
+                # EXISTS (protected result retrieval, correlation records, the
+                # disabled-by-default integration gate), so these stages advance ONLY
+                # when the gate is explicitly ENABLED and the protected result store
+                # yields a fully correlated PASS for the exact requested identity
+                # (Get-ExternalStageEvidence). With the gate disabled (the default)
+                # - or when no correlated PASS exists - the stage records a
+                # de-duplicated PENDING request and PAUSES the workflow (exit code 3).
+                # They are never recorded as Verified/Completed without that positive
+                # evidence, and an upload or trigger is never automatically repeated
+                # because a result is pending. Resume re-enters the same unresolved
+                # stage safely.
                 'server-validation' {
                     Invoke-RequestValidation -Kind 'server-validation' | Out-Null
-                    Write-Warn 'INTEGRATION LIMITATION: no server-to-client status contract exists in this phase (Step 69B). Server validation outcome is PENDING - nothing is fabricated and the workflow PAUSES here (exit code 3). Record the independently confirmed outcome in the validation-requests record once SERVER-INTEGRATION-CONTRACT.md is implemented.'
-                    $ok = $false; $pendingPause = $true
+                    $ev = Get-ExternalStageEvidence -Operation 'validate'
+                    if ($ev.Established) {
+                        Write-Ok ('Authoritative server evidence: ' + $ev.Reason)
+                        # No separate history line here: the generic stage-completion
+                        # record ('stage server-validation') below is the single
+                        # per-stage history entry, exactly like every other stage.
+                        $ok = $true
+                    }
+                    else {
+                        Write-Warn ('INTEGRATION LIMITATION: ' + $ev.Reason + '. Server validation outcome is PENDING - nothing is fabricated and the workflow PAUSES here (exit code 3).')
+                        $ok = $false; $pendingPause = $true
+                    }
                 }
                 'rehearsal-request' {
                     Invoke-RequestValidation -Kind 'rehearsal-request' | Out-Null
-                    Write-Warn 'INTEGRATION LIMITATION: the DEPLOY-DRYRUN rehearsal outcome requires independent server confirmation (Step 69B). The trigger upload itself remains a human-invoked standalone action (menu 10); the guided workflow PAUSES here (exit code 3) and never repeats an upload automatically.'
-                    $ok = $false; $pendingPause = $true
+                    $ev = Get-ExternalStageEvidence -Operation 'rehearsal'
+                    if ($ev.Established) {
+                        Write-Ok ('Authoritative server evidence: ' + $ev.Reason + ' - the DEPLOY-DRYRUN rehearsal request is satisfied.')
+                        # Single per-stage history entry: the generic completion record below.
+                        $ok = $true
+                    }
+                    else {
+                        Write-Warn ('INTEGRATION LIMITATION: ' + $ev.Reason + '. The DEPLOY-DRYRUN rehearsal outcome requires independent server confirmation. The trigger upload itself remains a human-invoked standalone action (menu 10); the guided workflow PAUSES here (exit code 3) and never repeats an upload automatically.')
+                        $ok = $false; $pendingPause = $true
+                    }
                 }
                 'rehearsal-confirm' {
-                    Write-Warn 'INTEGRATION LIMITATION: rehearsal outcome is PENDING until independently confirmed on the server. Never assume success; the workflow PAUSES here (exit code 3).'
-                    $ok = $false; $pendingPause = $true
+                    $ev = Get-ExternalStageEvidence -Operation 'rehearsal'
+                    if ($ev.Established) {
+                        Write-Ok ('Authoritative server evidence: ' + $ev.Reason + ' - the rehearsal outcome is confirmed.')
+                        # Single per-stage history entry: the generic completion record below.
+                        $ok = $true
+                    }
+                    else {
+                        Write-Warn ('INTEGRATION LIMITATION: ' + $ev.Reason + '. Rehearsal outcome is PENDING until independently confirmed on the server. Never assume success; the workflow PAUSES here (exit code 3).')
+                        $ok = $false; $pendingPause = $true
+                    }
                 }
                 'approval-info' { $ok = ((Show-ApprovalSummary) -eq 0) }
                 'published-verification' {

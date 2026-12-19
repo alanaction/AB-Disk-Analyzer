@@ -323,14 +323,18 @@ deliberately NOT invented here:
 
 ## 12. Future integration dependency: `/opt/abservers/scripts/ab-disk-results-process.py`
 
-**NOT IMPLEMENTED — future integration dependency, deliberately not fabricated.**
-The systemd template in `server/linux/systemd/ab-disk-results-writer.service`
-names `ExecStart=/opt/abservers/scripts/ab-disk-results-process.py`. That script
-DOES NOT EXIST and must NOT be invented by guessing at production behaviour.
-Until it is written and reviewed in a separate, explicitly authorized step, the
-results-writer `.path`/`.service` pair must remain uninstalled and the Windows
-integration gate stays DISABLED (the default). Nothing in Step 69B.1 or
-69B.1.1 installs, enables or simulates it.
+**STATUS UPDATE (Step 69B.2, 2026-12-19): the processor is now IMPLEMENTED IN
+THIS REPOSITORY** as `server/linux/ab_disk_results_process.py` (66/0 checks in
+`server/linux/tests/test_disk_results_process.py`), honouring the interface in
+§12.1 below. It is **NOT INSTALLED on any server** — the production path
+`/opt/abservers/scripts/ab-disk-results-process.py` still does not exist, the
+results-writer `.path`/`.service` pair remains uninstalled, and the Windows
+integration gate stays DISABLED (the default). Installation remains a future,
+human-executed action (§9). The §12.2 collection list is still open: the
+processor consumes correlated REQUEST files through the repository libraries and
+never assumes how the legacy production scripts report outcomes; M-3/M-4 must
+still be collected before any production-facing integration. Nothing in Step
+69B.1, 69B.1.1 or 69B.2 installs, enables, deploys or simulates it on a server.
 
 ### 12.1 Precise integration interface the processor must satisfy
 
@@ -385,23 +389,27 @@ their contents are deliberately NOT invented in this repository (M-3):
 
 ---
 
-## 13. Step 69B.2 preparation assessment (PLANNING ONLY — recorded 2026-12-19,
-## STEP 69B.1.4; Step 69B.2 is NOT started and requires its own explicit authorization)
+## 13. Step 69B.2 preparation assessment (PLANNING ONLY — recorded 2026-12-19; Step 69B.2 development authorized 2026-12-19 — this task performs DEVELOPMENT AND ISOLATED TESTING ONLY; no production access, no installation)
 
 The owner's isolated Debian 13.8 LXC test environment (ABServers-Release-Test,
-10.0.0.149, Python 3.13.5, clean baseline snapshot) has executed the contract
-suite (76/0) and the POSIX battery (44/1 on a temporarily corrected local copy);
-the harness corrections are committed and a fresh owner-executed run of the
-COMMITTED harness is required before any production-facing phase. The concise list
-below is the production script content / configuration information a human
-operator must collect (read-only) before Step 69B.2 can begin. Nothing here is
-invented, guessed or connected to; every item is a collection requirement.
+10.0.0.149, Python 3.13.5, unprivileged Proxmox LXC, ZFS-backed, functional
+POSIX ACL) has executed the COMMITTED harness from 5368566: contract suite
+76 PASS / 0 FAIL, and the POSIX battery 47 PASS / 0 FAIL / 2 BLOCKED (PP13a/
+PP13b — accurate pre-installation results; BLOCKED is never counted as a pass).
+An earlier run of a temporarily corrected LOCAL COPY before the 69B.1.4 harness
+corrections was recorded as 44 PASS / 1 FAIL; the committed-harness results above
+supersede it. The concise list below is the production script content /
+configuration information a human operator must collect (read-only) before any
+production-facing phase. Nothing here is invented, guessed or connected to; every
+item is a collection requirement.
 
 ### 13.1 Real protected server results processing
 
-1. The future `/opt/abservers/scripts/ab-disk-results-process.py` itself (§12) —
-   its full contents must be designed and reviewed in an explicitly authorized
-   step; it is deliberately NOT implemented here.
+1. Deployment of the results processor to production. The processor IS
+   IMPLEMENTED IN THIS REPOSITORY (server/linux/ab_disk_results_process.py,
+   Step 69B.2; see the §12 status update); what remains open is the human-executed
+   installation (§9) plus the §12.2 collection list (how the legacy production
+   scripts report outcomes — M-3/M-4 — which the processor must never assume).
 2. The effective unit text and `User=`/`Group=` of the production validation and
    rehearsal units (M-1 residual) — the results-writer templates must be verified
    against them before installation; the signed-validation override
@@ -473,6 +481,138 @@ fabricated; local preview before publication; unrelated website content
 protected; no unrestricted production website access for Claude; production
 publication always requires explicit human authorization; previous-version
 downloads preserved.
+
+## 14. Trusted validation evidence architecture (Step 69B.2 section 7)
+
+This section records the DESIGN of the trusted-evidence chain that turns an
+owner-triggered validation into an authoritative, non-forgeable result the
+Windows client may rely on. It is design documentation for a future
+human-executed installation; nothing here is installed or connected by this
+task. The architecture deliberately introduces NO new trust mechanism: every
+forge-resistance property below is enforced by permissions and code that
+already exist in this repository and are covered by committed tests.
+
+### 14.1 Identities and the evidence chain
+
+1. **Uploader identity (`abdeploy`, the existing SFTP account).** Uploads
+   request files into `staging/disk-analyzer/requests/` (0750
+   abdeploy:abdeploy, setgid requests/ 2750). By design the uploader can
+   create and delete in the REQUEST area only. It has NO write access to the
+   protected results area — enforced at the filesystem level (protected area
+   is `abresults:abrelease-read` 2750; the uploader is not `abresults` and
+   has no write ACL there) and proven by the POSIX battery PP3–PP6
+   (uploader cannot create/modify/rename/delete protected results), PP7e
+   (writer cannot create in the request area) and PP12 (a symlink planted by
+   the uploader inside staging is never trusted). **The uploader can never
+   forge results** — not by policy, but by permission topology.
+2. **Restricted reader/trigger identity.** The existing production validation
+   and rehearsal services already run as `abdeploy` with `ProtectSystem=strict`
+   and read-only paths (§8, owner-confirmed 2026-12-18). They keep triggering
+   the legacy `VALIDATE` / `DEPLOY-DRYRUN` contract unchanged.
+3. **Results writer identity (`abresults`, proposed UID 1002).** The ONLY
+   identity that may create/transition files in the protected results area
+   (`results/disk-analyzer/` 2750 setgid, published files 0640
+   abresults:abrelease-read, umask-proof publication policy in
+   `ab_result_store.py`). It writes exclusively through the repository
+   libraries: forward-only lifecycle (PENDING → RUNNING → terminal), terminal
+   states never overwritten, conflicting identity on the same requestId
+   refused and quarantined (`rejected/`, copy-only 0600), retention by
+   embedded timestamps only.
+4. **Read-only consumers.** `abdeploy` reads authoritative results through
+   membership in the dedicated read-only group `abrelease-read` — the only
+   access path from the uploading account to results (§9 step 2). No world
+   bits anywhere; unrelated identities have no access (PP9a–PP9e).
+
+### 14.2 Evidence handoff: staging → processor → protected results
+
+- Request files carry a correlation identity (32-hex requestId bound to the
+  exact manifest/signature/exe/ZIP identity) validated by
+  `ab_server_contract.py` whitelists; unknown fields are rejected, and
+  `includeZip` requires a well-formed `zipSha256`.
+- `ab_request_intake.classify_request_file` classifies every upload
+  (ACCEPT / DUPLICATE / CONFLICT / MALFORMED / STALE / UNSAFE_NAME); nothing
+  from a request path is ever followed or executed.
+- The processor (`ab_disk_results_process.py`) builds its dedup state from the
+  PROTECTED store only — never from staging content — and quarantines
+  conflicting or forged-looking content copy-only.
+- The Windows client never trusts a bare file: it resolves correlation through
+  durable per-requestId records, requires the full 64-hex identity match
+  (`Get-ServerResultCorrelationFailures`), and treats absence, malformed
+  records, foreign requestIds and ties as UNKNOWN (SR21–SR22, JR11–JR15).
+  A stage advances ONLY on a fully correlated PASS (`Get-ExternalStageEvidence`,
+  WF23–WF24).
+
+### 14.3 Do not grant (standing, verbatim)
+
+- Do not grant: Production publication permissions.
+- Do not grant: Passwordless sudo.
+- Do not grant: Unrestricted staging write access.
+- Do not grant: Unrestricted filesystem access.
+- Do not grant: Access to production private keys.
+- Do not grant: Authority for the uploader to forge results.
+
+### 14.4 Behavioral coverage of the boundary
+
+The trust boundary above is not asserted by documentation alone: the POSIX
+battery (PP3–PP6b, PP7a–PP7h, PP8a–PP8g, PP9a–PP9e, PP12) enforces the
+permission topology live on Debian with real identities; the processor suite
+(66 checks) covers forged results, identity conflicts, quarantine and
+fail-closed guards at library level; the client-side SR/JR/WF suites enforce
+absence-is-never-success on Windows. PP13a/PP13b remain BLOCKED until the
+unit is actually installed — accurately, never as a pass.
+
+## 15. Test-only installation procedure (Step 69B.2 section 11 — GENERATED,
+## NOT EXECUTED; human-operator runbook for the DISPOSABLE test environment only)
+
+**Scope guard:** this procedure targets the owner's DISPOSABLE test container
+ABServers-Release-Test (10.0.0.149) ONLY. **Production Web-Server 10.0.0.148
+must never be targeted by this procedure** — every step below verifies the
+target host identity before acting and refuses to continue if the target is not
+the disposable test environment. No step may ever be run against 10.0.0.148.
+This task generated the procedure; it did NOT execute any of it.
+
+Default mode is PLAN/VERIFY: the operator reviews the plan and runs the
+verification steps first. APPLY happens only on an explicit human action,
+never automatically, and never as part of the guided release workflow.
+
+1. **Preconditions (verify, read-only).** Confirm the target host is the
+   disposable test container (hostname ABServers-Release-Test / 10.0.0.149);
+   confirm Python 3.13.x, `setpriv`, `getfacl`/`setfacl`; snapshot a clean
+   baseline (file list + SHA-256 manifest) of everything the procedure will
+   touch. Refuse to continue if the target is not the disposable environment.
+2. **Disposable trust material ONLY.** Generate a disposable RSA key pair
+   INSIDE the test container for test-origin signature verification
+   (`keyOrigin="test"`); production private keys are never touched, copied,
+   referenced or generated. The embedded production PUBLIC trust key
+   `/opt/abservers/keys/disk-analyzer.xml` is PRESERVATION-ONLY and is never
+   replaced, re-permissioned or removed.
+3. **Identities.** Create the proposed test identities with the confirmed
+   free IDs (owner confirmed 2026-12-18: UID 1002, GID 1002, GID 1003 —
+   recheck before applying): `abresults` (no shell, no sudo) and group
+   `abrelease-read`; grant the test uploader (abdeploy-equivalent) membership.
+4. **Hierarchy.** Create the production-mirroring hierarchy exactly as §3
+   documents (staging 0750 abdeploy:abdeploy; requests/ 2750 setgid + default
+   ACL; results/ root 0755 parent; results/disk-analyzer/ 2750
+   abresults:abrelease-read; rejected/ 0700). Restrictive staging modes are
+   PRESERVED, never loosened.
+5. **Deploy + enable.** Copy the repository processor to the test path
+   `/opt/abservers/scripts/ab-disk-results-process.py` (root:root 0755,
+   SHA-256 recorded); install the two template units from §5 after review;
+   `systemctl daemon-reload`; enable the `.path` unit. Existing validation/
+   rehearse units and the signed-validation override are NOT modified.
+6. **Verify.** Run the POSIX battery and the contract/zip/processor/rehearsal
+   suites AS the simulated identities; confirm PP13a/PP13b transition from
+   BLOCKED to PASS only when the unit is genuinely installed; run the §10
+   negative tests (uploader cannot write the protected area; writer cannot
+   write staging; symlink never trusted; malformed request quarantined, never
+   PASS).
+7. **Rollback / cleanup.** Disable the units; remove ONLY the paths created in
+   steps 3–5; restore anything backed up in step 1 with SHA-256 verification;
+   never roll back by touching unrelated files, `/var/www/abservers.com/`, the
+   signed-validation override or the public trust key. The Windows integration
+   gate stays DISABLED (default) throughout — enablement is a separate, later,
+   explicit human action (`Manage-Release.ps1 -Action enable-server-integration`)
+   and is NOT part of this test-only procedure.
 
 ---
 

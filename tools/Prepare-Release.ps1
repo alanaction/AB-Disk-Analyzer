@@ -499,7 +499,9 @@ try {
     try {
         Write-TextNoBom -Path $clFile -Text ($changelogLines -join "`r`n")
         $nmExit = 1
-        & (Join-Path $PSScriptRoot 'New-UpdateManifest.ps1') -Version $targetVersion -OutputPath $manifestOut -DownloadUrl $downloadUrl -ReleaseNotesUrl $ReleaseConfig.ReleaseNotesUrl -ChangelogFile $clFile -PackagePath $exeOut
+        # STEP 69B.2: -ZipPath authenticates the portable ZIP in the signed manifest
+        # (optional zipSha256/zipSize pair, all-or-nothing; signature covers all bytes).
+        & (Join-Path $PSScriptRoot 'New-UpdateManifest.ps1') -Version $targetVersion -OutputPath $manifestOut -DownloadUrl $downloadUrl -ReleaseNotesUrl $ReleaseConfig.ReleaseNotesUrl -ChangelogFile $clFile -PackagePath $exeOut -ZipPath $zipOut
         $nmExit = $LASTEXITCODE
         if ($nmExit -ne 0) { Fail-Prepare 'manifest generation failed.' 4 }
     }
@@ -516,7 +518,23 @@ try {
     if ($mJson.sha256 -ne (Get-Sha256Hex $exeOut)) { Fail-Prepare 'manifest executable checksum mismatch.' 4 }
     if ([long]$mJson.fileSize -ne (Get-Item -LiteralPath $exeOut).Length) { Fail-Prepare 'manifest executable size mismatch.' 4 }
     if ($mJson.downloadUrl -notmatch ([regex]::Escape($exeName) + '$')) { Fail-Prepare 'manifest downloadUrl does not reference the EXE.' 4 }
-    Write-Check 'Manifest contract' 'PASS' 'fields present; version/checksum/size/downloadUrl correct'
+    # STEP 69B.2: the authenticated ZIP pair must be present, complete and byte-true.
+    $zipShaField = $null
+    $zipSizeField = $null
+    if ($mJson.PSObject.Properties['zipSha256']) { $zipShaField = [string]$mJson.zipSha256 }
+    if ($mJson.PSObject.Properties['zipSize']) { $zipSizeField = [long]$mJson.zipSize }
+    if (($null -eq $zipShaField) -xor ($null -eq $zipSizeField)) {
+        Fail-Prepare 'manifest portable-ZIP metadata is partial (zipSha256/zipSize must appear together).' 4
+    }
+    if ($null -ne $zipShaField) {
+        if ($zipShaField -notmatch '^[0-9a-fA-F]{64}$') { Fail-Prepare 'manifest zipSha256 is not 64 hexadecimal characters.' 4 }
+        # Normalize BOTH sides: the manifest field is UPPERCASE by convention while
+        # Get-Sha256Hex returns lowercase hex — a case-sensitive comparison of the
+        # raw values would never match (observed in P3).
+        if ($zipShaField.ToUpperInvariant() -cne (Get-Sha256Hex $zipOut).ToUpperInvariant()) { Fail-Prepare 'manifest zipSha256 does not match the actual ZIP bytes.' 4 }
+        if ($zipSizeField -ne (Get-Item -LiteralPath $zipOut).Length) { Fail-Prepare 'manifest zipSize does not match the actual ZIP byte length.' 4 }
+    }
+    Write-Check 'Manifest contract' 'PASS' 'fields present; version/checksum/size/downloadUrl correct; authenticated ZIP pair complete and byte-true'
 
     # ---------- RELEASE-NOTES.md + RELEASE-SUMMARY.json -----------------------------------------------------------------------------
 

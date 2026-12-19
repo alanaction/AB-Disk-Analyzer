@@ -3,9 +3,12 @@
 Status: the Windows CLIENT side of Step 69B.1 is IMPLEMENTED and regression-tested,
 but production integration is **DISABLED BY DEFAULT** and stays disabled until the
 server infrastructure described in §2.4 exists and is explicitly enabled by a human
-(operator gate, `Manage-Release.ps1 -Action enable-server-integration`). The server
-infrastructure itself is PROPOSED — nothing in this document has been deployed to
-abservers.com, and no systemd unit in server\linux\systemd\ is installed. Sections
+(operator gate, `Manage-Release.ps1 -Action enable-server-integration`). As of Step
+69B.2 (2026-12-19) the server-side Python components (request intake, result store,
+portable-ZIP verification, protected results processor, deployment rehearsal) are
+IMPLEMENTED IN THIS REPOSITORY and regression-tested — but NOTHING has been deployed
+to abservers.com, no systemd unit in server\linux\systemd\ is installed, no account
+or permission exists on any server, and the integration gate stays DISABLED. Sections
 marked PROPOSED require an explicit future implementation request before any server
 change.
 
@@ -245,12 +248,23 @@ server\linux\INSTALLATION-PLAN.md §§2-3, 7-8.
   that a disabled gate produces zero stub traffic and a forged local journal can never
   fabricate a server outcome (SR9/JR9).
 
-## 3. PROPOSED: backward-compatible ZIP trust mechanism
+## 3. Backward-compatible ZIP trust mechanism (IMPLEMENTED IN REPOSITORY TOOLING —
+## Step 69B.2; production manifest emission still requires explicit human approval)
 
 Problem (task section 11): the production update manifest (latest.json) authenticates
 the standalone EXE only. The ZIP (ABDiskAnalyzer-<v>-win-x64.zip, containing the
 unversioned ABDiskAnalyzer.exe) is staged and published but is NOT covered by the
 signed manifest, so a ZIP-only consumer currently has no cryptographic anchor.
+
+STATUS (Step 69B.2, 2026-12-19): the mechanism below is IMPLEMENTED AND TESTED IN
+THIS REPOSITORY — tools\New-UpdateManifest.ps1 emits the OPTIONAL zipSha256/zipSize
+fields from the ACTUAL ZIP bytes, tools\Test-UpdateManifest.ps1 validates them, and
+HV1/HV2 (tools\Test-HistoricalUpdaterCompat.ps1) prove against the ACTUAL released
+v1.2.0 updater source (historical commit
+7085a129382fe567cf5e9c735fa6caa880ba2919) that older clients TOLERATE the additional
+fields. Server-side ZIP verification exists as server\linux\ab_zip_verify.py (47/0
+checks). NO official production candidate may be prepared during Step 69B.2, and no
+production manifest is changed by this task.
 
 Current ZIP contract (IMPLEMENTED, enforced by Prepare-Release.ps1 and the
 Stage-Release.ps1 -IncludeZip preflight): the ZIP contains exactly one entry named
@@ -264,15 +278,19 @@ PROPOSED mechanism (backward compatible, no contract break):
    new fields are authenticated by the EXISTING signature - no new signature, no new
    key, no new trust anchor.
 3. Backward compatibility: existing 1.2.0/1.2.1 clients ignore unknown top-level
-   fields (manifest field validation in Services\Updates must be confirmed to TOLERATE
-   additional fields - this is a future verification item, not assumed). Older clients
-   therefore keep working unchanged against a newer manifest.
+   fields. This is NO LONGER AN ASSUMPTION: HV1/HV2 (Step 69B.2) prove it against the
+   actual released v1.2.0 updater source checked out from the historical commit — the
+   historical parser accepts the legacy field set, tolerates the additional ZIP fields
+   and unknown members, and still rejects invalid identity. Older clients therefore keep
+   working unchanged against a newer manifest.
 4. Forward use: a future ZIP-based installer verifies the downloaded ZIP's SHA-256
    against the authenticated manifest field BEFORE running it. Until then, the ZIP is
    distributed but not machine-trusted; documentation must say so.
-5. No production manifest contract change happens in Step 69B.1. The change is applied
-   only with explicit user approval, via tools\New-UpdateManifest.ps1, and verified by
-   tools\Test-UpdateManifest.ps1.
+5. No production manifest contract change happens in Step 69B.1 or in Step 69B.2. The
+   change is applied only with explicit user approval, via tools\New-UpdateManifest.ps1,
+   and verified by tools\Test-UpdateManifest.ps1. Step 69B.2 adds the generator/validator
+   support and the historical-compatibility proof; emitting the fields into an OFFICIAL
+   production manifest remains a future, explicitly authorized action.
 
 ## 4. PROPOSED: website release-metadata contract (future automatic site updates)
 
@@ -328,13 +346,15 @@ PROPOSED contract:
 | Local validation-request record (legacy 12-char IDs) | IMPLEMENTED - informational only, never automated success |
 | Durable staging journal + blocked staging on unresolved state | IMPLEMENTED (Stage-Release.ps1, journal tests JR1-JR17; same-session named mutex prevents concurrent staging bypassing the journal gate) |
 | Integration gate, disabled by default | IMPLEMENTED (SR1, SR2, SR15, SR17, SR18) |
-| Correlated request-file commit | IMPLEMENTED client-side (validate AND rehearsal each mint their own request; SR19/SR20/MG9); server intake is PROPOSED (schema ready in server\linux\) |
+| Correlated request-file commit | IMPLEMENTED client-side (validate AND rehearsal each mint their own request; SR19/SR20/MG9); server intake library + tests exist in server\linux\ (ab_request_intake.py; nothing deployed) |
 | Evidence-based interrupted-staging reconciliation | IMPLEMENTED (Manage-Release.ps1 `-Action reconcile`: authoritative-result correlation, bounded download-back hash verification of remote finals, UNKNOWN preserved when evidence is unavailable; JR11-JR15. Exit codes propagate the evidence outcome since STEP 69B.1.3: 0 = applicable authoritative verification succeeded, 1 = authoritative/confirmed integrity failure, 3 = unresolved/pending; a COMPLETED journal can therefore never exit 0 on local transfer alone; JR16-JR17) |
 | Result store concurrency (serialized mutations, conflicting-identity refusal) | IMPLEMENTED in server\linux\ab_result_store.py (inter-process store lock; CC1-CC6e) |
 | Published result file permissions (abresults:abrelease-read 0640, umask-proof) | IMPLEMENTED in ab_result_store.py publication policy; the production deployment of the group/area is PROPOSED - NOT INSTALLED |
 | Protected results area + restricted writer identity (section 2.3/2.4) | PROPOSED - NOT INSTALLED (server\linux\INSTALLATION-PLAN.md) |
-| `/opt/abservers/scripts/ab-disk-results-process.py` | **FUTURE INTEGRATION DEPENDENCY - NOT IMPLEMENTED, deliberately not fabricated** (interface contract + production-script collection list: INSTALLATION-PLAN.md §12) |
-| Server request intake / result store (Python) | PROPOSED - library + tests exist (server\linux\), nothing deployed |
-| ZIP trust fields in latest.json (section 3) | PROPOSED - requires explicit approval |
+| `/opt/abservers/scripts/ab-disk-results-process.py` | IMPLEMENTED IN REPOSITORY as server\linux\ab_disk_results_process.py (Step 69B.2 section 6; 66/0 checks) — **NOT INSTALLED on any server**; deployment remains a future human-executed action (INSTALLATION-PLAN.md §9/§12) |
+| Server request intake / result store (Python) | Library + tests exist and are regression-tested (server\linux\), nothing deployed |
+| Server-side portable-ZIP verification | IMPLEMENTED IN REPOSITORY as server\linux\ab_zip_verify.py (Step 69B.2 section 5; 47/0 checks) — not deployed |
+| Deployment rehearsal engine | IMPLEMENTED IN REPOSITORY as server\linux\ab_deployment_rehearsal.py (Step 69B.2 section 8; 142/0 checks) — not deployed |
+| ZIP trust fields in latest.json (section 3) | IMPLEMENTED IN REPOSITORY TOOLING (optional fields; HV1/HV2 prove historical-client tolerance against the actual released v1.2.0 updater); production manifest emission still requires explicit approval |
 | Website metadata contract (section 4) | PROPOSED - Step 69B+ |
 | Production publication | HUMAN ACTION ONLY, always |

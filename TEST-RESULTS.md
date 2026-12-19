@@ -1,6 +1,66 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
-## Owner-executed Debian findings incorporated; protected-results infrastructure finalized (STEP 69B.1.4) — 2026-12-19 (CURRENT)
+## STEP 69B.2 complete — authenticated ZIP validation, protected results processing, deployment rehearsal — 2026-12-19 (CURRENT)
+
+Application version remains 1.2.1 (no increment), work on development only. No production
+connection, upload, trigger, signing or publication occurred; no production account or
+permission change was made; nothing installed, enabled or published; server-integration
+gate stays DISABLED (its default). No Linux server (production or test container) was
+accessed during this step.
+
+- **Windows-side verification of the Step 69B.2 tooling (2026-12-19, this host):**
+  - `dotnet build ABDiskAnalyzer.slnx -c Release` → **0 warnings, 0 errors**.
+  - Application test suite (`dotnet run --project tests/ABDiskAnalyzer.Tests -c Release`)
+    → **62 passed / 0 failed / 0 skipped**.
+  - Server contract suite (`py -I server/linux/tests/test_contract.py`) → **73 / 0**
+    (PB3/PB5 SKIP on Windows by design; the owner's Linux run records 76/0).
+  - Portable-ZIP verification suite (`py -I server/linux/tests/test_zip_verify.py`) →
+    **47 / 0** (ZV01–ZV15).
+  - Protected results processor suite
+    (`py -I server/linux/tests/test_disk_results_process.py`) → **66 / 0**.
+  - Deployment rehearsal suite (`py -I server/linux/tests/test_deployment_rehearsal.py`)
+    → **142 / 0**.
+  - Release-automation self-test (`tools\Test-ReleaseAutomation.ps1`) → **184 / 184
+    PASS** (was 180; new WF23/WF24 external-stage authoritative-evidence gating and
+    HV1/HV2 historical-updater compatibility proof against the ACTUAL released v1.2.0
+    updater source extracted from historical commit
+    7085a129382fe567cf5e9c735fa6caa880ba2919 — the harness fails closed if that commit
+    is absent; it is present locally).
+  - POSIX permission battery: NOT RUN on this Windows host (exit 2 by design); remains
+    owner-run Linux-only (server/linux/LINUX-TESTING.md).
+  - HV1/HV2 PROVE (not assume) that the optional authenticated zipSha256/zipSize
+    manifest fields are tolerated by the released client: the exact released v1.2.0
+    updater source is extracted from the historical commit and exercised against the
+    new manifest shape. No official production candidate was prepared during 69B.2.
+- **Remaining Linux-only tests:** the POSIX permission battery (PP13a/PP13b transition
+  from BLOCKED to PASS once the processor is installed on a test server) and the
+  owner-executed contract/battery confirmation run on the isolated Debian container.
+
+## Owner-executed Linux confirmation of the COMMITTED harness — 2026-12-19
+
+- **OWNER-EXECUTED Linux results against the UNMODIFIED committed harness from 5368566
+  (2026-12-19, isolated Debian container ABServers-Release-Test, IP 10.0.0.149,
+  Debian 13.8, Python 3.13.5, unprivileged Proxmox LXC, ZFS-backed storage, functional
+  POSIX ACL):**
+  - Server contract suite, executed as an unprivileged user:
+    `python3 -I server/linux/tests/test_contract.py` → **76 passed — 0 failures**.
+  - POSIX permission battery, executed as root:
+    `sudo -H python3 -I server/linux/tests/test_posix_permissions.py` →
+    **47 passed — 0 failures — 2 BLOCKED**. The two BLOCKED lines are PP13a/PP13b: the
+    production results processor (`ab-disk-results-process.py`) does not exist yet and the
+    results-writer systemd unit is not installed — these are ACCURATE pre-installation
+    status reports, not harness defects (INSTALLATION-PLAN.md §12 documents the processor
+    as a future integration dependency, deliberately not fabricated).
+  - This CONFIRMS the committed harness corrections from STEP 69B.1.4 behave correctly on
+    real Linux. The earlier 44/1 result recorded below was produced on a temporarily
+    corrected LOCAL copy and is preserved verbatim as history; it is superseded for
+    current-state purposes by this 47/0/2-BLOCKED run of the committed harness.
+- **STEP 69B.2** (authenticated portable ZIP validation, protected server results
+  processing, deployment rehearsal) completed the same day as repository development and
+  isolated testing only — final Windows-side results recorded in the CURRENT section
+  above; no server installation occurred, version stays 1.2.1.
+
+## Owner-executed Debian findings incorporated; protected-results infrastructure finalized (STEP 69B.1.4) — 2026-12-19
 
 Application version remains 1.2.1 (no increment), NO application source file was modified,
 work on development only. No production connection, upload, trigger, signing or

@@ -35,7 +35,14 @@ param(
     # SEAM-ONLY switch (Step 69A.1): allows file:/// URLs for downloadUrl /
     # releaseNotesUrl so the automated test harness can exercise the full contract
     # offline. Defaults to OFF; production callers must never pass it.
-    [switch]$AllowFileScheme
+    [switch]$AllowFileScheme,
+
+    # STEP 69B.2: when supplied, the manifest's OPTIONAL authenticated ZIP fields
+    # (zipSha256/zipSize) are cross-checked against the ACTUAL final archive bytes.
+    # A manifest carrying the ZIP pair without this cross-check still passes the
+    # field rules (legacy signed releases remain valid); with -ZipPath the bytes
+    # must match exactly, and a PARTIAL pair is always refused.
+    [string]$ZipPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -158,6 +165,60 @@ foreach ($urlField in 'downloadUrl', 'releaseNotesUrl') {
 $changelogCount = @($manifest.changelog).Count
 if ($changelogCount -gt 200) {
     $failures.Add('changelog contains more than 200 entries.')
+}
+
+# ---------- 4. STEP 69B.2: authenticated portable ZIP metadata (OPTIONAL pair) ----------
+#
+# Rules (all fail closed):
+#   * zipSha256 and zipSize are an ALL-OR-NOTHING pair — a partial pair is refused.
+#   * zipSha256 must be 64 hexadecimal characters; zipSize must be a positive integer.
+#   * When -ZipPath is supplied the pair must match the ACTUAL archive bytes exactly.
+#   * A manifest WITHOUT the pair stays valid under the historical contract; ZIP
+#     authentication is then simply unavailable (reported, never claimed).
+
+$hasZipSha = $null -ne $manifest.PSObject.Properties['zipSha256'] -and $null -ne $manifest.zipSha256
+$hasZipSize = $null -ne $manifest.PSObject.Properties['zipSize'] -and $null -ne $manifest.zipSize
+
+if ($hasZipSha -xor $hasZipSize) {
+    $failures.Add('partial portable-ZIP metadata: zipSha256 and zipSize must be present together (all-or-nothing pair).')
+}
+elseif ($hasZipSha -and $hasZipSize) {
+    $zipFieldFailuresBefore = $failures.Count
+    $zipShaField = [string]$manifest.zipSha256
+    if ($zipShaField -notmatch '^[0-9a-fA-F]{64}$') {
+        $failures.Add('zipSha256 is not a 64-character hexadecimal digest.')
+    }
+    $zipSizeField = -1
+    if (-not [long]::TryParse([string]$manifest.zipSize, [ref]$zipSizeField) -or $zipSizeField -le 0) {
+        $failures.Add('zipSize must be a positive integer (the exact ZIP byte length).')
+    }
+    if ($failures.Count -eq $zipFieldFailuresBefore) {
+        # Field rules passed; optionally cross-check against the actual archive bytes.
+        if ($ZipPath) {
+            if (-not (Test-Path -LiteralPath $ZipPath -PathType Leaf)) {
+                $failures.Add("-ZipPath was supplied but the archive does not exist: $ZipPath")
+            }
+            else {
+                $actualZipSha = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToUpperInvariant()
+                $actualZipSize = (Get-Item -LiteralPath $ZipPath).Length
+                if (($zipShaField.ToUpperInvariant()) -cne $actualZipSha) {
+                    $failures.Add(("zipSha256 does not match the actual ZIP bytes (manifest '{0}' vs archive '{1}')." -f $zipShaField, $actualZipSha))
+                }
+                if ($zipSizeField -ne $actualZipSize) {
+                    $failures.Add(("zipSize ({0}) does not match the actual ZIP byte length ({1})." -f $zipSizeField, $actualZipSize))
+                }
+                if ($failures.Count -eq $zipFieldFailuresBefore) {
+                    Write-Host ('[OK] Authenticated ZIP metadata matches the actual archive ({0} bytes).' -f $actualZipSize) -ForegroundColor Green
+                }
+            }
+        }
+        else {
+            Write-Host '[OK] Authenticated ZIP metadata present (pair complete; not cross-checked against archive bytes — pass -ZipPath to verify).' -ForegroundColor Green
+        }
+    }
+}
+else {
+    Write-Host '[NOTE] Legacy manifest: no authenticated ZIP metadata (zipSha256/zipSize absent). ZIP authentication is UNAVAILABLE for this release — reported, never claimed.' -ForegroundColor Yellow
 }
 
 if ($failures.Count -gt 0) {

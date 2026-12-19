@@ -9,10 +9,14 @@
 #
 # BEFORE THIS TEMPLATE IS USED, the installation plan must supply:
 #   1. the restricted service account (proposed: 'abresults', no login shell,
-#      no sudo) and its UID (proposed 1002),
-#   2. the processing script that consumes validated requests and emits results
-#      (NOT invented here - see INSTALLATION-PLAN.md "Missing production
-#      information"),
+#      no sudo) and its UID (proposed 1002; owner confirmed UID 1002 /
+#      GID 1002 / GID 1003 available on 2026-12-18 - recheck before install),
+#   2. deployment of the processing script that consumes validated requests and
+#      emits results. The processor IS IMPLEMENTED IN THIS REPOSITORY
+#      (server/linux/ab_disk_results_process.py, tested by
+#      tests/test_disk_results_process.py, Step 69B.2) but is NOT INSTALLED on
+#      any server; installation is a future human-executed action described in
+#      INSTALLATION-PLAN.md §9/§12. Nothing here fabricates the deployed file,
 #   3. confirmation of the effective User= of the existing
 #      abservers-validate.service / abservers-rehearse.service units.
 #      PARTIALLY RESOLVED (owner read-only assessment, 2026-12-18):

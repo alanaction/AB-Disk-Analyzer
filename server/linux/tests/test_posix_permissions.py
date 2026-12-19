@@ -148,13 +148,23 @@ not yet been run on Linux; a fresh owner-executed run is required):
   * SYSTEMD VERIFICATION PP13 (section 5): split into PP13a (static unit
     validation with systemd-analyze, when available) and PP13b (installed-
     service readiness: every ExecStart executable exists and is executable).
-    The documented future processor dependency
-    (/opt/abservers/scripts/ab-disk-results-process.py, INSTALLATION-PLAN.md
-    §12 - deliberately NOT implemented) is reported accurately as BLOCKED
-    pre-installation: BLOCKED is never counted as a passing check, unrelated
-    systemd verification errors remain hard failures, and readiness becomes a
-    hard requirement at installation approval. No dummy processor is created
-    and no executable is fabricated to force a result.
+    The processor dependency
+    (/opt/abservers/scripts/ab-disk-results-process.py) now EXISTS IN THIS
+    REPOSITORY (server/linux/ab_disk_results_process.py, implemented and
+    tested in Step 69B.2) but is NOT INSTALLED on any server; its absence at
+    the production path is reported accurately as BLOCKED pre-installation:
+    BLOCKED is never counted as a passing check, unrelated systemd verification
+    errors remain hard failures, and readiness becomes a hard requirement at
+    installation approval. No dummy processor is created and no executable is
+    fabricated to force a result.
+
+Step 69B.2 wording update (2026-12-19): the PP13a/PP13b BLOCKED rationales
+previously described the processor as a "documented missing future processor
+- deliberately NOT implemented". That is no longer accurate: the processor is
+now implemented and covered by its own suite (tests/test_disk_results_process.py,
+66 checks) inside this repository. What remains true pre-installation is that
+the unit is not installed and the production path /opt/abservers/scripts/
+ab-disk-results-process.py does not exist yet. BLOCKED semantics are unchanged.
 
 Exit codes: 0 = all executed tests passed; 1 = failure; 2 = environment
 insufficient (recorded as NOT RUN, never as a pass). BLOCKED lines are a
@@ -770,11 +780,13 @@ def main():
         # ---- PP13 (Step 69B.1.4 section 5): SPLIT into distinct checks.
         # PP13a = static unit validation of the template itself; PP13b =
         # installed-service readiness. Permission testing (PP0-PP12/PP14) is
-        # already a separate concern. Pre-installation the documented future
-        # processor /opt/abservers/scripts/ab-disk-results-process.py does not
-        # exist; its absence is reported accurately as BLOCKED - never
-        # suppressed, never counted as a passing check, and never worked around
-        # with a dummy processor or a fabricated executable.
+        # already a separate concern. The processor exists IN THIS REPOSITORY
+        # (server/linux/ab_disk_results_process.py, Step 69B.2) but is NOT
+        # INSTALLED: pre-installation the production path
+        # /opt/abservers/scripts/ab-disk-results-process.py does not exist, and
+        # that absence is reported accurately as BLOCKED - never suppressed,
+        # never counted as a passing check, and never worked around with a dummy
+        # processor or a fabricated executable.
         template = os.path.join(os.path.dirname(os.path.dirname(
             os.path.abspath(__file__))), "systemd",
             "ab-disk-results-writer.service")
@@ -802,12 +814,13 @@ def main():
                 if not foreign:
                     blocked.append(
                         "PP13a static unit validation: systemd-analyze verify failed "
-                        "with findings concerning ONLY the documented missing future "
-                        "processor %s - expected pre-installation, reported accurately "
-                        "as BLOCKED, never as a pass (%s)"
+                        "with findings concerning ONLY the repository-implemented "
+                        "processor that is NOT YET INSTALLED at %s - expected "
+                        "pre-installation, reported accurately as BLOCKED, never as a "
+                        "pass (%s)"
                         % (processor_path, "; ".join(findings) or "no findings"))
-                    print("BLOCKED PP13a: only the documented missing future processor "
-                          "%s was reported by systemd-analyze verify (expected before "
+                    print("BLOCKED PP13a: only the not-yet-installed processor %s was "
+                          "reported by systemd-analyze verify (expected before "
                           "installation)." % processor_path)
                 else:
                     check("PP13a results-writer service template validates cleanly "
@@ -825,11 +838,13 @@ def main():
         # with probes first (missing path -> not ready, a real executable ->
         # ready, a non-executable file -> not ready), so the evaluator itself can
         # never pass a missing or non-executable processor. Pre-installation the
-        # unit is not installed and the processor is absent BY DESIGN
-        # (INSTALLATION-PLAN.md section 12) -> BLOCKED, never a pass. Once the
-        # unit IS installed, an absent or non-executable ExecStart target is a
-        # hard failure. FULL systemd verification remains a mandatory requirement
-        # before installation approval.
+        # unit is not installed and the production path
+        # /opt/abservers/scripts/ab-disk-results-process.py does not exist yet
+        # (the processor is implemented IN THIS REPOSITORY but not deployed)
+        # -> BLOCKED, never a pass. Once the unit IS installed, an absent or
+        # non-executable ExecStart target is a hard failure. FULL systemd
+        # verification remains a mandatory requirement before installation
+        # approval.
         def readiness_ok(path):
             return os.path.isfile(path) and os.access(path, os.X_OK)
 
@@ -859,13 +874,14 @@ def main():
             blocked.append(
                 "PP13b installed-service readiness is BLOCKED pre-installation: the "
                 "ab-disk-results-writer.service unit is not installed and its "
-                "ExecStart target %s is absent BY DESIGN (INSTALLATION-PLAN.md "
-                "section 12 documents the future processor). It is never fabricated "
-                "to force a result; full systemd verification is a mandatory "
-                "requirement before installation approval." % processor_path)
+                "ExecStart target %s does not exist yet (the processor is implemented "
+                "in this repository - server/linux/ab_disk_results_process.py - but "
+                "is not deployed to any server). It is never fabricated to force a "
+                "result; full systemd verification is a mandatory requirement before "
+                "installation approval." % processor_path)
             print("BLOCKED PP13b: ab-disk-results-writer.service is not installed and "
-                  "the documented future processor %s is absent by design (never "
-                  "fabricated)." % processor_path)
+                  "the production processor path %s does not exist yet (repository "
+                  "implementation not deployed; never fabricated)." % processor_path)
 
         # PP14: RESTRICTIVE PERMISSION PRESERVATION after the whole battery
         # (Step 69B.1.3 section 3): no check above loosened a production-shape

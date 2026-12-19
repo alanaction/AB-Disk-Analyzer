@@ -175,18 +175,22 @@ map, VERSIONING.md for the versioning policy, DEPLOYMENT.md for the production t
   design (never loosened), and protected-area read access for abdeploy is granted
   through a dedicated read-only group abrelease-read (results dir abresults:
   abrelease-read 2750, published result files 0640, umask-proof publication
-  policy in ab_result_store.py), never world bits. The future
-  /opt/abservers/scripts/ab-disk-results-process.py is a DOCUMENTED future
-  integration dependency (interface contract + production-script collection
-  list: server\linux\INSTALLATION-PLAN.md §12) — NOT implemented, deliberately
-  not fabricated.
+  policy in ab_result_store.py), never world bits. The protected results processor
+  (production path /opt/abservers/scripts/ab-disk-results-process.py) is now
+  IMPLEMENTED IN THIS REPOSITORY as server\linux\ab_disk_results_process.py (66
+  regression checks) but is NOT INSTALLED on any server; installation remains a
+  future human-executed action (interface contract + production-script collection
+  list: server\linux\INSTALLATION-PLAN.md §12/§15). The production script itself
+  is deliberately not fabricated.
 - Website automation roadmap (RECORDED 2026-12-18 — DESIGN ONLY; no website
   change is made before its own phase authorization): production website is static
   HTML maintained under the webadmin account (root /var/www/abservers.com/, product
   page /var/www/abservers.com/tools/disk-analyzer/index.html, public URL
   https://abservers.com/tools/disk-analyzer/; nine WebP screenshots; MiniRack
   deferred — never restored to the homepage without owner approval). Phases:
-  STEP 69B.2 (authenticated ZIP validation + deployment rehearsal), 69B.3
+  STEP 69B.2 (authenticated ZIP validation + deployment rehearsal — DONE as
+  repository development and isolated testing on 2026-12-19; server installation,
+  gate enablement and end-to-end rehearsal remain human-executed and pending), 69B.3
   (version-controlled website source + auto-generated release content: version,
   date, EXE/ZIP URLs, sizes, SHA-256s, What's New, notes, history, homepage
   metadata, SEO — rendered from the SIGNED manifest per
@@ -199,13 +203,18 @@ map, VERSIONING.md for the versioning policy, DEPLOYMENT.md for the production t
   publication; unrelated website content protected; no unrestricted production
   website access for Claude; production publication always requires explicit human
   authorization. See ROADMAP.md + RELEASE-AUTOMATION.md §4a.
-- Self-test: tools\Test-ReleaseAutomation.ps1 (180 tests — V1–V10, C1–C5, P1–P6, SG1–SG7,
+- Self-test: tools\Test-ReleaseAutomation.ps1 (184 tests — V1–V10, C1–C5, P1–P6, SG1–SG7,
   EV1–EV7 executable-version comparison, S1–S36 staging incl. failure-recovery,
   fail-closed listing, trigger preservation and Windows OpenSSH client listing shapes
-  + final size-verification recovery routing, MG1–MG9 release manager, WF1–WF22
+  + final size-verification recovery routing, MG1–MG9 release manager, WF1–WF24
   fail-closed guided workflow (pending external stages, dependency invalidation,
   corrupt-state quarantine, strict verification, identity-evidence preservation across
-  resumes, forged-state refusal, WF21–WF22 interrupted-staging crash-window recovery),
+  resumes, forged-state refusal, WF21–WF22 interrupted-staging crash-window recovery,
+  WF23–WF24 external-stage authoritative-evidence gating — an enabled gate advances an
+  external stage ONLY on a fully correlated server PASS; absence never succeeds),
+  HV1–HV2 historical-updater compatibility — the ACTUAL released v1.2.0 client source is
+  extracted from its historical commit and proven to tolerate the optional authenticated
+  ZIP manifest fields; the harness fails closed if that commit is absent),
   RS1–RS9 signing-receipt parser fail-closed battery +
   ISE signing refusal, TP1–TP20 production HTTPS
   verification + canonical ZIP URL contract + strict-mode candidate/product-page

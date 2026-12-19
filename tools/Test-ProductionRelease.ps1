@@ -19,8 +19,13 @@
          no port/userinfo/query/fragment, exact filename pin). The ZIP entry is streamed
          with an enforced UNCOMPRESSED byte cap (decompression-bomb defence) and the
          embedded executable's size + SHA-256 must match the authenticated standalone exe.
-         LIMITATION: the v1.2.0 production manifest authenticates the EXE, NOT the ZIP;
-         ZIP provenance rests on the embedded-exe identity check, never the manifest.
+         LIMITATION (legacy releases): the v1.2.0 production manifest authenticates the
+         EXE, NOT the ZIP; ZIP provenance then rests on the embedded-exe identity check,
+         never the manifest (reported PENDING, never claimed). ZIP-ENABLED releases
+         (STEP 69B.2) carry the optional authenticated pair zipSha256/zipSize in the
+         SIGNED manifest: when present the pair must be complete and well-formed, and the
+         downloaded production ZIP must match BOTH values exactly (fail closed). A partial
+         pair (exactly one field) is a hard failure.
       6. When a local prepared candidate exists, downloaded hashes are compared against it
          (a production OLDER than the local candidate is reported as PENDING, never FAIL -
          a prepared candidate must not be compared as "wrong" against the old baseline).
@@ -403,6 +408,55 @@ try {
             }
         } else {
             Report 'NOT RUN' 'Portable ZIP verification' 'ZIP URL not published in manifest (the v1.2.0 production manifest authenticates the EXE, not the ZIP)'
+        }
+
+        # --- 4b. Authenticated portable ZIP metadata (STEP 69B.2 section 4) ------------------
+        # ZIP-enabled signed manifests carry the OPTIONAL authenticated pair
+        # zipSha256/zipSize (the detached signature covers the complete manifest
+        # bytes, so both fields are authenticated before ANY of this runs). Rules:
+        #   - the pair is all-or-nothing: exactly one field present is a FAIL;
+        #   - both present: zipSha256 must be 64 hex, zipSize a positive integer,
+        #     and the DOWNLOADED production ZIP must match BOTH exactly (fail closed);
+        #   - absent: legacy release authenticating the EXE only - reported as such,
+        #     ZIP provenance then rests on the embedded-exe identity check above.
+        $zipShaField = $null
+        $zipSizeField = $null
+        if ($manifest.PSObject.Properties['zipSha256']) { $zipShaField = [string]$manifest.zipSha256 }
+        if ($manifest.PSObject.Properties['zipSize']) { $zipSizeField = [string]$manifest.zipSize }
+        if (($null -eq $zipShaField) -xor ($null -eq $zipSizeField)) {
+            Report 'FAIL' 'Authenticated ZIP metadata pair' 'manifest carries only ONE of zipSha256/zipSize - partial authenticated metadata is refused'
+        } elseif ($null -ne $zipShaField) {
+            $pairOk = $true
+            if ($zipShaField -notmatch '^[0-9a-fA-F]{64}$') {
+                Report 'FAIL' 'Authenticated ZIP metadata format' ("manifest zipSha256 '{0}' is not 64 hex characters" -f $zipShaField)
+                $pairOk = $false
+            } else {
+                Report 'PASS' 'Authenticated ZIP metadata format' ("zipSha256 present (64 hex); zipSize={0}" -f $zipSizeField)
+            }
+            $zipSizeVal = [long]0
+            if (-not [long]::TryParse($zipSizeField, [ref]$zipSizeVal) -or $zipSizeVal -le 0) {
+                Report 'FAIL' 'Authenticated ZIP metadata format' ("manifest zipSize '{0}' is not a positive integer" -f $zipSizeField)
+                $pairOk = $false
+            }
+            if ($pairOk) {
+                if (-not $downloadedZipSha) {
+                    Report 'NOT RUN' 'Authenticated ZIP hash vs manifest' 'manifest authenticates the ZIP but no production ZIP was fetched (ZIP URL contract failed or absent)'
+                } elseif ($downloadedZipSha -eq $zipShaField) {
+                    Report 'PASS' 'Authenticated ZIP hash vs manifest' $zipShaField
+                } else {
+                    Report 'FAIL' 'Authenticated ZIP hash vs manifest' ("manifest={0} downloaded={1}" -f $zipShaField, $downloadedZipSha)
+                }
+                $zipFileSize = if (Test-Path -LiteralPath $zipPath) { (Get-Item -LiteralPath $zipPath).Length } else { -1 }
+                if ($zipFileSize -lt 0) {
+                    Report 'NOT RUN' 'Authenticated ZIP size vs manifest' 'production ZIP was not downloaded'
+                } elseif ($zipFileSize -eq $zipSizeVal) {
+                    Report 'PASS' 'Authenticated ZIP size vs manifest' ("{0}" -f $zipFileSize)
+                } else {
+                    Report 'FAIL' 'Authenticated ZIP size vs manifest' ("manifest={0} downloaded={1}" -f $zipSizeVal, $zipFileSize)
+                }
+            }
+        } else {
+            Report 'PENDING' 'Authenticated ZIP metadata' 'manifest carries no zipSha256/zipSize pair (legacy release - ZIP provenance rests on the embedded-exe identity check, never claimed from the manifest)'
         }
 
         # --- 5. Local candidate comparison (when a candidate exists) --------------------------
