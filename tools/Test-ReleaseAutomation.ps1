@@ -4041,12 +4041,14 @@ Invoke-Test 'JR2 reconcile leaves a COMPLETED journal untouched' {
     $before = [System.IO.File]::ReadAllText($journalPath)
     $r = Invoke-ManagerActionWithStub 'reconcile' $f.Ws $f.Fx
     $problems = @()
-    if ($r.Exit -ne 0) { $problems += ("exit {0}" -f $r.Exit) }
+    # STEP 69B.1.3 section 4: a COMPLETED journal is a LOCAL transfer record only;
+    # reconciliation must exit 3 (unresolved external evidence), never 0.
+    if ($r.Exit -ne 3) { $problems += ("exit {0}" -f $r.Exit) }
     if ($r.Output -notmatch 'Nothing to reconcile') { $problems += 'missing the COMPLETED notice' }
     $after = [System.IO.File]::ReadAllText($journalPath)
     if ($after -ne $before) { $problems += 'the COMPLETED journal was modified' }
     if (Test-Path -LiteralPath $log) { $problems += 'reconcile connected remotely for a COMPLETED journal' }
-    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'COMPLETED journal preserved verbatim; no remote traffic' } }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'COMPLETED journal preserved verbatim; no remote traffic; exit 3 (local completion is never server success)' } }
     return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
 }
 
@@ -4063,7 +4065,9 @@ Invoke-Test 'JR3 reconcile quarantines an unresolved journal only after RECONCIL
     Write-TextNoBom -Path (Join-Path $staged 'VALIDATE') -Text ('{0}  1.2.0' -f ('b' * 64))
     $r = Invoke-ManagerActionWithStub 'reconcile' $f.Ws $f.Fx @() @('RECONCILE')
     $problems = @()
-    if ($r.Exit -ne 0) { $problems += ("exit {0}" -f $r.Exit) }
+    # STEP 69B.1.3 section 4: quarantining an unresolved journal does NOT establish
+    # server success - the exit code must reflect the unresolved evidence (3).
+    if ($r.Exit -ne 3) { $problems += ("exit {0}" -f $r.Exit) }
     if ($r.Output -notmatch 'INFORMATION ONLY') { $problems += 'remote observations not marked as information-only' }
     if (Test-Path -LiteralPath $journalPath) { $problems += 'the unresolved journal was not moved aside' }
     $quarantined = @(Get-ChildItem -LiteralPath $f.Ws -Filter 'staging-operation.reconciled-*.json' -File)
@@ -4106,7 +4110,9 @@ Invoke-Test 'JR5 a MALFORMED journal is quarantined as corrupt after confirmatio
     [System.IO.File]::WriteAllText($journalPath, '{{{ not json', (New-Object System.Text.UTF8Encoding($false)))
     $r = Invoke-ManagerActionWithStub 'reconcile' $f.Ws $f.Fx @() @('RECONCILE')
     $problems = @()
-    if ($r.Exit -ne 0) { $problems += ("exit {0}" -f $r.Exit) }
+    # STEP 69B.1.3 section 4: quarantining a corrupt journal leaves the external
+    # outcome unresolved - exit 3, never 0.
+    if ($r.Exit -ne 3) { $problems += ("exit {0}" -f $r.Exit) }
     if ($r.Output -notmatch 'MALFORMED') { $problems += 'the malformed journal was not flagged' }
     if (Test-Path -LiteralPath $journalPath) { $problems += 'the malformed journal was not moved aside' }
     if (@(Get-ChildItem -LiteralPath $f.Ws -Filter 'staging-operation.corrupt-*.json' -File).Count -ne 1) { $problems += 'no .corrupt quarantine file' }
@@ -4211,7 +4217,9 @@ Invoke-Test 'JR10 the full recovery chain: blocked staging -> reconcile -> resum
     if ($r2.Exit -eq 0) { $problems += 'staging proceeded despite the unresolved journal' }
     # 3. Human reconciliation quarantines the journal.
     $r3 = Invoke-ManagerActionWithStub 'reconcile' $ctx.Ws $ctx.Fx @() @('RECONCILE')
-    if ($r3.Exit -ne 0) { $problems += ("reconcile exit {0}" -f $r3.Exit) }
+    # STEP 69B.1.3 section 4: reconciliation of an unresolved journal exits 3
+    # (external evidence unresolved), not 0.
+    if ($r3.Exit -ne 3) { $problems += ("reconcile exit {0}" -f $r3.Exit) }
     if (@(Get-ChildItem -LiteralPath $ctx.Ws -Filter 'staging-operation.reconciled-*.json' -File).Count -ne 1) { $problems += 'no quarantined journal after reconciliation' }
     # 4. Resumed staging proceeds and must not duplicate anything remotely.
     $r4 = Invoke-Tool 'Stage-Release.ps1' $ctx.Common
@@ -4313,7 +4321,9 @@ Invoke-Test 'JR12 a remote hash mismatch keeps the reconciled outcome UNKNOWN de
     Write-TextNoBom -Path (Join-Path (Get-StubResultsDir) ('result-' + $script:SRTestId + '.json')) -Text (New-ServerResultDoc -State 'PASS')
     $r = Invoke-ManagerActionWithStub 'reconcile' $ctx.Ws $ctx.Fx @() @('RECONCILE')
     $problems = @()
-    if ($r.Exit -ne 0) { $problems += ("reconcile exit {0}" -f $r.Exit) }
+    # STEP 69B.1.3 section 4: an explicit SHA-256 mismatch against the journal
+    # identity is a CONFIRMED integrity failure - exit 1, not 0.
+    if ($r.Exit -ne 1) { $problems += ("reconcile exit {0}" -f $r.Exit) }
     if ($r.Output -notmatch 'SHA-256 MISMATCH') { $problems += 'missing the hash-mismatch note' }
     if ($r.Output -match 'overall=Validated') { $problems += 'a PASS result alone upgraded the outcome despite the mismatch' }
     if ($r.Output -notmatch 'overall=Unknown') { $problems += 'the outcome was not recorded as Unknown' }
@@ -4340,7 +4350,8 @@ Invoke-Test 'JR13 absence of an authoritative result is never failure and never 
     Write-TextNoBom -Path (Join-Path (Get-StubResultsDir) ('result-' + $foreign + '.json')) -Text (New-ServerResultDoc -RequestId $foreign -State 'PASS')
     $r = Invoke-ManagerActionWithStub 'reconcile' $ctx.Ws $ctx.Fx @() @('RECONCILE')
     $problems = @()
-    if ($r.Exit -ne 0) { $problems += ("reconcile exit {0}" -f $r.Exit) }
+    # STEP 69B.1.3 section 4: absence of an authoritative result is unresolved - exit 3.
+    if ($r.Exit -ne 3) { $problems += ("reconcile exit {0}" -f $r.Exit) }
     if ($r.Output -notmatch 'absence is never failure and never success') { $problems += 'missing the absence notice' }
     if ($r.Output -notmatch 'overall=Unknown') { $problems += 'the outcome was not recorded as Unknown' }
     # The store holds a PASS result for a DIFFERENT requestId. It must never be
@@ -4371,7 +4382,9 @@ Invoke-Test 'JR14 a malformed authoritative result is never trusted (UNKNOWN)' {
     Write-TextNoBom -Path (Join-Path (Get-StubResultsDir) ('result-' + $script:SRTestId + '.json')) -Text '{ not valid json'
     $r = Invoke-ManagerActionWithStub 'reconcile' $ctx.Ws $ctx.Fx @() @('RECONCILE')
     $problems = @()
-    if ($r.Exit -ne 0) { $problems += ("reconcile exit {0}" -f $r.Exit) }
+    # STEP 69B.1.3 section 4: a malformed authoritative result leaves the outcome
+    # unresolved - exit 3.
+    if ($r.Exit -ne 3) { $problems += ("reconcile exit {0}" -f $r.Exit) }
     if ($r.Output -notmatch 'malformed/untrusted') { $problems += 'missing the malformed-result note' }
     if ($r.Output -notmatch 'overall=Unknown') { $problems += 'the outcome was not recorded as Unknown' }
     if ($r.Output -match 'overall=Validated') { $problems += 'a malformed result was trusted' }
@@ -4398,7 +4411,8 @@ Invoke-Test 'JR15 operations never cross-authorize: a validate result cannot reh
     Write-TextNoBom -Path (Join-Path (Get-StubResultsDir) ('result-' + $script:SRTestId + '.json')) -Text (New-ServerResultDoc -State 'PASS' -Operation 'validate')
     $r = Invoke-ManagerActionWithStub 'reconcile' $ctx.Ws $ctx.Fx @() @('RECONCILE')
     $problems = @()
-    if ($r.Exit -ne 0) { $problems += ("reconcile exit {0}" -f $r.Exit) }
+    # STEP 69B.1.3 section 4: cross-operation refusal leaves the outcome unresolved - exit 3.
+    if ($r.Exit -ne 3) { $problems += ("reconcile exit {0}" -f $r.Exit) }
     if ($r.Output -match 'overall=Rehearsed') { $problems += 'a validate result authorized a rehearsal journal' }
     if ($r.Output -notmatch 'overall=Unknown') { $problems += 'the outcome was not recorded as Unknown' }
     if ($r.Output -notmatch 'absence is never failure and never success') { $problems += 'missing the absence notice for the unmatched operation' }
@@ -4410,6 +4424,72 @@ Invoke-Test 'JR15 operations never cross-authorize: a validate result cannot reh
     if ($rec.Count -ne 1) { $problems += ("expected 1 RECONCILED record; saw {0}" -f $rec.Count) }
     elseif ([string]$rec[0].evidence -ne 'Unknown') { $problems += ("RECONCILED evidence is '{0}'" -f [string]$rec[0].evidence) }
     if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'validate and rehearsal identities stay separate; cross-operation authorization refused' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'JR16 an authoritative correlated FAIL result exits 1 (authoritative failure, never success)' {
+    $ctx = New-StagingTestContext 'jr16'
+    Set-StubEnv 'normal' $ctx.Remote ''
+    Set-ServerIntegrationGateFixture $ctx.Ws $true
+    Write-TextNoBom -Path (Join-Path $ctx.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'REQUEST_SENT')
+    New-Item -ItemType Directory -Path (Get-StubResultsDir) -Force | Out-Null
+    Write-TextNoBom -Path (Join-Path (Get-StubResultsDir) ('result-' + $script:SRTestId + '.json')) -Text (New-ServerResultDoc -State 'FAIL')
+    $log = Join-Path $fixtureRoot 'jr16-sftp.log'
+    if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log -Force }
+    Set-StubEnv 'normal' $ctx.Remote $log
+    $r = Invoke-ManagerActionWithStub 'reconcile' $ctx.Ws $ctx.Fx @() @('RECONCILE')
+    $problems = @()
+    # STEP 69B.1.3 section 4: an authoritative FAIL is a definitive external outcome -
+    # exit 1, never 0 and never 3.
+    if ($r.Exit -ne 1) { $problems += ("reconcile exit {0}" -f $r.Exit) }
+    if ($r.Output -notmatch 'overall=Failed') { $problems += 'the outcome was not recorded as Failed' }
+    if ($r.Output -notmatch 'server state=FAIL') { $problems += 'missing the authoritative FAIL note' }
+    if (@(Get-ChildItem -LiteralPath $ctx.Ws -Filter 'staging-operation.reconciled-*.json' -File).Count -ne 1) { $problems += 'no quarantined journal after reconciliation' }
+    if (Test-Path -LiteralPath (Join-Path $ctx.Ws 'staging-operation.json')) { $problems += 'the active journal was not moved aside' }
+    $history = Join-Path $ctx.Ws 'staging-operations.jsonl'
+    $rec = @()
+    if (Test-Path -LiteralPath $history) {
+        $rec = @([System.IO.File]::ReadAllLines($history) | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.state -eq 'RECONCILED' })
+    }
+    if ($rec.Count -ne 1) { $problems += ("expected 1 RECONCILED record; saw {0}" -f $rec.Count) }
+    elseif ([string]$rec[0].evidence -ne 'Failed') { $problems += ("RECONCILED evidence is '{0}'" -f [string]$rec[0].evidence) }
+    if (Test-Path -LiteralPath $log) {
+        $bad = @([System.IO.File]::ReadAllLines($log) | Where-Object { $_ -notmatch '^(ls -l |get )' })
+        if ($bad.Count -gt 0) { $problems += ("non-read-only remote traffic during reconciliation: {0}" -f ($bad -join ' | ')) }
+    } else { $problems += 'the sftp stub log was not written' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'authoritative correlated FAIL -> exit 1; journal quarantined; history Failed; read-only remote traffic' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'JR17 a COMPLETED journal never exits 0 on local transfer alone even with a correlated PASS in the store' {
+    $f = Get-ManagerFixtureArgs 'jr17'
+    $log = Join-Path $fixtureRoot 'jr17-sftp.log'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'jr17-remote') $log
+    Set-ServerIntegrationGateFixture $f.Ws $true
+    $journalPath = Join-Path $f.Ws 'staging-operation.json'
+    Write-TextNoBom -Path $journalPath -Text (New-ServerJournalDoc -State 'COMPLETED')
+    $before = [System.IO.File]::ReadAllText($journalPath)
+    New-Item -ItemType Directory -Path (Get-StubResultsDir) -Force | Out-Null
+    Write-TextNoBom -Path (Join-Path (Get-StubResultsDir) ('result-' + $script:SRTestId + '.json')) -Text (New-ServerResultDoc -State 'PASS')
+    $r = Invoke-ManagerActionWithStub 'reconcile' $f.Ws $f.Fx
+    $problems = @()
+    # STEP 69B.1.3 section 4: the COMPLETED branch never download-back hash-verifies the
+    # staged finals, so it can only exit 1 or 3 - NEVER 0. A successful local transfer
+    # alone cannot establish successful server verification.
+    if ($r.Exit -eq 0) { $problems += 'a COMPLETED journal exited 0 on local transfer alone' }
+    if ($r.Exit -ne 3) { $problems += ("reconcile exit {0}" -f $r.Exit) }
+    if ($r.Output -notmatch 'Nothing to reconcile') { $problems += 'missing the COMPLETED notice' }
+    if ($r.Output -notmatch 'overall=Unknown') { $problems += 'the COMPLETED-branch evidence did not stay Unknown' }
+    $after = [System.IO.File]::ReadAllText($journalPath)
+    if ($after -ne $before) { $problems += 'the COMPLETED journal was modified' }
+    if (Test-Path -LiteralPath $log) {
+        # Read-only retrieval only (listing + download-back get); any upload/mutation
+        # would be a violation. The absence of a 'put' is the core guarantee here.
+        $bad = @([System.IO.File]::ReadAllLines($log) | Where-Object { $_ -notmatch '^(ls -l |get )' })
+        if ($bad.Count -gt 0) { $problems += ("non-read-only remote traffic: {0}" -f ($bad -join ' | ')) }
+        if (@([System.IO.File]::ReadAllLines($log) | Where-Object { $_ -match '^put ' }).Count -gt 0) { $problems += 'an upload was attempted' }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'COMPLETED journal exits 3 even with a correlated PASS; journal untouched; read-only remote traffic only' } }
     return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
 }
 

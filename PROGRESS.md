@@ -1,6 +1,46 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**Linux permission harness corrections and reconciliation exit-code propagation —
+STEP 69B.1.3 (2026-12-19, COMPLETE).** Release tooling + server\linux\ tests +
+documentation only: application version stays 1.2.1 (no increment), NO application source
+modified, development branch only; NO production connection/account/permission change,
+nothing installed/enabled/published, integration gate stays DISABLED, no website change,
+Step 69B.2 NOT started. Completed: (1) ABDA_LIB_DIR initialization fixed — the POSIX
+battery now creates a root-owned 0755 trusted-module fixture directory containing 0644
+copies of ab_server_contract.py + ab_result_store.py and injects ABDA_LIB_DIR into EVERY
+helper invocation, so switched identities never need access to private checkout parents;
+new check PP0g proves the imported module paths resolve inside the fixture (absolute,
+trusted-only, isolated-mode compatible). (2) setpriv group handling fixed — every
+identity switch now carries an explicit supplementary-group policy (--groups when
+supplementary groups are required, --clear-groups when none are), eliminating the
+"--[re]gid requires ..." failure; a failed identity switch or helper launch can never
+count as a successful permission-denied test (PP0a–PP0c verification + fail-closed gate
+retained). (3) Linux ACL harness review — getfacl comparisons are normalized to numeric
+GIDs (fail-closed on the tool's exit code), new PP7f/PP7g/PP7h prove default-ACL
+inheritance behaviorally on uploader-created request files (umask 077 hostile upload),
+new PP14 asserts every restrictive production directory mode/ownership (and the published
+result shape) is preserved after the whole battery; NOT RUN gates for missing root/
+setpriv/setfacl retained — unavailable prerequisites are never a false PASS, and no
+permanent OS accounts are created. (4) Reconciliation exit codes corrected —
+Manage-Release -Action reconcile now PROPAGATES the authoritative evidence outcome
+(0 = applicable authoritative verification succeeded; 1 = authoritative failure or
+confirmed integrity failure, i.e. an explicit SHA-256 MISMATCH against the journal
+identity; 3 = unresolved/unknown/pending external evidence) on BOTH the completed-journal
+and manual-quarantine branches; a COMPLETED journal is a local transfer record only and
+can therefore never exit 0. JR assertions updated accordingly (JR2/JR3/JR5/JR10/JR13/
+JR14/JR15 now expect 3; JR12 expects 1; JR1/JR11 stay 0) — no scenario removed, no
+security assertion weakened — and two new regression tests added: JR16 (authoritative
+correlated FAIL → exit 1) and JR17 (COMPLETED journal + correlated PASS in the store →
+exit 3, never 0). Harness expanded 178 → 180 tests. (5) New server\linux\LINUX-TESTING.md
+documents the disposable Debian 13 test procedure (packages acl/util-linux/python3 3.13,
+read-only prerequisite checks, exact commands, expected outcomes, troubleshooting,
+cleanup) plus a GitHub Actions FEASIBILITY ASSESSMENT and a PROPOSED manual-trigger-only
+workflow (DESIGN ONLY — GitHub Actions NOT enabled, no workflow file created, no
+repository settings changed, no runner minutes consumed). Harness 180/180 PASS official
+run. App suite 62/0/0; build 0 warnings/0 errors; Python contract 73/0 (PB3/PB5 SKIP on
+Windows); POSIX battery NOT RUN on this Windows host (exit 2 by design; exact Linux
+commands in LINUX-TESTING.md — never claimed as Linux-tested here).
 **Linux test portability, final recovery corrections and website automation roadmap —
 STEP 69B.1.2 (2026-12-18, COMPLETE).** Release tooling + server\linux\ library/tests +
 documentation only: application version stays 1.2.1 (no increment), NO application source

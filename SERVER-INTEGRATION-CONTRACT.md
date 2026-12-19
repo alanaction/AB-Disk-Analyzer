@@ -326,10 +326,10 @@ PROPOSED contract:
 | Trigger files VALIDATE / DEPLOY-DRYRUN (Windows side) | IMPLEMENTED (Stage-Release.ps1) |
 | DEPLOY trigger | NEVER created by Windows tooling (by design) |
 | Local validation-request record (legacy 12-char IDs) | IMPLEMENTED - informational only, never automated success |
-| Durable staging journal + blocked staging on unresolved state | IMPLEMENTED (Stage-Release.ps1, journal tests JR1-JR15; same-session named mutex prevents concurrent staging bypassing the journal gate) |
+| Durable staging journal + blocked staging on unresolved state | IMPLEMENTED (Stage-Release.ps1, journal tests JR1-JR17; same-session named mutex prevents concurrent staging bypassing the journal gate) |
 | Integration gate, disabled by default | IMPLEMENTED (SR1, SR2, SR15, SR17, SR18) |
 | Correlated request-file commit | IMPLEMENTED client-side (validate AND rehearsal each mint their own request; SR19/SR20/MG9); server intake is PROPOSED (schema ready in server\linux\) |
-| Evidence-based interrupted-staging reconciliation | IMPLEMENTED (Manage-Release.ps1 `-Action reconcile`: authoritative-result correlation, bounded download-back hash verification of remote finals, UNKNOWN preserved when evidence is unavailable; JR11-JR15) |
+| Evidence-based interrupted-staging reconciliation | IMPLEMENTED (Manage-Release.ps1 `-Action reconcile`: authoritative-result correlation, bounded download-back hash verification of remote finals, UNKNOWN preserved when evidence is unavailable; JR11-JR15. Exit codes propagate the evidence outcome since STEP 69B.1.3: 0 = applicable authoritative verification succeeded, 1 = authoritative/confirmed integrity failure, 3 = unresolved/pending; a COMPLETED journal can therefore never exit 0 on local transfer alone; JR16-JR17) |
 | Result store concurrency (serialized mutations, conflicting-identity refusal) | IMPLEMENTED in server\linux\ab_result_store.py (inter-process store lock; CC1-CC6e) |
 | Published result file permissions (abresults:abrelease-read 0640, umask-proof) | IMPLEMENTED in ab_result_store.py publication policy; the production deployment of the group/area is PROPOSED - NOT INSTALLED |
 | Protected results area + restricted writer identity (section 2.3/2.4) | PROPOSED - NOT INSTALLED (server\linux\INSTALLATION-PLAN.md) |

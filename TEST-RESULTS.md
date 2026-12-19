@@ -1,6 +1,47 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
-## Linux test portability, final recovery corrections and website roadmap (STEP 69B.1.2) — 2026-12-18 (CURRENT)
+## Linux permission harness corrections and reconciliation exit codes (STEP 69B.1.3) — 2026-12-19 (CURRENT)
+
+Release tooling + server\linux\ tests + documentation only: application version remains
+1.2.1 (no increment), NO application source file was modified, work on development only.
+No production connection, upload, trigger, signing or publication occurred; no production
+account or permission change was made; nothing installed or enabled; server-integration
+gate stays DISABLED (its default); no website change was made; Step 69B.2 NOT started.
+
+- **Claude-executed release-automation self-test (2026-12-19, final official run):**
+  `powershell -NoProfile -ExecutionPolicy Bypass -File tools\Test-ReleaseAutomation.ps1` →
+  **180 tests | PASS 180 | FAIL 0 | UNKNOWN 0 | SKIPPED 0**. Suite expanded 178 → 180
+  with JR16 (authoritative correlated FAIL result → exit 1) and JR17 (a COMPLETED journal
+  never exits 0 on local transfer alone, even with a correlated PASS in the result store).
+  JR assertions corrected per the reconciliation exit-code contract (exit 0 is reserved
+  for applicable authoritative verification success): JR2/JR3/JR5/JR10/JR13/JR14/JR15
+  now expect 3 (unresolved/pending external evidence), JR12 expects 1 (confirmed SHA-256
+  integrity mismatch), JR1/JR11 remain 0 (authoritative PASS). No scenario was removed
+  and no security assertion was weakened.
+- **Claude-executed application suite (2026-12-19):**
+  `dotnet run --project tests/ABDiskAnalyzer.Tests -c Release` →
+  **Passed: 62 — Failed: 0 — Skipped: 0**. No application source was modified by this task.
+- **Build (2026-12-19):** `dotnet build ABDiskAnalyzer.slnx -c Release` —
+  **0 warnings, 0 errors.**
+- **Claude-executed server contract tests (2026-12-19, Windows, Python 3.13.14):**
+  `py -I server/linux/tests/test_contract.py` → **73 checks passed — 0 failures**
+  (PB3/PB5 correctly report SKIP on this non-POSIX host). The owner's independent Linux
+  verification of this suite (76 applicable checks, 2026-12-18) is external; not repeated here.
+- **POSIX permission battery (server/linux/tests/test_posix_permissions.py) — NOT RUN
+  on this Windows host (exits 2 by design; no WSL/Linux available).** The two Linux
+  harness defects fixed by this task (ABDA_LIB_DIR initialization; setpriv supplementary-
+  group policy) plus the ACL harness review (numeric getfacl normalization, default-ACL
+  inheritance proof PP7f/PP7g/PP7h, preservation loop PP14, trusted-module provenance
+  PP0g) are implemented and compile-verified; they require a POSIX host with root, setpriv
+  and setfacl to actually execute. Exact Linux commands and expected outcomes are
+  documented in server/linux/LINUX-TESTING.md. Recorded as NOT RUN here, never as a pass.
+- **Scope confirmation:** no production signing material touched, no production SFTP/
+  HTTPS connection, no production account/permission change, nothing installed, enabled
+  or published; GitHub Actions NOT enabled and no workflow file created (the PROPOSED
+  workflow exists only as a design block in LINUX-TESTING.md); no website change was
+  made; application version remains 1.2.1.
+
+## Linux test portability, final recovery corrections and website roadmap (STEP 69B.1.2) — 2026-12-18
 
 Release-automation tooling + server\linux\ library/tests + documentation only: application
 version remains 1.2.1 (no increment), NO application source file was modified, work on

@@ -1354,6 +1354,7 @@ function Get-ReconcileEvidence {
         TriggerObserved  = $false
         Overall          = 'Unknown'
         OverallNote      = ''
+        IntegrityFailed  = $false
     }
     $gate = Get-ServerIntegrationState -WorkspaceOverride $script:Workspace
     if (-not $gate.Enabled) {
@@ -1447,7 +1448,15 @@ function Get-ReconcileEvidence {
                 }
                 $sha = Get-Sha256Hex $local
                 if ($sha -ceq $expSha) { $notes += ('{0}: SHA-256 matches the journal identity' -f $name) }
-                else { $notes += ('{0}: SHA-256 MISMATCH (remote {1} != identity {2})' -f $name, $sha, $expSha); $allVerified = $false }
+                else {
+                    # STEP 69B.1.3 section 4: an EXPLICIT SHA-256 mismatch against
+                    # the journal identity is a CONFIRMED integrity failure (exit 1),
+                    # not an unresolved one. A missing file or a failed download-back
+                    # stays UNRESOLVED (exit 3) - absence is never failure.
+                    $notes += ('{0}: SHA-256 MISMATCH (remote {1} != identity {2})' -f $name, $sha, $expSha)
+                    $allVerified = $false
+                    $ev.IntegrityFailed = $true
+                }
             }
             finally { try { Remove-Item -LiteralPath $local -Force -ErrorAction SilentlyContinue } catch { } }
         }
@@ -1491,6 +1500,33 @@ function Get-ReconcileEvidence {
     return $ev
 }
 
+function Get-ReconcileExitCode([object]$Ev) {
+    <#
+        STEP 69B.1.3 section 4: consistent reconciliation exit-code propagation.
+        The exit code ALWAYS reflects the authoritative evidence outcome, never
+        merely the local action taken:
+          0 = applicable authoritative verification succeeded
+              (Overall is Validated or Rehearsed);
+          1 = authoritative failure (Overall 'Failed') or a CONFIRMED integrity
+              failure (an explicit SHA-256 mismatch against the journal identity);
+          3 = unresolved, unknown or pending external evidence.
+        A successful local transfer alone NEVER yields 0, and a successful manual
+        quarantine NEVER yields 0 unless authoritative evidence establishes it.
+    #>
+    if ($null -eq $Ev) { return 3 }
+    if ([string]$Ev.Overall -ceq 'Failed' -or [bool]$Ev.IntegrityFailed) { return 1 }
+    if ([string]$Ev.Overall -ceq 'Validated' -or [string]$Ev.Overall -ceq 'Rehearsed') { return 0 }
+    return 3
+}
+
+function Describe-ReconcileExitCode([int]$Code) {
+    <# Human-readable meaning of a reconciliation exit code (CLI callers). #>
+    if ($Code -eq 0) { return '0 = applicable authoritative verification succeeded' }
+    if ($Code -eq 1) { return '1 = authoritative failure or confirmed integrity failure' }
+    if ($Code -eq 3) { return '3 = unresolved, unknown or pending external evidence' }
+    return ('{0} = non-standard reconciliation exit code' -f $Code)
+}
+
 function Show-ReconcileEvidence([object]$Ev) {
     Write-Info ("Reconciliation evidence: integration gate={0}; journal identity complete={1}; overall={2}" -f $(if ($Ev.GateEnabled) { 'enabled' } else { 'disabled' }), $(if ($Ev.IdentityComplete) { 'yes' } else { 'no' }), $Ev.Overall)
     if ($Ev.ResultNote) { Write-Info ('  result store: ' + $Ev.ResultNote) }
@@ -1516,6 +1552,12 @@ function Invoke-ReconcileInterruptedStaging {
         contents. A quarantined journal is NEVER recorded as 'Verified': the
         external outcome is recorded as Unknown unless authoritative correlated
         evidence establishes it (Validated/Rehearsed) or refutes it (Failed).
+        STEP 69B.1.3 section 4: the process exit code PROPAGATES the authoritative
+        evidence outcome - 0 = applicable authoritative verification succeeded,
+        1 = authoritative failure or confirmed integrity failure, 3 = unresolved,
+        unknown or pending external evidence. A successful local transfer alone
+        can never yield 0, and a successful manual quarantine can never yield 0
+        unless authoritative evidence establishes it.
     #>
     Write-Heading 'Reconcile interrupted staging operation (read-only inspection + evidence + explicit human confirmation)'
     # Concurrency guard (STEP 69B.1.1 section 5): refuse to move the journal while
@@ -1559,7 +1601,15 @@ function Invoke-ReconcileInterruptedStaging {
             if ($histResult -eq 'Unknown') { $histResult = 'Pending' }
             Write-History 'reconcile' $histResult ("journal COMPLETED (local transfer record only); evidence-based outcome: {0}" -f [string]$ev.Overall)
             Write-Ok 'Journal state is COMPLETED (the previous staging operation finished locally). Nothing to reconcile.'
-            return 0
+            # STEP 69B.1.3 section 4: the exit code PROPAGATES the authoritative
+            # evidence outcome. A COMPLETED journal is a LOCAL transfer record only
+            # and this branch never download-back hash-verifies the staged finals,
+            # so it can only ever exit 1 (authoritative failure / confirmed
+            # integrity failure) or 3 (unresolved) - never 0. A successful local
+            # transfer alone cannot establish successful server verification.
+            $exitCode = Get-ReconcileExitCode $ev
+            Write-Info ('Reconciliation exit code {0} ({1})' -f $exitCode, (Describe-ReconcileExitCode $exitCode))
+            return $exitCode
         }
     }
 
@@ -1634,7 +1684,14 @@ function Invoke-ReconcileInterruptedStaging {
     # and is NEVER 'Verified' - a quarantined journal is not proof of success.
     Write-History 'reconcile' ([string]$ev.Overall) ("journal quarantined as {0}; remote observation: {1}" -f (Split-Path -Leaf $quarantine), $remoteNote)
     Write-Ok 'Reconciliation complete. No remote write operation was performed; the next staging run will record a fresh INTENT journal.'
-    return 0
+    # STEP 69B.1.3 section 4: the exit code PROPAGATES the authoritative evidence
+    # outcome. A successful manual quarantine does NOT establish successful server
+    # validation: exit 0 only when authoritative correlated evidence establishes
+    # Validated/Rehearsed; 1 on an authoritative failure or confirmed integrity
+    # failure; 3 whenever the external evidence is unresolved/unknown/pending.
+    $exitCode = Get-ReconcileExitCode $ev
+    Write-Info ('Reconciliation exit code {0} ({1})' -f $exitCode, (Describe-ReconcileExitCode $exitCode))
+    return $exitCode
 }
 
 function Show-OutstandingOperations {

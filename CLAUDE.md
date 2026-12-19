@@ -199,7 +199,7 @@ map, VERSIONING.md for the versioning policy, DEPLOYMENT.md for the production t
   publication; unrelated website content protected; no unrestricted production
   website access for Claude; production publication always requires explicit human
   authorization. See ROADMAP.md + RELEASE-AUTOMATION.md §4a.
-- Self-test: tools\Test-ReleaseAutomation.ps1 (178 tests — V1–V10, C1–C5, P1–P6, SG1–SG7,
+- Self-test: tools\Test-ReleaseAutomation.ps1 (180 tests — V1–V10, C1–C5, P1–P6, SG1–SG7,
   EV1–EV7 executable-version comparison, S1–S36 staging incl. failure-recovery,
   fail-closed listing, trigger preservation and Windows OpenSSH client listing shapes
   + final size-verification recovery routing, MG1–MG9 release manager, WF1–WF22
@@ -213,12 +213,13 @@ map, VERSIONING.md for the versioning policy, DEPLOYMENT.md for the production t
   gate, identity correlation, operation separation, malformed/oversized refusal,
   legacy informational-only, bounded polling, gate enable/disable, SR19–SR20
   independent rehearsal correlation + end-to-end IncludeZip propagation, SR21–SR22
-  durable per-requestId correlation records), JR1–JR15
+  durable per-requestId correlation records), JR1–JR17
   interrupted staging journal (unresolved journal blocks staging, INTENT positive-
   proof clearing, human reconciliation quarantine, forged-state refusal, full
   recovery chain, JR11–JR15 evidence-based reconciliation — authoritative-result
   correlation, remote hash verification, absence/mismatch/cross-operation all stay
-  UNKNOWN), Z1–Z5 ZIP staging, PR1–PR3 path/CWD
+  UNKNOWN; JR16–JR17 reconciliation exit-code propagation — authoritative FAIL
+  exits 1, a COMPLETED journal never exits 0 on local transfer alone), Z1–Z5 ZIP staging, PR1–PR3 path/CWD
   compatibility, G1–G2;
   fixture repos + disposable in-memory signing keys + mocked sftp + offline
   file:/// mock production baseline). Run it after any change to the release tooling;

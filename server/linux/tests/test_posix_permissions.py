@@ -80,12 +80,43 @@ Harness integrity rules (Step 69B.1.1 section 3, unchanged):
     setpriv), never as root, and every transition is exercised against the
     real generated files.
 
+Harness corrections applied in Step 69B.1.3 (sections 1-3):
+  * TRUSTED MODULE FIXTURE (section 1): the helper previously read
+    os.environ["ABDA_LIB_DIR"], which the harness never initialized, so every
+    switched-identity helper invocation died with KeyError on Linux. The harness
+    now copies the two trusted repository modules (ab_server_contract.py,
+    ab_result_store.py) into a root-owned, world-readable, read-only fixture
+    directory (trusted-modules/, 0755 root:root, files 0644) INSIDE the test
+    root, and injects ABDA_LIB_DIR=<that absolute directory> into the
+    environment of EVERY helper invocation. The fixture requires NO access to
+    private checkout parent directories, the module path is absolute, only the
+    trusted repository modules are importable from the fixture, and the test
+    identities can traverse it (the chroot root is chmod 0755 root:root, the
+    fixture 0755 root:root, the module files 0644). PP0g verifies the module
+    provenance from inside a switched identity.
+  * SETPRIV GROUP POLICY (section 2): setpriv rejects --[re]gid without an
+    explicit supplementary-group policy ("setpriv: --[re]gid requires
+    --keep-groups, --clear-groups, --init-groups, or --groups"). run_as now
+    passes an explicit --groups list when supplementary groups are required and
+    --clear-groups when none are, so EVERY simulated identity (including the
+    unrelated account with no supplementary groups) launches deterministically.
+    The identity verification (PP0a-PP0c) still gates every negative test.
+  * NUMERIC ACL COMPARISON (section 3): getfacl output is normalized to NUMERIC
+    ids before comparison (a group field that getfacl resolved to a NAME is
+    mapped back to its numeric gid via the group database), so the traverse-only
+    ACL checks compare numeric GIDs regardless of whether the test environment
+    happens to map the numeric ids to names.
+  * NEW CHECKS: PP0g (trusted module provenance after an identity switch),
+    PP7f/PP7g (default-ACL inheritance of uploaded request files: the results
+    writer can read a request uploaded under the most hostile umask 077, and the
+    file carries a group-readable ACL entry), PP14 (restrictive production
+    directory permissions preserved after the whole battery).
+
 Exit codes: 0 = all executed tests passed; 1 = failure; 2 = environment
 insufficient (recorded as NOT RUN, never as a pass).
 """
 
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -135,6 +166,12 @@ def main():
         with open(sys.argv[2], "wb") as fh:
             fh.write(b"x")
         print("CREATED")
+    elif action == "module-path":
+        # Step 69B.1.3 section 1 provenance probe: print the absolute paths of
+        # the trusted modules THIS process actually imported (they must resolve
+        # inside the root-owned fixture directory, never a private checkout).
+        print(contract.__file__)
+        print(store.__file__)
     else:
         raise SystemExit("unknown helper action: %s" % action)
 
@@ -182,21 +219,38 @@ def main():
             failures.append(name + ((" " + detail) if detail else ""))
             print("FAIL %s %s" % (name, detail))
 
+    lib_dir = None  # trusted-module fixture dir; set during sandbox setup
+
     def run_as(uid, gid, groups, args, umask=None):
         """Run args under a switched identity via setpriv. NUMERIC ids only;
         no permanent accounts. A launch failure raises - it is NEVER interpreted
-        as a permission denial."""
+        as a permission denial.
+
+        Step 69B.1.3 sections 1-2: EVERY invocation receives
+        ABDA_LIB_DIR=<absolute trusted-module fixture dir> injected by the
+        harness itself (never an externally configured variable), and setpriv
+        always receives an explicit supplementary-group policy: --groups when
+        supplementary groups are required, --clear-groups when none are (setpriv
+        rejects --[re]gid without a group policy, so an omitted policy would be
+        an invocation error, never a permission result)."""
+        if not lib_dir:
+            raise RuntimeError("trusted-module fixture directory not initialized")
         cmd = [setpriv, "--reuid", str(uid), "--regid", str(gid)]
         if groups:
             cmd += ["--groups", ",".join(str(g) for g in groups)]
+        else:
+            cmd += ["--clear-groups"]
         cmd += [str(a) for a in args]
+        env = dict(os.environ)
+        env["ABDA_LIB_DIR"] = lib_dir
         if umask is not None:
             # Deterministic umask inside the switched process (the final mode is
             # set EXACTLY by os.chmod in the publication policy, so even a 0077
             # umask must not weaken it).
             return subprocess.run(["sh", "-c", "umask %s; exec \"$@\"" % umask,
-                                   "sh"] + cmd, capture_output=True, text=True)
-        return subprocess.run(cmd, capture_output=True, text=True)
+                                   "sh"] + cmd, capture_output=True, text=True,
+                                  env=env)
+        return subprocess.run(cmd, capture_output=True, text=True, env=env)
 
     def set_acl(path, entries, default=False):
         """Apply ACL entries via setfacl (check=True: a setup failure FAILS the
@@ -206,6 +260,34 @@ def main():
             cmd.append("-d")
         cmd += ["-m"] + list(entries) + ["--", path]
         subprocess.run(cmd, check=True, capture_output=True, text=True)
+
+    def getfacl_numeric(path):
+        """Step 69B.1.3 section 3: run getfacl and return (returncode, entries)
+        where every entry is a (qualifier, id_field, perms) triple with ALL id
+        fields normalized to NUMERIC. If the environment maps a numeric uid/gid
+        to a name, getfacl prints the name; it is mapped back to its numeric id
+        via the system databases so the numeric-GID comparisons are exact
+        regardless of name mapping. Comments are omitted (-c) and a getfacl
+        failure is reported through the returncode - never silently treated as a
+        passing result."""
+        r = subprocess.run([getfacl, "-c", path], capture_output=True, text=True)
+        entries = []
+        for ln in r.stdout.splitlines():
+            if not ln.strip() or ln.startswith("#"):
+                continue
+            parts = ln.split(":", 2)
+            if len(parts) != 3:
+                continue
+            qual, ident, perms = parts
+            if ident and not ident.isdigit():
+                try:
+                    import grp as _grp
+                    if qual == "group":
+                        ident = str(_grp.getgrnam(ident).gr_gid)
+                except (KeyError, ImportError, OverflowError, OSError):
+                    pass  # keep the name; numeric comparison degrades gracefully
+            entries.append((qual.strip(), ident.strip(), perms.strip()))
+        return r.returncode, entries
 
     # Sandbox layout mirroring the documented production model
     # (INSTALLATION-PLAN.md + the module docstring above): the chroot root,
@@ -232,6 +314,24 @@ def main():
         with open(helper_path, "w", encoding="utf-8") as fh:
             fh.write(_HELPER)
         os.chmod(helper_path, 0o644)
+
+        # Step 69B.1.3 section 1: TRUSTED MODULE FIXTURE. The switched identities
+        # must import ONLY the trusted repository modules, from a root-owned,
+        # read-only location that requires NO access to private checkout parent
+        # directories. The fixture is root:root 0755 (traversable/readable by
+        # everyone, writable by nobody else), the module files are 0644, and the
+        # path is absolute. run_as injects ABDA_LIB_DIR=<fixture> into EVERY
+        # helper invocation; only the two trusted modules are copied (they form a
+        # self-contained pair: ab_result_store imports ab_server_contract, and
+        # both import stdlib only). The fixture is removed with the test root.
+        lib_dir = os.path.join(tmp, "trusted-modules")
+        os.makedirs(lib_dir)
+        os.chmod(lib_dir, 0o755)  # deterministic regardless of the harness umask
+        repo_linux = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for mod_name in ("ab_server_contract.py", "ab_result_store.py"):
+            dst = os.path.join(lib_dir, mod_name)
+            shutil.copyfile(os.path.join(repo_linux, mod_name), dst)
+            os.chmod(dst, 0o644)
 
         # Ownership/modes: the chroot root and results parent are root:root
         # 0755 (traversable, not writable by anyone else); BOTH staging parents
@@ -283,6 +383,19 @@ def main():
         un = observed_identity(UID_UNRELATED, GID_UNRELATED, None)
         check("PP0c unrelated identity switch verified (uid/gid, no supplementary)",
               un == (UID_UNRELATED, GID_UNRELATED, set()), repr(un))
+        # PP0g: trusted module provenance - a switched identity (here the one with
+        # NO supplementary groups, exercising the --clear-groups policy) imports
+        # the trusted repository modules ONLY from the root-owned fixture
+        # directory, at absolute paths, never from a private checkout location.
+        r = run_as(UID_UNRELATED, GID_UNRELATED, None,
+                   [sys.executable, helper_path, "module-path"])
+        module_paths = r.stdout.split() if r.returncode == 0 else []
+        check("PP0g switched identity imports only the trusted fixture modules "
+              "(absolute paths inside the root-owned fixture)",
+              r.returncode == 0 and len(module_paths) == 2
+              and all(os.path.isabs(p) for p in module_paths)
+              and all(os.path.dirname(p) == lib_dir for p in module_paths),
+              repr(r.stdout) if r.returncode == 0 else repr(r.stderr))
         if failures:
             # A broken identity switch invalidates every negative test below;
             # fail the battery rather than risk counting a launch failure as a
@@ -306,18 +419,21 @@ def main():
                 shape_ok = False
         check("PP0d both staging parents keep the production shape 0750 abdeploy:abdeploy",
               shape_ok)
-        acl_text = subprocess.run(["getfacl", "-p", "-c", staging_root],
-                                  capture_output=True, text=True).stdout
-        traverse_entries = [ln for ln in acl_text.splitlines()
-                           if re.match(r"^group:%d:--x\s*$" % GID_READ, ln)]
+        # Step 69B.1.3 section 3: NUMERIC comparison - getfacl output is
+        # normalized to numeric ids first (see getfacl_numeric), and a getfacl
+        # failure fails the check (fail-closed), never counts as a pass.
+        rc_e, entries_e = getfacl_numeric(staging_root)
+        traverse_e = [e for e in entries_e
+                      if e[0] == "group" and e[1] == str(GID_READ) and e[2] == "--x"]
         check("PP0e the traverse-only named-group ACL entry is present on staging/",
-              len(traverse_entries) == 1, repr(acl_text))
-        acl_text2 = subprocess.run(["getfacl", "-p", "-c", staging],
-                                   capture_output=True, text=True).stdout
-        traverse_entries2 = [ln for ln in acl_text2.splitlines()
-                            if re.match(r"^group:%d:--x\s*$" % GID_READ, ln)]
+              rc_e == 0 and len(traverse_e) == 1,
+              "rc=%d entries=%r" % (rc_e, entries_e))
+        rc_f, entries_f = getfacl_numeric(staging)
+        traverse_f = [e for e in entries_f
+                      if e[0] == "group" and e[1] == str(GID_READ) and e[2] == "--x"]
         check("PP0f the traverse-only named-group ACL entry is present on staging/disk-analyzer/",
-              len(traverse_entries2) == 1, repr(acl_text2))
+              rc_f == 0 and len(traverse_f) == 1,
+              "rc=%d entries=%r" % (rc_f, entries_f))
 
         req = {
             "schemaVersion": 1, "requestId": "a" * 32, "operation": "validate",
@@ -406,6 +522,34 @@ def main():
               run_as(UID_WRITER, GID_WRITER, [GID_READ],
                      [sys.executable, helper_path, "create-file",
                       os.path.join(requests_dir, "forged.json")]).returncode != 0)
+
+        # PP7f/PP7g/PP7h: DEFAULT-ACL INHERITANCE (Step 69B.1.3 section 3).
+        # The default group ACL on requests/ is the umask-proof defence in
+        # depth: an uploaded request created under the MOST hostile umask 077
+        # (mode bits alone would be 0600, unreadable by the writer through the
+        # mode) must still be readable by the results writer through the
+        # inherited default ACL, and the file must carry a group-readable ACL
+        # entry. This verifies inheritance itself - never that a non-setgid
+        # directory happens to assign its group.
+        hostile_request = os.path.join(
+            requests_dir, contract.expected_request_filename("f" * 32))
+        r = run_as(UID_UPLOADER, GID_UPLOADER, [GID_READ],
+                   [sys.executable, helper_path, "create-file",
+                    hostile_request], umask="077")
+        check("PP7f uploader can create a request under a 077 umask",
+              r.returncode == 0, r.stderr)
+        check("PP7g default-ACL inheritance: the results writer can read a request "
+              "uploaded under umask 077 (inherited default ACL, not umask luck)",
+              run_as(UID_WRITER, GID_WRITER, [GID_READ],
+                     [sys.executable, helper_path, "read-file",
+                      hostile_request]).returncode == 0)
+        rc_h, entries_h = getfacl_numeric(hostile_request)
+        group_read_h = [e for e in entries_h
+                        if e[0] == "group" and len(e[2]) == 3 and e[2][0] == "r"]
+        check("PP7h the uploaded request carries a group-readable ACL entry "
+              "(structural confirmation of default-ACL inheritance)",
+              rc_h == 0 and len(group_read_h) >= 1,
+              "rc=%d entries=%r" % (rc_h, entries_h))
 
         # PP8: the results writer CANNOT modify EITHER staging parent (both are
         # 0750 abdeploy:abdeploy; the writer's only grant is the traverse-only
@@ -520,6 +664,35 @@ def main():
             check("PP13 results-writer template verifies", r.returncode == 0, r.stderr)
         else:
             print("SKIP PP13: systemd-analyze unavailable or template not found")
+
+        # PP14: RESTRICTIVE PERMISSION PRESERVATION after the whole battery
+        # (Step 69B.1.3 section 3): no check above loosened a production-shape
+        # mode, ownership or the published-result policy. The terminal result
+        # file still carries the approved 0640 writer:read-group shape.
+        preserved = True
+        for d, want_mode, want_uid, want_gid in (
+                (chroot, 0o755, 0, 0),
+                (staging_root, 0o750, UID_UPLOADER, GID_UPLOADER),
+                (staging, 0o750, UID_UPLOADER, GID_UPLOADER),
+                (requests_dir, 0o2750, UID_UPLOADER, GID_READ),
+                (results, 0o755, 0, 0),
+                (results_da, 0o2750, UID_WRITER, GID_READ),
+                (rejected_dir, 0o2750, UID_WRITER, GID_READ),
+                (other_app, 0o750, UID_UPLOADER, GID_UPLOADER)):
+            st = os.stat(d)
+            if ((st.st_mode & 0o7777) != want_mode or st.st_uid != want_uid
+                    or st.st_gid != want_gid):
+                preserved = False
+                print("  PP14 drift: %s mode=%o uid=%d gid=%d (want %o/%d/%d)"
+                      % (d, st.st_mode & 0o7777, st.st_uid, st.st_gid,
+                         want_mode, want_uid, want_gid))
+        st_res = os.stat(result_path)
+        check("PP14 restrictive production directory permissions and the published "
+              "result shape are preserved after the whole battery",
+              preserved and (st_res.st_mode & 0o7777) == PUB_MODE
+              and st_res.st_uid == UID_WRITER and st_res.st_gid == GID_READ,
+              "result mode=%o uid=%d gid=%d"
+              % (st_res.st_mode & 0o7777, st_res.st_uid, st_res.st_gid))
 
         print()
         print("posix permission checks passed: %d" % checks)
