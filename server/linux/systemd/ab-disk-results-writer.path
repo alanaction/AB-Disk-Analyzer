@@ -1,0 +1,21 @@
+# TEMPLATE ONLY - NOT INSTALLED BY THIS TASK (Step 69B.1).
+# Intended for: ab-disk-results-writer.path on abservers.com.
+#
+# PathChanged watcher model, identical in shape to the existing production
+# abservers-validate.service/.path and abservers-rehearse.service/.path pairs.
+# Watches the staging request area for correlated request files; the restricted
+# writer identity is the only identity able to publish authoritative results.
+#
+# NOTE: this watcher triggers processing of REQUESTS, not publication. Nothing
+# in this template grants the staging account any write access to the protected
+# results area, and nothing here publishes to the production website.
+
+[Unit]
+Description=AB Disk Analyzer request watcher (TEMPLATE - not installed)
+
+[Path]
+PathChanged=/srv/sftp/abdeploy/staging/disk-analyzer/requests
+Unit=ab-disk-results-writer.service
+
+[Install]
+WantedBy=multi-user.target

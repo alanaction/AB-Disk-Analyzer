@@ -510,6 +510,13 @@ foreach ($line in $lines) {
         if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { $fail = 1; continue }
         Remove-Item -LiteralPath $p -Force
     }
+    elseif ($line -match '^mkdir\s+"([^"]+)"$') {
+        # Faithful sftp semantics: mkdir of an EXISTING directory fails (the real
+        # client returns an error); the tools ignore this expected exit code.
+        $p = Map-Remote $Matches[1]
+        if (Test-Path -LiteralPath $p -PathType Container) { $fail = 1 }
+        else { try { New-Item -ItemType Directory -Path $p -Force | Out-Null } catch { $fail = 1 } }
+    }
     elseif ($line -match '^ls -l\s+"([^"]+)"$') {
         $p = Map-Remote $Matches[1]
         if ($winMode) { Write-Output ('sftp> ls -l ' + $Matches[1]) }
@@ -3427,6 +3434,690 @@ Invoke-Test 'PR3 manager writes history only to the configured workspace, never 
     if (-not (Test-Path -LiteralPath (Join-Path $f.Ws 'release-history.jsonl'))) { $problems += 'history not written to the configured workspace' }
     if (Test-Path -LiteralPath (Join-Path $sys32 'release-history.jsonl')) { $problems += 'history leaked into System32' }
     if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'history confined to the -Workspace directory from any CWD' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+# ---------- protected server status tests (STEP 69B.1) -------------------------------------------------------------------
+# SR1-SR18 exercise the Windows CLIENT side of the protected server status architecture
+# against the mocked sftp stub: the integration is DISABLED BY DEFAULT (disabled = no
+# remote connection at all), a correlated server result establishes success ONLY for the
+# exact requested identity, operations never cross-authorize, malformed/oversized/missing
+# results are never success, and legacy 12-character request records stay informational.
+# JR1-JR10 exercise the durable staging-operation journal: an unresolved journal blocks
+# staging, the INTENT state clears only on POSITIVE remote proof, reconciliation is
+# read-only + human-confirmed and quarantines (never deletes). Server-side semantics
+# (request intake, result store, POSIX permissions) are covered by server\linux\tests.
+
+$script:SRTestId = '0123456789abcdef0123456789abcdef'
+
+function New-ServerResultDoc {
+    # Contract-valid server result document bound to the SR fixture identity; mutations
+    # are applied per-test through the parameters.
+    param(
+        [string]$RequestId = $script:SRTestId,
+        [string]$Operation = 'validate',
+        [string]$State = 'PASS',
+        [string]$Version = '1.2.0',
+        [string]$Application = $ReleaseConfig.AppName,
+        [string]$ManifestSha256 = ('b' * 64),
+        [string]$SignatureSha256 = ('c' * 64),
+        [string]$ExeSha256 = ('e' * 64),
+        [object]$ZipSha256 = $null,
+        [bool]$IncludeZip = $false
+    )
+    $completed = if ($State -in @('PASS', 'FAIL', 'UNKNOWN')) { '2026-12-18T00:01:00Z' } else { $null }
+    $doc = [ordered]@{
+        schemaVersion   = 1
+        requestId       = $RequestId
+        operation       = $Operation
+        application     = $Application
+        version         = $Version
+        result          = $State
+        startedUtc      = '2026-12-18T00:00:00Z'
+        completedUtc    = $completed
+        manifestSha256  = $ManifestSha256
+        signatureSha256 = $SignatureSha256
+        exeSha256       = $ExeSha256
+        zipSha256       = $ZipSha256
+        includeZip      = $IncludeZip
+        baselineVersion = $Version
+        checks          = @()
+        errorCode       = $null
+        message         = $null
+    }
+    return ($doc | ConvertTo-Json -Depth 5 -Compress)
+}
+
+function New-ServerJournalDoc {
+    # staging-operation.json fixture carrying a COMPLETE correlation identity.
+    param(
+        [string]$State = 'REQUEST_SENT',
+        [string]$Operation = 'validate',
+        [string]$RequestId = $script:SRTestId,
+        [string]$Version = '1.2.0',
+        [string]$ExeSha256 = ('e' * 64),
+        [string]$ManifestSha256 = ('b' * 64),
+        [string]$SignatureSha256 = ('c' * 64),
+        [object]$ZipSha256 = $null,
+        [bool]$IncludeZip = $false
+    )
+    $doc = [ordered]@{
+        schemaVersion = 1
+        requestId     = $RequestId
+        operation     = $Operation
+        application   = $ReleaseConfig.AppName
+        version       = $Version
+        includeZip    = $IncludeZip
+        identity      = [ordered]@{ exeSha256 = $ExeSha256; manifestSha256 = $ManifestSha256; signatureSha256 = $SignatureSha256; zipSha256 = $ZipSha256 }
+        state         = $State
+        history       = @()
+        updatedUtc    = '2026-12-18T00:00:00Z'
+        note          = 'test fixture'
+    }
+    return ($doc | ConvertTo-Json -Depth 6 -Compress)
+}
+
+function Set-ServerIntegrationGateFixture([string]$Ws, $Enabled) {
+    # $Enabled = $true -> explicit enablement; $null -> remove the gate (default state).
+    $gatePath = Join-Path $Ws 'server-integration.json'
+    if ($null -eq $Enabled) {
+        if (Test-Path -LiteralPath $gatePath) { Remove-Item -LiteralPath $gatePath -Force }
+        return
+    }
+    $doc = [ordered]@{ schemaVersion = 1; enabled = $Enabled; enabledUtc = '2026-12-18T00:00:00Z'; note = 'test fixture' }
+    Write-TextNoBom -Path $gatePath -Text ($doc | ConvertTo-Json -Depth 4)
+}
+
+function Get-StubResultsDir {
+    # Local directory backing the SFTP-visible PROTECTED results area /results/disk-analyzer/.
+    return (Join-Path $env:STUB_SFTP_ROOT 'results\disk-analyzer')
+}
+
+function Invoke-ManagerActionWithStub([string]$Action, [string]$Ws, [string]$Fx, [string[]]$Extra = $null, [string[]]$StdinLines = $null) {
+    $toolArgs = @('-Action', $Action, '-ProjectRoot', $Fx, '-Workspace', $Ws,
+        '-PendingStatePath', (Join-Path $Fx 'tools\pending-release.json'),
+        '-SftpPath', $stub.StubPath)
+    if ($Extra) { $toolArgs += @($Extra) }
+    return (Invoke-Tool 'Manage-Release.ps1' $toolArgs -StdinLines $StdinLines)
+}
+
+Invoke-Test 'SR1 server status actions default to DISABLED and never connect remotely' {
+    $f = Get-ManagerFixtureArgs 'sr1'
+    $log = Join-Path $fixtureRoot 'sr1-sftp.log'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'sr1-remote') $log
+    $r = Invoke-ManagerActionWithStub 'validation-status' $f.Ws $f.Fx
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("exit {0}" -f $r.Exit) }
+    if ($r.Output -notmatch 'DISABLED') { $problems += 'output lacks the DISABLED guidance' }
+    if ($r.Output -notmatch 'No remote connection was made') { $problems += 'missing the explicit no-connection notice' }
+    if ($r.Output -notmatch 'Legacy behaviour is preserved') { $problems += 'missing legacy-compatibility notice' }
+    if (Test-Path -LiteralPath $log) { $problems += 'the sftp stub was contacted while the gate was disabled' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'disabled default: guidance shown, zero remote connections' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'SR2 a malformed gate file is treated as DISABLED (fail closed)' {
+    $f = Get-ManagerFixtureArgs 'sr2'
+    $log = Join-Path $fixtureRoot 'sr2-sftp.log'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'sr2-remote') $log
+    [System.IO.File]::WriteAllText((Join-Path $f.Ws 'server-integration.json'), '{ this is not json', (New-Object System.Text.UTF8Encoding($false)))
+    $r = Invoke-ManagerActionWithStub 'validation-status' $f.Ws $f.Fx
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("exit {0}" -f $r.Exit) }
+    if ($r.Output -notmatch 'malformed') { $problems += 'output does not report the malformed gate' }
+    if ($r.Output -notmatch 'No remote connection was made') { $problems += 'a malformed gate must not enable remote access' }
+    if (Test-Path -LiteralPath $log) { $problems += 'the sftp stub was contacted with a malformed gate' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'malformed gate treated as DISABLED; nothing connected' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'SR3 a correlated PASS result establishes the outcome for the exact identity' {
+    $f = Get-ManagerFixtureArgs 'sr3'
+    $log = Join-Path $fixtureRoot 'sr3-sftp.log'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'sr3-remote') $log
+    Set-ServerIntegrationGateFixture $f.Ws $true
+    $results = Get-StubResultsDir
+    New-Item -ItemType Directory -Path $results -Force | Out-Null
+    Write-TextNoBom -Path (Join-Path $results ('result-' + $script:SRTestId + '.json')) -Text (New-ServerResultDoc -State 'PASS')
+    Write-TextNoBom -Path (Join-Path $f.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'REQUEST_SENT')
+    $r = Invoke-ManagerActionWithStub 'validation-status' $f.Ws $f.Fx
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("exit {0}" -f $r.Exit) }
+    if ($r.Output -notmatch 'PASS: server validation completed for the EXACT requested identity') { $problems += 'no correlated PASS line' }
+    if ($r.Output -notmatch ([regex]::Escape($script:SRTestId))) { $problems += 'PASS line lacks the requestId' }
+    # Read-only retrieval only: the stub log must contain ls/get lines and nothing else.
+    if (Test-Path -LiteralPath $log) {
+        $bad = @([System.IO.File]::ReadAllLines($log) | Where-Object { $_ -notmatch '^(ls -l|get) ' })
+        if ($bad.Count -gt 0) { $problems += ("non-read-only stub traffic: {0}" -f ($bad -join ' | ')) }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'correlated PASS established; retrieval read-only' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'SR4 a result carrying a DIFFERENT requestId never authorizes the request' {
+    $f = Get-ManagerFixtureArgs 'sr4'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'sr4-remote') ''
+    Set-ServerIntegrationGateFixture $f.Ws $true
+    $results = Get-StubResultsDir
+    New-Item -ItemType Directory -Path $results -Force | Out-Null
+    Write-TextNoBom -Path (Join-Path $results ('result-fedcba9876543210fedcba9876543210.json')) -Text (New-ServerResultDoc -RequestId 'fedcba9876543210fedcba9876543210')
+    Write-TextNoBom -Path (Join-Path $f.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'REQUEST_SENT')
+    $r = Invoke-ManagerActionWithStub 'validation-status' $f.Ws $f.Fx
+    $ok = ($r.Exit -eq 1) -and ($r.Output -match 'does NOT authorize the expected release-candidate identity') -and ($r.Output -match 'requestId') -and ($r.Output -notmatch 'EXACT requested identity')
+    if ($ok) { return @{ Status = 'PASS'; Detail = 'foreign requestId result refused with a correlation failure' } }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; tail: {1}" -f $r.Exit, (@($r.Output -split "`r`n" | Where-Object { $_.Trim() } | Select-Object -Last 1))) }
+}
+
+Invoke-Test 'SR5 every correlated identity-field mismatch fails closed' {
+    $f = Get-ManagerFixtureArgs 'sr5'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'sr5-remote') ''
+    Set-ServerIntegrationGateFixture $f.Ws $true
+    $results = Get-StubResultsDir
+    New-Item -ItemType Directory -Path $results -Force | Out-Null
+    Write-TextNoBom -Path (Join-Path $f.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'REQUEST_SENT')
+    $cases = @(
+        @{ Name = 'version';        Doc = (New-ServerResultDoc -Version '9.9.9') },
+        @{ Name = 'manifestSha256'; Doc = (New-ServerResultDoc -ManifestSha256 ('a' * 64)) },
+        @{ Name = 'exeSha256';      Doc = (New-ServerResultDoc -ExeSha256 ('a' * 64)) },
+        @{ Name = 'signatureSha256'; Doc = (New-ServerResultDoc -SignatureSha256 ('a' * 64)) },
+        @{ Name = 'includeZip';     Doc = (New-ServerResultDoc -IncludeZip $true -ZipSha256 ('d' * 64)) }
+    )
+    $problems = @()
+    foreach ($case in $cases) {
+        Write-TextNoBom -Path (Join-Path $results ('result-' + $script:SRTestId + '.json')) -Text $case.Doc
+        $r = Invoke-ManagerActionWithStub 'validation-status' $f.Ws $f.Fx
+        $ok = ($r.Exit -eq 1) -and ($r.Output -match 'does NOT authorize the expected release-candidate identity') -and ($r.Output -notmatch 'EXACT requested identity')
+        if (-not $ok) { $problems += ("{0}: exit {1}" -f $case.Name, $r.Exit) }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'version/manifest/exe/signature/zip identity mismatches all refused' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'SR6 operations never cross-authorize (rehearsal result ignored for validation)' {
+    $f = Get-ManagerFixtureArgs 'sr6'
+    Set-ServerIntegrationGateFixture $f.Ws $true
+    Write-TextNoBom -Path (Join-Path $f.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'REQUEST_SENT' -Operation 'validate')
+    $problems = @()
+    # Direction 1: a fully valid PASS result for the REHEARSAL operation must be
+    # ignored by a validation query - operations never cross-authorize.
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'sr6-rehearsal-store') ''
+    $results = Get-StubResultsDir
+    New-Item -ItemType Directory -Path $results -Force | Out-Null
+    Write-TextNoBom -Path (Join-Path $results ('result-' + $script:SRTestId + '.json')) -Text (New-ServerResultDoc -Operation 'rehearsal')
+    $r1 = Invoke-ManagerActionWithStub 'validation-status' $f.Ws $f.Fx
+    if ($r1.Exit -ne 0) { $problems += ("validation-status exit {0}" -f $r1.Exit) }
+    if ($r1.Output -notmatch 'ignored for this query') { $problems += 'validation query did not ignore the rehearsal result' }
+    if ($r1.Output -match 'EXACT requested identity') { $problems += 'a rehearsal result satisfied a validation query' }
+    # Direction 2 (vice versa): a fully valid PASS result for the VALIDATE
+    # operation must be ignored by a rehearsal query.
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'sr6-validate-store') ''
+    $results = Get-StubResultsDir
+    New-Item -ItemType Directory -Path $results -Force | Out-Null
+    Write-TextNoBom -Path (Join-Path $results ('result-' + $script:SRTestId + '.json')) -Text (New-ServerResultDoc -Operation 'validate')
+    $r2 = Invoke-ManagerActionWithStub 'rehearsal-status' $f.Ws $f.Fx
+    if ($r2.Exit -ne 0) { $problems += ("rehearsal-status exit {0}" -f $r2.Exit) }
+    if ($r2.Output -notmatch 'ignored for this query') { $problems += 'rehearsal query did not ignore the mismatched operation' }
+    if ($r2.Output -match 'EXACT requested identity') { $problems += 'the validate-operation result satisfied a rehearsal query' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'operation separation enforced in both directions' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'SR7 a missing/unreachable result store is UNKNOWN and never success' {
+    $f = Get-ManagerFixtureArgs 'sr7'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'sr7-remote') ''
+    Set-ServerIntegrationGateFixture $f.Ws $true
+    # The protected results area does not exist: the stub listing fails (exit 1).
+    Write-TextNoBom -Path (Join-Path $f.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'REQUEST_SENT')
+    $r = Invoke-ManagerActionWithStub 'validation-status' $f.Ws $f.Fx
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("exit {0}" -f $r.Exit) }
+    if ($r.Output -notmatch 'UNKNOWN') { $problems += 'no UNKNOWN row for the unreachable store' }
+    if ($r.Output -notmatch 'does NOT prove any request was never received') { $problems += 'missing the absence-is-not-proof notice' }
+    if ($r.Output -match 'EXACT requested identity') { $problems += 'absence was treated as success' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'missing store reported UNKNOWN; nothing inferred' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'SR8 malformed and oversized results are FAIL rows, never success' {
+    $f = Get-ManagerFixtureArgs 'sr8'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'sr8-remote') ''
+    Set-ServerIntegrationGateFixture $f.Ws $true
+    $results = Get-StubResultsDir
+    New-Item -ItemType Directory -Path $results -Force | Out-Null
+    Write-TextNoBom -Path (Join-Path $results ('result-' + $script:SRTestId + '.json')) -Text '{ not valid json'
+    $oversized = (New-ServerResultDoc -RequestId 'fedcba9876543210fedcba9876543210') + (' ' * 66000)
+    Write-TextNoBom -Path (Join-Path $results 'result-fedcba9876543210fedcba9876543210.json') -Text $oversized
+    Write-TextNoBom -Path (Join-Path $f.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'REQUEST_SENT')
+    $r = Invoke-ManagerActionWithStub 'validation-status' $f.Ws $f.Fx
+    $ok = ($r.Exit -eq 1) -and ($r.Output -match 'MALFORMED/UNTRUSTED') -and ($r.Output -notmatch 'EXACT requested identity')
+    if ($ok) { return @{ Status = 'PASS'; Detail = 'malformed + oversized results reported as failures' } }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; tail: {1}" -f $r.Exit, (@($r.Output -split "`r`n" | Where-Object { $_.Trim() } | Select-Object -Last 1))) }
+}
+
+Invoke-Test 'SR9 unexpected child names in the protected store are ignored, never processed' {
+    $f = Get-ManagerFixtureArgs 'sr9'
+    $log = Join-Path $fixtureRoot 'sr9-sftp.log'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'sr9-remote') $log
+    Set-ServerIntegrationGateFixture $f.Ws $true
+    $results = Get-StubResultsDir
+    New-Item -ItemType Directory -Path $results -Force | Out-Null
+    Write-TextNoBom -Path (Join-Path $results 'notes.txt') -Text 'not a result'
+    Write-TextNoBom -Path (Join-Path $results 'result-ZZZ.json') -Text 'not a result name'
+    Write-TextNoBom -Path (Join-Path $results ('result-' + $script:SRTestId + '.json')) -Text (New-ServerResultDoc -State 'PASS')
+    Write-TextNoBom -Path (Join-Path $f.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'REQUEST_SENT')
+    $r = Invoke-ManagerActionWithStub 'validation-status' $f.Ws $f.Fx
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("exit {0}" -f $r.Exit) }
+    if ($r.Output -notmatch 'unexpected child name') { $problems += 'unexpected children not reported' }
+    if ($r.Output -notmatch 'EXACT requested identity') { $problems += 'the valid correlated result was not established' }
+    if (Test-Path -LiteralPath $log) {
+        $gets = @([System.IO.File]::ReadAllLines($log) | Where-Object { $_ -match '^get ' })
+        if ($gets.Count -ne 1) { $problems += ("expected exactly 1 download (the valid result); saw {0}" -f $gets.Count) }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'unexpected children ignored; only the valid result downloaded' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'SR10 legacy 12-char request records are informational only' {
+    $f = Get-ManagerFixtureArgs 'sr10'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'sr10-remote') ''
+    Set-ServerIntegrationGateFixture $f.Ws $true
+    $legacyDir = Join-Path $f.Ws 'validation-requests'
+    New-Item -ItemType Directory -Path $legacyDir -Force | Out-Null
+    $legacy = [ordered]@{ kind = 'server-validation'; status = 'PENDING'; requestId = 'abc123def456'; version = '1.2.0'; requestedUtc = '2026-12-18T00:00:00Z' }
+    Write-TextNoBom -Path (Join-Path $legacyDir 'legacy-validation.json') -Text ($legacy | ConvertTo-Json)
+    # No journal and an EMPTY store: the legacy record must never become automated success.
+    $r = Invoke-ManagerActionWithStub 'validation-status' $f.Ws $f.Fx
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("exit {0}" -f $r.Exit) }
+    if ($r.Output -notmatch 'LEGACY request record') { $problems += 'legacy record not surfaced' }
+    if ($r.Output -notmatch 'informational only') { $problems += 'missing the informational-only warning' }
+    if ($r.Output -match 'EXACT requested identity') { $problems += 'a legacy record established automated success' }
+    if ($r.Output -notmatch 'PENDING') { $problems += 'no PENDING row for the absent result' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'legacy record informational; absence reported PENDING, never success' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'SR11 a PASS result without a local identity is UNVERIFIED' {
+    $f = Get-ManagerFixtureArgs 'sr11'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'sr11-remote') ''
+    Set-ServerIntegrationGateFixture $f.Ws $true
+    $results = Get-StubResultsDir
+    New-Item -ItemType Directory -Path $results -Force | Out-Null
+    Write-TextNoBom -Path (Join-Path $results ('result-' + $script:SRTestId + '.json')) -Text (New-ServerResultDoc -State 'PASS')
+    # No journal => no correlation identity.
+    $r = Invoke-ManagerActionWithStub 'validation-status' $f.Ws $f.Fx
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("exit {0}" -f $r.Exit) }
+    if ($r.Output -notmatch 'UNVERIFIED') { $problems += 'PASS without identity not marked UNVERIFIED' }
+    if ($r.Output -match 'EXACT requested identity') { $problems += 'an uncorrelated PASS established success' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'uncorrelated PASS treated as UNVERIFIED context only' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'SR12 a correlated FAIL result exits non-zero with the server errorCode' {
+    $f = Get-ManagerFixtureArgs 'sr12'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'sr12-remote') ''
+    Set-ServerIntegrationGateFixture $f.Ws $true
+    $results = Get-StubResultsDir
+    New-Item -ItemType Directory -Path $results -Force | Out-Null
+    $doc = New-ServerResultDoc -State 'FAIL'
+    $obj = $doc | ConvertFrom-Json
+    $obj.PSObject.Properties['errorCode'].Value = 'SIGNATURE_MISMATCH'
+    $obj.PSObject.Properties['message'].Value = 'fixture failure'
+    Write-TextNoBom -Path (Join-Path $results ('result-' + $script:SRTestId + '.json')) -Text ($obj | ConvertTo-Json -Depth 5 -Compress)
+    Write-TextNoBom -Path (Join-Path $f.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'REQUEST_SENT')
+    $r = Invoke-ManagerActionWithStub 'validation-status' $f.Ws $f.Fx
+    $ok = ($r.Exit -eq 1) -and ($r.Output -match 'FAIL: server validation failed') -and ($r.Output -match 'SIGNATURE_MISMATCH')
+    if ($ok) { return @{ Status = 'PASS'; Detail = 'correlated FAIL reported with errorCode; exit 1' } }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; tail: {1}" -f $r.Exit, (@($r.Output -split "`r`n" | Where-Object { $_.Trim() } | Select-Object -Last 1))) }
+}
+
+Invoke-Test 'SR13 a correlated UNKNOWN result is never success' {
+    $f = Get-ManagerFixtureArgs 'sr13'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'sr13-remote') ''
+    Set-ServerIntegrationGateFixture $f.Ws $true
+    $results = Get-StubResultsDir
+    New-Item -ItemType Directory -Path $results -Force | Out-Null
+    Write-TextNoBom -Path (Join-Path $results ('result-' + $script:SRTestId + '.json')) -Text (New-ServerResultDoc -State 'UNKNOWN')
+    Write-TextNoBom -Path (Join-Path $f.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'REQUEST_SENT')
+    $r = Invoke-ManagerActionWithStub 'validation-status' $f.Ws $f.Fx
+    $ok = ($r.Exit -eq 0) -and ($r.Output -match 'UNKNOWN is never success') -and ($r.Output -notmatch 'EXACT requested identity')
+    if ($ok) { return @{ Status = 'PASS'; Detail = 'UNKNOWN surfaced verbatim; never success' } }
+    return @{ Status = 'FAIL'; Detail = ("exit {0}; tail: {1}" -f $r.Exit, (@($r.Output -split "`r`n" | Where-Object { $_.Trim() } | Select-Object -Last 1))) }
+}
+
+Invoke-Test 'SR14 bounded polling terminates within the configured timeout' {
+    $f = Get-ManagerFixtureArgs 'sr14'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'sr14-remote') ''
+    Set-ServerIntegrationGateFixture $f.Ws $true
+    # Empty store + polling: PENDING never becomes terminal, so the TOTAL wait must be bounded.
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-ManagerActionWithStub 'validation-status' $f.Ws $f.Fx @('-ServerStatusPollSeconds', '1', '-ServerStatusPollTimeoutSeconds', '2')
+    $sw.Stop()
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("exit {0}" -f $r.Exit) }
+    if ($r.Output -notmatch 'Bounded polling timed out after 2s') { $problems += 'no bounded-polling timeout notice' }
+    $passes = @([regex]::Matches($r.Output, 'Inspection pass') ).Count
+    if ($passes -lt 2) { $problems += ("expected multiple inspection passes; saw {0}" -f $passes) }
+    if ($sw.Elapsed.TotalSeconds -gt 30) { $problems += ("polling ran {0:n1}s - not bounded" -f $sw.Elapsed.TotalSeconds) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = ("polling bounded: {0} passes in {1:n1}s" -f $passes, $sw.Elapsed.TotalSeconds) } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'SR15 staging with the gate DISABLED keeps the legacy three-finals + VALIDATE flow' {
+    $ctx = New-StagingTestContext 'sr15'
+    Set-StubEnv 'normal' $ctx.Remote ''
+    Set-ServerIntegrationGateFixture $ctx.Ws $null
+    $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("exit {0}" -f $r.Exit) }
+    if ($r.Output -notmatch 'Server integration is DISABLED') { $problems += 'no DISABLED notice from staging' }
+    $files = @(Get-ChildItem -LiteralPath (Get-StubStagedDir) -File | ForEach-Object { $_.Name })
+    foreach ($n in @('ABDiskAnalyzer-1.2.0.exe', 'latest.json', 'latest.json.sig', 'VALIDATE')) {
+        if ($files -notcontains $n) { $problems += "remote staging dir is missing: $n" }
+    }
+    $requestsDir = Join-Path $env:STUB_SFTP_ROOT 'staging\disk-analyzer\requests'
+    if (Test-Path -LiteralPath $requestsDir) { $problems += 'a requests area was created while the gate was disabled' }
+    $journal = Join-Path $ctx.Ws 'staging-operation.json'
+    if (-not (Test-Path -LiteralPath $journal)) { $problems += 'no journal written' }
+    else {
+        $j = [System.IO.File]::ReadAllText($journal) | ConvertFrom-Json
+        if ([string]$j.state -ne 'COMPLETED') { $problems += ("journal state {0}" -f $j.state) }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'legacy flow unchanged: three finals + VALIDATE; no requests area' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'SR16 staging with the gate ENABLED commits a correlated request file atomically' {
+    $ctx = New-StagingTestContext 'sr16'
+    Set-StubEnv 'normal' $ctx.Remote ''
+    Set-ServerIntegrationGateFixture $ctx.Ws $true
+    $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("exit {0}" -f $r.Exit) }
+    if ($r.Output -notmatch 'Correlated request file committed') { $problems += 'no request-file commit notice' }
+    $files = @(Get-ChildItem -LiteralPath (Get-StubStagedDir) -File | ForEach-Object { $_.Name })
+    foreach ($n in @('ABDiskAnalyzer-1.2.0.exe', 'latest.json', 'latest.json.sig', 'VALIDATE')) {
+        if ($files -notcontains $n) { $problems += "remote staging dir is missing: $n" }
+    }
+    if ($files -contains 'DEPLOY') { $problems += 'DEPLOY trigger exists (must never happen)' }
+    $requestsDir = Join-Path $env:STUB_SFTP_ROOT 'staging\disk-analyzer\requests'
+    $reqFiles = @(Get-ChildItem -LiteralPath $requestsDir -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    if ($reqFiles.Count -ne 1) { $problems += ("expected exactly 1 request file; saw {0}" -f $reqFiles.Count) }
+    elseif ($reqFiles[0] -notmatch '^request-[0-9a-f]{32}\.json$') { $problems += ("unexpected request file name: {0}" -f $reqFiles[0]) }
+    else {
+        $req = [System.IO.File]::ReadAllText((Join-Path $requestsDir $reqFiles[0])) | ConvertFrom-Json
+        if ([string]$req.operation -ne 'validate') { $problems += ("request operation {0}" -f $req.operation) }
+        if ([string]$req.version -ne '1.2.0') { $problems += ("request version {0}" -f $req.version) }
+        if ([string]$req.requestId -notmatch '^[0-9a-f]{32}$') { $problems += 'request requestId not 32-hex' }
+        $reqErrors = @(Get-ServerRequestContractErrors -JsonText ([System.IO.File]::ReadAllText((Join-Path $requestsDir $reqFiles[0]))))
+        if ($reqErrors.Count -gt 0) { $problems += ("request file fails the contract: {0}" -f ($reqErrors -join '; ')) }
+        # The journal must carry the SAME requestId (identity binding).
+        $j = [System.IO.File]::ReadAllText((Join-Path $ctx.Ws 'staging-operation.json')) | ConvertFrom-Json
+        if ([string]$j.requestId -ne [string]$req.requestId) { $problems += 'journal requestId does not match the committed request file' }
+        if ([string]$j.state -ne 'COMPLETED') { $problems += ("journal state {0}" -f $j.state) }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'correlated request committed atomically; journal bound to the same requestId' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'SR17 the enable-gate refuses a wrong confirmation and leaves the state unchanged' {
+    $f = Get-ManagerFixtureArgs 'sr17'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'sr17-remote') ''
+    $gatePath = Join-Path $f.Ws 'server-integration.json'
+    $r = Invoke-ManagerActionWithStub 'enable-server-integration' $f.Ws $f.Fx @() @('WRONG')
+    $problems = @()
+    if ($r.Output -notmatch 'NOT changed') { $problems += 'no fail-closed abort notice' }
+    if (Test-Path -LiteralPath $gatePath) { $problems += 'the gate was enabled despite a wrong confirmation' }
+    # Empty stdin (default harness line) must also abort, not enable.
+    $r2 = Invoke-ManagerActionWithStub 'enable-server-integration' $f.Ws $f.Fx
+    if ($r2.Output -notmatch 'NOT changed') { $problems += 'empty confirmation did not abort' }
+    if (Test-Path -LiteralPath $gatePath) { $problems += 'the gate was enabled on empty confirmation' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'gate enablement refused on wrong/empty confirmation (fail closed)' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'SR18 the enable-gate round-trips ENABLE then DISABLE explicitly' {
+    $f = Get-ManagerFixtureArgs 'sr18'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'sr18-remote') ''
+    $gatePath = Join-Path $f.Ws 'server-integration.json'
+    $r1 = Invoke-ManagerActionWithStub 'enable-server-integration' $f.Ws $f.Fx @() @('ENABLE')
+    $problems = @()
+    if ($r1.Output -notmatch 'Server integration ENABLED') { $problems += 'ENABLE did not report success' }
+    if (-not (Test-Path -LiteralPath $gatePath)) { $problems += 'gate file not created by ENABLE' }
+    else {
+        $g = [System.IO.File]::ReadAllText($gatePath) | ConvertFrom-Json
+        if ($g.enabled -ne $true) { $problems += 'gate file does not record enabled=true' }
+    }
+    # With the gate enabled the status action now CONNECTS (read-only).
+    $log = Join-Path $fixtureRoot 'sr18-sftp.log'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'sr18-remote') $log
+    $r2 = Invoke-ManagerActionWithStub 'validation-status' $f.Ws $f.Fx
+    if ($r2.Output -notmatch 'enabled') { $problems += 'status action did not see the enabled gate' }
+    if (-not (Test-Path -LiteralPath $log)) { $problems += 'enabled gate did not permit the read-only inspection' }
+    $r3 = Invoke-ManagerActionWithStub 'enable-server-integration' $f.Ws $f.Fx @() @('DISABLE')
+    if ($r3.Output -notmatch 'Server integration DISABLED') { $problems += 'DISABLE did not report success' }
+    if (Test-Path -LiteralPath $gatePath) { $problems += 'gate file not removed by DISABLE' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'gate ENABLE/DISABLE round-trip works; disable restores the default' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+# ---------- interrupted staging recovery tests (STEP 69B.1 journal) ----------------------------------------
+
+Invoke-Test 'JR1 reconcile with no journal reports nothing to reconcile and connects nowhere' {
+    $f = Get-ManagerFixtureArgs 'jr1'
+    $log = Join-Path $fixtureRoot 'jr1-sftp.log'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'jr1-remote') $log
+    $r = Invoke-ManagerActionWithStub 'reconcile' $f.Ws $f.Fx
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("exit {0}" -f $r.Exit) }
+    if ($r.Output -notmatch 'nothing to reconcile') { $problems += 'missing the nothing-to-reconcile notice' }
+    if (Test-Path -LiteralPath (Join-Path $f.Ws 'staging-operation.json')) { $problems += 'a journal appeared from nowhere' }
+    if (Test-Path -LiteralPath $log) { $problems += 'reconcile connected remotely with no journal' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'no journal: nothing to reconcile; zero remote traffic' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'JR2 reconcile leaves a COMPLETED journal untouched' {
+    $f = Get-ManagerFixtureArgs 'jr2'
+    $log = Join-Path $fixtureRoot 'jr2-sftp.log'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'jr2-remote') $log
+    $journalPath = Join-Path $f.Ws 'staging-operation.json'
+    Write-TextNoBom -Path $journalPath -Text (New-ServerJournalDoc -State 'COMPLETED')
+    $before = [System.IO.File]::ReadAllText($journalPath)
+    $r = Invoke-ManagerActionWithStub 'reconcile' $f.Ws $f.Fx
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("exit {0}" -f $r.Exit) }
+    if ($r.Output -notmatch 'Nothing to reconcile') { $problems += 'missing the COMPLETED notice' }
+    $after = [System.IO.File]::ReadAllText($journalPath)
+    if ($after -ne $before) { $problems += 'the COMPLETED journal was modified' }
+    if (Test-Path -LiteralPath $log) { $problems += 'reconcile connected remotely for a COMPLETED journal' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'COMPLETED journal preserved verbatim; no remote traffic' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'JR3 reconcile quarantines an unresolved journal only after RECONCILE confirmation' {
+    $f = Get-ManagerFixtureArgs 'jr3'
+    $log = Join-Path $fixtureRoot 'jr3-sftp.log'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'jr3-remote') $log
+    $journalPath = Join-Path $f.Ws 'staging-operation.json'
+    Write-TextNoBom -Path $journalPath -Text (New-ServerJournalDoc -State 'REQUEST_SENT')
+    # Simulate a workstation crash after a successful transfer: the remote staging
+    # directory holds the finals + trigger from the interrupted operation.
+    $staged = Join-Path $env:STUB_SFTP_ROOT 'staging\disk-analyzer'
+    New-Item -ItemType Directory -Path $staged -Force | Out-Null
+    Write-TextNoBom -Path (Join-Path $staged 'VALIDATE') -Text ('{0}  1.2.0' -f ('b' * 64))
+    $r = Invoke-ManagerActionWithStub 'reconcile' $f.Ws $f.Fx @() @('RECONCILE')
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("exit {0}" -f $r.Exit) }
+    if ($r.Output -notmatch 'INFORMATION ONLY') { $problems += 'remote observations not marked as information-only' }
+    if (Test-Path -LiteralPath $journalPath) { $problems += 'the unresolved journal was not moved aside' }
+    $quarantined = @(Get-ChildItem -LiteralPath $f.Ws -Filter 'staging-operation.reconciled-*.json' -File)
+    if ($quarantined.Count -ne 1) { $problems += ("expected 1 quarantined journal; saw {0}" -f $quarantined.Count) }
+    $history = Join-Path $f.Ws 'staging-operations.jsonl'
+    $reconciled = 0
+    if (Test-Path -LiteralPath $history) {
+        $reconciled = @([System.IO.File]::ReadAllLines($history) | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.state -eq 'RECONCILED' }).Count
+    }
+    if ($reconciled -ne 1) { $problems += ("expected 1 RECONCILED history record; saw {0}" -f $reconciled) }
+    if (Test-Path -LiteralPath $log) {
+        $bad = @([System.IO.File]::ReadAllLines($log) | Where-Object { $_ -notmatch '^ls -l ' })
+        if ($bad.Count -gt 0) { $problems += ("reconcile performed non-read-only remote traffic: {0}" -f ($bad -join ' | ')) }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'journal quarantined (moved, never deleted); RECONCILED recorded; inspection read-only' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'JR4 reconcile refuses a wrong confirmation and leaves the journal in place' {
+    $f = Get-ManagerFixtureArgs 'jr4'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'jr4-remote') ''
+    $journalPath = Join-Path $f.Ws 'staging-operation.json'
+    Write-TextNoBom -Path $journalPath -Text (New-ServerJournalDoc -State 'TRIGGER_CREATED')
+    $before = [System.IO.File]::ReadAllText($journalPath)
+    $r = Invoke-ManagerActionWithStub 'reconcile' $f.Ws $f.Fx @() @('WRONG')
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'a wrong confirmation did not fail' }
+    if ($r.Output -notmatch 'Confirmation text did not match') { $problems += 'missing the confirmation-refusal notice' }
+    if (-not (Test-Path -LiteralPath $journalPath)) { $problems += 'the journal was moved despite the refused confirmation' }
+    if ((Test-Path -LiteralPath $journalPath) -and ([System.IO.File]::ReadAllText($journalPath) -ne $before)) { $problems += 'the journal content changed' }
+    if (@(Get-ChildItem -LiteralPath $f.Ws -Filter 'staging-operation.*.json' -File).Count -gt 0) { $problems += 'a quarantine file appeared despite the refusal' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'refused confirmation changed nothing' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'JR5 a MALFORMED journal is quarantined as corrupt after confirmation' {
+    $f = Get-ManagerFixtureArgs 'jr5'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'jr5-remote') ''
+    $journalPath = Join-Path $f.Ws 'staging-operation.json'
+    [System.IO.File]::WriteAllText($journalPath, '{{{ not json', (New-Object System.Text.UTF8Encoding($false)))
+    $r = Invoke-ManagerActionWithStub 'reconcile' $f.Ws $f.Fx @() @('RECONCILE')
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("exit {0}" -f $r.Exit) }
+    if ($r.Output -notmatch 'MALFORMED') { $problems += 'the malformed journal was not flagged' }
+    if (Test-Path -LiteralPath $journalPath) { $problems += 'the malformed journal was not moved aside' }
+    if (@(Get-ChildItem -LiteralPath $f.Ws -Filter 'staging-operation.corrupt-*.json' -File).Count -ne 1) { $problems += 'no .corrupt quarantine file' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'malformed journal quarantined as corrupt; staging unblocked' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'JR6 an unresolved journal BLOCKS staging before any remote operation' {
+    $ctx = New-StagingTestContext 'jr6'
+    $log = Join-Path $fixtureRoot 'jr6-sftp.log'
+    Set-StubEnv 'normal' $ctx.Remote $log
+    Write-TextNoBom -Path (Join-Path $ctx.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'REQUEST_SENT')
+    # The interrupted operation left externally visible effects remotely.
+    New-Item -ItemType Directory -Path (Get-StubStagedDir) -Force | Out-Null
+    Write-TextNoBom -Path (Join-Path (Get-StubStagedDir) 'VALIDATE') -Text ('{0}  1.2.0' -f ('b' * 64))
+    $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'staging proceeded despite an unresolved journal' }
+    if ($r.Output -notmatch 'UNRESOLVED staging operation') { $problems += 'missing the unresolved-journal refusal' }
+    if ($r.Output -notmatch 'reconcile') { $problems += 'the refusal does not point at reconciliation' }
+    if (Test-Path -LiteralPath $log) { $problems += 'staging contacted the server before clearing the journal gate' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'unresolved journal blocks staging with zero remote traffic' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'JR7 an INTENT journal clears only on positive proof that nothing external happened' {
+    $ctx = New-StagingTestContext 'jr7'
+    Set-StubEnv 'normal' $ctx.Remote ''
+    Write-TextNoBom -Path (Join-Path $ctx.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'INTENT')
+    # The crashed run recorded INTENT but the remote staging directory is genuinely empty.
+    New-Item -ItemType Directory -Path (Get-StubStagedDir) -Force | Out-Null
+    $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("exit {0}" -f $r.Exit) }
+    if ($r.Output -notmatch 'positively shows no externally visible effect') { $problems += 'missing the positive-proof notice' }
+    $files = @(Get-ChildItem -LiteralPath (Get-StubStagedDir) -File | ForEach-Object { $_.Name })
+    foreach ($n in @('ABDiskAnalyzer-1.2.0.exe', 'latest.json', 'latest.json.sig', 'VALIDATE')) {
+        if ($files -notcontains $n) { $problems += "remote staging dir is missing: $n" }
+    }
+    $j = $null
+    if (Test-Path -LiteralPath (Join-Path $ctx.Ws 'staging-operation.json')) {
+        $j = [System.IO.File]::ReadAllText((Join-Path $ctx.Ws 'staging-operation.json')) | ConvertFrom-Json
+    }
+    if ($null -eq $j) { $problems += 'no journal after the recovered run' }
+    else {
+        if ([string]$j.state -ne 'COMPLETED') { $problems += ("journal state {0}" -f $j.state) }
+        if ([string]$j.requestId -eq $script:SRTestId) { $problems += 'the interrupted requestId was reused' }
+        if ([string]$j.requestId -notmatch '^[0-9a-f]{32}$') { $problems += 'new requestId is not 32-hex' }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'INTENT cleared on positive proof; fresh requestId; staging completed' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'JR8 an INTENT journal is NOT cleared when the remote shows an external effect' {
+    $ctx = New-StagingTestContext 'jr8'
+    $log = Join-Path $fixtureRoot 'jr8-sftp.log'
+    Set-StubEnv 'normal' $ctx.Remote $log
+    Write-TextNoBom -Path (Join-Path $ctx.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'INTENT')
+    # The crashed run DID create the trigger remotely: staging must refuse.
+    New-Item -ItemType Directory -Path (Get-StubStagedDir) -Force | Out-Null
+    Write-TextNoBom -Path (Join-Path (Get-StubStagedDir) 'VALIDATE') -Text ('{0}  1.2.0' -f ('b' * 64))
+    $r = Invoke-Tool 'Stage-Release.ps1' $ctx.Common
+    $problems = @()
+    if ($r.Exit -eq 0) { $problems += 'staging proceeded despite a remote trigger' }
+    if ($r.Output -notmatch 'cannot be cleared automatically') { $problems += 'missing the refusal notice' }
+    if (Test-Path -LiteralPath $log) {
+        $bad = @([System.IO.File]::ReadAllLines($log) | Where-Object { $_ -notmatch '^ls -l ' })
+        if ($bad.Count -gt 0) { $problems += ("non-read-only remote traffic: {0}" -f ($bad -join ' | ')) }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'INTENT blocked by positive remote evidence; inspection read-only' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'JR9 a forged COMPLETED journal never establishes external success' {
+    $f = Get-ManagerFixtureArgs 'jr9'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'jr9-remote') ''
+    Set-ServerIntegrationGateFixture $f.Ws $true
+    # Local state is forgeable; it must never become server-side success. The store is
+    # empty, so the only honest answer is PENDING/UNKNOWN.
+    Write-TextNoBom -Path (Join-Path $f.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'COMPLETED')
+    $r = Invoke-ManagerActionWithStub 'validation-status' $f.Ws $f.Fx
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("exit {0}" -f $r.Exit) }
+    if ($r.Output -match 'EXACT requested identity') { $problems += 'a local journal established server success' }
+    if ($r.Output -notmatch 'PENDING') { $problems += 'no PENDING row for the absent result' }
+    if ($r.Output -notmatch 'never success') { $problems += 'missing the PENDING-is-never-success notice' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'forged local COMPLETED state cannot fabricate a server outcome' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'JR10 the full recovery chain: blocked staging -> reconcile -> resumed staging, no duplicates' {
+    $ctx = New-StagingTestContext 'jr10'
+    Set-StubEnv 'normal' $ctx.Remote ''
+    # 1. A normal successful staging run.
+    $r1 = Invoke-Tool 'Stage-Release.ps1' $ctx.Common
+    $problems = @()
+    if ($r1.Exit -ne 0) { return @{ Status = 'FAIL'; Detail = ("baseline staging failed: exit {0}" -f $r1.Exit) } }
+    # 2. Simulate the Step 69A.2 crash: the local completion record is replaced by an
+    #    unresolved journal while the remote keeps the externally visible effects.
+    Write-TextNoBom -Path (Join-Path $ctx.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'REQUEST_SENT')
+    $r2 = Invoke-Tool 'Stage-Release.ps1' $ctx.Common
+    if ($r2.Exit -eq 0) { $problems += 'staging proceeded despite the unresolved journal' }
+    # 3. Human reconciliation quarantines the journal.
+    $r3 = Invoke-ManagerActionWithStub 'reconcile' $ctx.Ws $ctx.Fx @() @('RECONCILE')
+    if ($r3.Exit -ne 0) { $problems += ("reconcile exit {0}" -f $r3.Exit) }
+    if (@(Get-ChildItem -LiteralPath $ctx.Ws -Filter 'staging-operation.reconciled-*.json' -File).Count -ne 1) { $problems += 'no quarantined journal after reconciliation' }
+    # 4. Resumed staging proceeds and must not duplicate anything remotely.
+    $r4 = Invoke-Tool 'Stage-Release.ps1' $ctx.Common
+    if ($r4.Exit -ne 0) { $problems += ("resumed staging exit {0}" -f $r4.Exit) }
+    $files = @(Get-ChildItem -LiteralPath (Get-StubStagedDir) -File | ForEach-Object { $_.Name })
+    $validateCount = @($files | Where-Object { $_ -eq 'VALIDATE' }).Count
+    $uploadTemps = @($files | Where-Object { $_ -like '*.upload-*' })
+    if ($validateCount -ne 1) { $problems += ("expected exactly 1 VALIDATE trigger; saw {0}" -f $validateCount) }
+    if ($uploadTemps.Count -gt 0) { $problems += ("leftover upload temps: {0}" -f ($uploadTemps -join ',')) }
+    foreach ($n in @('ABDiskAnalyzer-1.2.0.exe', 'latest.json', 'latest.json.sig')) {
+        if ($files -notcontains $n) { $problems += "remote staging dir is missing: $n" }
+    }
+    $history = Join-Path $ctx.Ws 'staging-operations.jsonl'
+    $reconciled = 0
+    if (Test-Path -LiteralPath $history) {
+        $reconciled = @([System.IO.File]::ReadAllLines($history) | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.state -eq 'RECONCILED' }).Count
+    }
+    if ($reconciled -ne 1) { $problems += ("expected 1 RECONCILED record; saw {0}" -f $reconciled) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'blocked -> reconciled -> resumed; exactly one trigger; no duplicate artifacts' } }
     return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
 }
 

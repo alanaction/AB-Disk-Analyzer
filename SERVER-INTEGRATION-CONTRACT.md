@@ -1,10 +1,19 @@
-# SERVER-INTEGRATION-CONTRACT.md - proposed contracts for Step 69B
+# SERVER-INTEGRATION-CONTRACT.md - server integration contracts
 
-Status: **PROPOSED / NOT IMPLEMENTED.** This document is the Step 69B design record.
-Nothing described here has been deployed to abservers.com, and no Windows-side tool in
-this phase depends on any of it. Everything marked IMPLEMENTED below already exists and
-is tested; everything marked PROPOSED requires an explicit future implementation
-request before any server change.
+Status: the Windows CLIENT side of Step 69B.1 is IMPLEMENTED and regression-tested,
+but production integration is **DISABLED BY DEFAULT** and stays disabled until the
+server infrastructure described in §2.4 exists and is explicitly enabled by a human
+(operator gate, `Manage-Release.ps1 -Action enable-server-integration`). The server
+infrastructure itself is PROPOSED — nothing in this document has been deployed to
+abservers.com, and no systemd unit in server\linux\systemd\ is installed. Sections
+marked PROPOSED require an explicit future implementation request before any server
+change.
+
+This document supersedes the earlier Step 69B design that placed a status file in
+the staging area (`/staging/disk-analyzer/status-<version>.json`). That design is
+**withdrawn**: the staging area is owned by the uploading account (`abdeploy`), so a
+status file written there is forgeable by the very account whose operations it would
+report on. The protected-results architecture below replaces it.
 
 Vocabulary (same as the release manager): PASS / FAIL / WARNING / PENDING / NOT RUN /
 UNKNOWN / NOT APPLICABLE. Unknown is never success.
@@ -16,21 +25,43 @@ UNKNOWN / NOT APPLICABLE. Unknown is never success.
   OpenSSH no-clobber rename to finals, finals re-verified, and a trigger file
   (VALIDATE after successful real staging, DEPLOY-DRYRUN for rehearsal). The tool
   hard-refuses to create a trigger named DEPLOY.
+- **Durable staging-operation journal** ({workspace}\staging-operation.json +
+  append-only staging-operations.jsonl): the intent is recorded BEFORE any externally
+  visible operation. States: INTENT -> UPLOADS_DONE -> FINALS_VERIFIED ->
+  REQUEST_SENT -> TRIGGER_CREATED -> COMPLETED (forward-only). An unresolved journal
+  BLOCKS staging before any remote connection; an INTENT journal is cleared only when
+  a read-only remote probe POSITIVELY shows no externally visible effect (no finals,
+  no trigger, no upload temps); any later unresolved state ALWAYS refuses. A missing
+  server result alone never proves a request was never received.
+- **Correlated request files**: when the integration gate is enabled, Stage-Release.ps1
+  additionally commits a request JSON (schema in §2.2) under /staging/disk-analyzer/requests/
+  via upload-temp-name -> no-clobber rename -> download-back SHA-256 verification.
+  Every request carries a unique 32-lowercase-hex requestId generated before any
+  transfer, and binds the exact candidate identity (manifest/signature/exe/zip
+  SHA-256 + version + operation). With the gate disabled (the default) the legacy
+  trigger flow is unchanged and NO remote connection is made for status purposes.
+- **Server status actions** (Manage-Release.ps1): `-Action validation-status`,
+  `-Action rehearsal-status` (read-only protected-results retrieval, shape validation,
+  identity correlation, bounded polling with -ServerStatusPollSeconds /
+  -ServerStatusPollTimeoutSeconds), `-Action reconcile` (human-confirmed quarantine of
+  an unresolved or malformed journal), `-Action operations` (outstanding-operations
+  view), `-Action enable-server-integration` (interactive ENABLE/DISABLE gate).
 - tools\Manage-Release.ps1 -Action request-validation writes a local
   {workspace}\validation-requests\<version>-<requestId>.json record with fields:
   schemaVersion, requestId, requestedUtc, application, version, exeSha256, zipSha256,
-  manifestSha256, status ("PENDING"), note. This is a REQUEST RECORD, not a server
-  response - no server status infrastructure exists yet.
+  manifestSha256, status ("PENDING"), note. Legacy records carry 12-character request
+  IDs and are INFORMATIONAL ONLY - they never establish automated success.
 - tools\Test-ProductionRelease.ps1 verifies the LIVE production URLs read-only over
   HTTPS (manifest + .sig, RSA-PSS verified against the approved embedded trust key
   before any field is trusted; size caps; never executes downloads).
 - SFTP success proves TRANSFER ONLY. No Windows-side tool ever claims that
   server-side validation succeeded.
 
-## 2. PROPOSED: server validation status contract (Step 69B)
+## 2. PROTECTED SERVER STATUS ARCHITECTURE (Step 69B.1)
 
 Goal: let the Windows side learn the outcome of server-side validation/rehearsal
-without ever performing publication.
+without ever performing publication, and make those outcomes unforgeable by the
+uploading account.
 
 ### 2.1 Trigger files (already produced by Stage-Release.ps1)
 
@@ -41,44 +72,148 @@ without ever performing publication.
 - DEPLOY - NEVER created by Windows-side tooling. Publication remains an explicit
   server-side human action.
 
-### 2.2 PROPOSED: status file written by the server
+Legacy triggers remain the compatibility surface: they keep working unchanged while
+the integration gate is disabled. Legacy trigger content carries no correlated
+identity, so a legacy trigger request can NEVER establish automated success - only a
+correlated result (§2.3) matching the exact requested identity can.
 
-Path: /staging/disk-analyzer/status-<version>.json (UTF-8, no BOM, one JSON object).
+### 2.2 PROPOSED: request correlation contract (client -> server)
+
+Transport: one file per request under /staging/disk-analyzer/requests/ (SFTP-visible
+path of the protected results area's sibling staging request directory). File names
+are unique per request; the client uploads under a unique temp name and renames
+no-clobber, then verifies by downloading the committed file back and hashing it.
+
+Schema (schemaVersion 1):
 
     {
       "schemaVersion": 1,
-      "requestId": "<echo of the Windows requestId or null>",
+      "requestId": "<32 lowercase hex characters>",
+      "operation": "validate | rehearsal",
       "application": "AB Disk Analyzer",
-      "version": "1.2.1",
-      "exeSha256": "<lowercase hex>",
-      "zipSha256": "<lowercase hex or null>",
-      "manifestSha256": "<lowercase hex>",
-      "validation": "VALIDATED | FAILED | NOT RUN",
-      "rehearsal": "DONE | FAILED | NOT RUN",
-      "checkedUtc": "yyyy-MM-ddTHH:mm:ssZ",
-      "notes": "<short human-readable outcome>"
+      "version": "<x.y.z>",
+      "requestedUtc": "<yyyy-MM-ddTHH:mm:ssZ>",
+      "manifestSha256": "<64 lowercase hex>",
+      "signatureSha256": "<64 lowercase hex>",
+      "exeSha256": "<64 lowercase hex>",
+      "zipSha256": "<64 lowercase hex or null>",
+      "includeZip": true | false
     }
 
-Rules:
+Rules (enforced client-side by tools\ReleaseConfiguration.ps1
+Get-ServerRequestContractErrors and server-side by server\linux\ab_server_contract.py):
 
-1. The server WRITES this file; the Windows side only READS it. No Windows tool ever
-   writes a status file (fail closed: a status file that does not parse is UNKNOWN).
-2. The Windows side compares the file's exeSha256/manifestSha256 against the locally
-   staged finals (download-back verification) before trusting any status value. A
-   mismatch is FAIL, never a pass.
-3. Absent, malformed, stale or foreign status content is reported as UNKNOWN or
-   PENDING - never as success.
-4. The status file is never a publication trigger. Publication (DEPLOY) stays a
-   separate, explicit, server-side human action with its own audit trail.
+1. requestId is a unique, unpredictable 32-lowercase-hex value (server:
+   secrets.token_hex(16); client: New-ServerRequestId). It is generated BEFORE any
+   transfer and persisted in the journal, so an interrupted run leaves durable proof
+   of the exact identity it intended to request.
+2. The request binds the exact release candidate: application (-ceq "AB Disk
+   Analyzer"), version, and all identity hashes. Any mismatch is refused.
+3. Requests are committed atomically (temp name -> no-clobber rename -> download-back
+   hash verification) only AFTER all staging artifacts are verified.
+4. Duplicate, malformed, stale or conflicting requests are handled by content-based
+   classification (server\linux\ab_request_intake.py: ACCEPT / DUPLICATE / CONFLICT /
+   MALFORMED / STALE / UNSAFE_NAME). mtimes are never trusted.
+5. Staging content is untrusted input: traversal names, symlinks and unexpected
+   types are rejected fail-closed. Nothing supplied through staging is ever imported
+   or executed.
 
-### 2.3 PROPOSED: polling / retrieval
+### 2.3 PROPOSED: protected server result contract (server -> client)
 
-- Preferred: a read-only HTTPS endpoint on abservers.com (e.g.
-  /updates/disk-analyzer/status.json) mirroring the same object, served from the
-  staging area. HTTPS-only, same trust model as latest.json.
-- Fallback while no endpoint exists: manual SFTP read (sftp <alias> get ...) with the
-  same fail-closed parsing. Manage-Release -Action request-validation already prints
-  the manual steps.
+Storage: the PROTECTED results area /srv/sftp/abdeploy/results/disk-analyzer/
+(SFTP-visible /results/disk-analyzer/), owned by a RESTRICTED identity isolated from
+the uploading account (proposed: abresults). Authoritative result files are named
+result-<32-hex requestId>.json; anything else is an unexpected child and is ignored
+(never processed). Results are NOT forgeable by the staging account: abdeploy can
+read approved results but cannot create/replace/modify/rename/delete them or their
+parent directories (see the matrix in server\linux\INSTALLATION-PLAN.md §3 and §4
+below).
+
+Schema (schemaVersion 1):
+
+    {
+      "schemaVersion": 1,
+      "requestId": "<32 lowercase hex>",
+      "operation": "validate | rehearsal",
+      "application": "AB Disk Analyzer",
+      "version": "<x.y.z>",
+      "result": "PENDING | RUNNING | PASS | FAIL | UNKNOWN",
+      "startedUtc": "<yyyy-MM-ddTHH:mm:ssZ>",
+      "completedUtc": "<... or null for PENDING/RUNNING>",
+      "manifestSha256": "<64 hex>",
+      "signatureSha256": "<64 hex>",
+      "exeSha256": "<64 hex>",
+      "zipSha256": "<64 hex or null>",
+      "includeZip": true | false,
+      "baselineVersion": "<string>",
+      "checks": [ { "name": "...", "status": "...", "detail": "..." } ],
+      "errorCode": "<string or null>",
+      "message": "<string or null>"
+    }
+
+Client-side enforcement (IMPLEMENTED):
+
+1. Every retrieved result is shape-validated (tools\ReleaseConfiguration.ps1
+   Get-ServerResultContractErrors) before any field is trusted; malformed and
+   oversized (> 64 KiB) files are MALFORMED/UNTRUSTED rows, never success.
+2. Correlation requires NINE identity fields to match the local journal exactly
+   (requestId, operation, application, version, manifestSha256, signatureSha256,
+   exeSha256, zipSha256, includeZip) plus a terminal state. A result that matches
+   anything less is reported as NOT authorizing the expected identity; it never does.
+3. Operations never cross-authorize: a rehearsal result cannot satisfy a validation
+   query and vice versa (the client ignores mismatched-operation results for the
+   query and says so).
+4. A result from a previous release cannot authorize a new release (version is part
+   of the correlated identity).
+5. Absent, unreachable, stale, malformed or non-terminal results are PENDING /
+   UNKNOWN - never success. Observed upload never becomes server PASS. Interrupted
+   operations never silently succeed.
+6. Only a fully correlated PASS row establishes the outcome; even then it is reported
+   as the server outcome for that exact identity, not as publication.
+
+### 2.4 PROPOSED: permission matrix (not installed)
+
+Full matrix, rationale and installation procedure: server\linux\INSTALLATION-PLAN.md
+(§§2-5, 8). Summary of the proposed boundaries:
+
+| Path | Owner | Mode | abdeploy (upload) | abresults (results writer) | Notes |
+|---|---|---|---|---|---|
+| /srv/sftp/abdeploy (chroot root) | root:root | 0755 | r-x traverse | r-x traverse | Must be root-owned; prevents abdeploy deleting/recreating the results tree. VERIFY, do not assume (M-2). |
+| /srv/sftp/abdeploy/staging/disk-analyzer | abdeploy:abdeploy | 0755 | rw- | --- | Existing upload area; unchanged behaviour. |
+| /srv/sftp/abdeploy/staging/disk-analyzer/requests | abdeploy:abdeploy | 0755 | rw- | r-x traverse | Correlated request files land here; results writer may traverse/read, never write. |
+| /srv/sftp/abdeploy/results/disk-analyzer | abresults:abresults | 0750 | r-x traverse only (via chroot) | rwx | Authoritative results; abdeploy cannot create/replace/modify/rename/delete. |
+| results files (result-<32hex>.json) | abresults | 0640 | r-- read | rw- (atomic replace) | No credential material ever appears in a result. |
+
+Design constraints honoured: root-owned chroot preserved; no sudo; no public HTTP
+status endpoint; SSH host-key verification untouched; neither the uploading nor the
+results identity gets publication rights; parent-traversal protection is part of the
+matrix (a writable parent directory would defeat child permissions, so the chroot
+root stays root-owned).
+
+### 2.5 Migration strategy (legacy compatibility)
+
+1. Legacy triggers VALIDATE / DEPLOY-DRYRUN keep their exact existing content and
+   semantics; the server-side validation/rehearsal scripts continue to be triggered
+   by them exactly as today. Nothing in Step 69B.1 changes their format.
+2. Legacy 12-character request IDs (local records from -Action request-validation)
+   are INFORMATIONAL ONLY. A legacy trigger request without correlated identity can
+   never establish automated success; only a correlated result (§2.3) can.
+3. The correlated request-file flow is additive: it is OFF by default and writes a
+   separate requests/ subdirectory. Removing it leaves the legacy behaviour untouched.
+4. No server-side change is required for the Windows tools to keep working with the
+   current production server while the gate is disabled.
+
+### 2.6 Client-side enablement (IMPLEMENTED)
+
+- Gate file: {workspace}\server-integration.json ({schemaVersion, enabled,
+  enabledUtc, note}). ABSENT, malformed or not-explicitly-true => DISABLED. The gate
+  is changed only by the interactive -Action enable-server-integration (typed ENABLE /
+  DISABLE); a wrong confirmation leaves the state unchanged (fail closed).
+- Disabled state: no remote connection is made for any status action; staging behaves
+  exactly as before Step 69B.1 (three finals + legacy trigger).
+- Tests SR1-SR18 in tools\Test-ReleaseAutomation.ps1 cover this behaviour, including
+  that a disabled gate produces zero stub traffic and a forged local journal can never
+  fabricate a server outcome (SR9/JR9).
 
 ## 3. PROPOSED: backward-compatible ZIP trust mechanism
 
@@ -100,18 +235,18 @@ PROPOSED mechanism (backward compatible, no contract break):
    key, no new trust anchor.
 3. Backward compatibility: existing 1.2.0/1.2.1 clients ignore unknown top-level
    fields (manifest field validation in Services\Updates must be confirmed to TOLERATE
-   additional fields - this is a Step 69B verification item, not assumed). Older
-   clients therefore keep working unchanged against a newer manifest.
+   additional fields - this is a future verification item, not assumed). Older clients
+   therefore keep working unchanged against a newer manifest.
 4. Forward use: a future ZIP-based installer verifies the downloaded ZIP's SHA-256
    against the authenticated manifest field BEFORE running it. Until then, the ZIP is
    distributed but not machine-trusted; documentation must say so.
-5. No production manifest contract change happens in Step 69A. The change is applied
+5. No production manifest contract change happens in Step 69B.1. The change is applied
    only with explicit user approval, via tools\New-UpdateManifest.ps1, and verified by
    tools\Test-UpdateManifest.ps1.
 
 ## 4. PROPOSED: website release-metadata contract (future automatic site updates)
 
-Goal (task section 15): future automation may update the product page
+Goal: future automation may update the product page
 https://abservers.com/tools/disk-analyzer/ from release metadata. Strict separation of
 trusted data from markup; no HTML/JS injection.
 
@@ -132,7 +267,7 @@ PROPOSED contract:
 4. The changelog excerpt rendered on the page must come from the release-notes source
    that Update-Changelog.ps1 validates (no drive paths, no credential-like strings) -
    the same fail-closed validation applies at render time.
-5. Nothing in this contract authorizes any website change in Step 69A. The website is
+5. Nothing in this contract authorizes any website change in Step 69B.1. The website is
    NOT modified by this phase.
 
 ## 5. Implementation status
@@ -141,8 +276,12 @@ PROPOSED contract:
 |------|--------|
 | Trigger files VALIDATE / DEPLOY-DRYRUN (Windows side) | IMPLEMENTED (Stage-Release.ps1) |
 | DEPLOY trigger | NEVER created by Windows tooling (by design) |
-| Local validation-request record | IMPLEMENTED (Manage-Release -Action request-validation) |
-| Server status file / endpoint (section 2) | PROPOSED - Step 69B |
+| Local validation-request record (legacy 12-char IDs) | IMPLEMENTED - informational only, never automated success |
+| Durable staging journal + blocked staging on unresolved state | IMPLEMENTED (Stage-Release.ps1, journal tests JR1-JR10) |
+| Integration gate, disabled by default | IMPLEMENTED (SR1, SR2, SR15, SR17, SR18) |
+| Correlated request-file commit | IMPLEMENTED client-side; server intake is PROPOSED (schema ready in server\linux\) |
+| Protected results area + restricted writer identity (section 2.3/2.4) | PROPOSED - NOT INSTALLED (server\linux\INSTALLATION-PLAN.md) |
+| Server request intake / result store (Python) | PROPOSED - library + tests exist (server\linux\), nothing deployed |
 | ZIP trust fields in latest.json (section 3) | PROPOSED - requires explicit approval |
 | Website metadata contract (section 4) | PROPOSED - Step 69B+ |
 | Production publication | HUMAN ACTION ONLY, always |

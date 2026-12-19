@@ -87,3 +87,7 @@ $RECYCLE.BIN/
 ABDiskAnalyzer.settings.json
 # Update signing tools - disposable test keys (NEVER production keys)
 tools/test-keys/
+
+# Python bytecode (server/linux components)
+__pycache__/
+*.pyc

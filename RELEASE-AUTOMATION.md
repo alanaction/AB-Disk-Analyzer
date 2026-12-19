@@ -16,14 +16,27 @@ fail closed, and never store credentials.
 | `Prepare-Release.ps1` | preflight (pending state, authenticated production baseline, version must be strictly newer), full test-suite gate, mandatory win-x64 publish, artifact assembly + ZIP + SHA-256 + update manifest under `E:\ABServers\Deployment\DiskAnalyzer\<version>\` | yes; never overwrites an existing candidate |
 | `New-UpdateManifest.ps1` | builds the signed update manifest (checksum/size computed from the ACTUAL package; UTF-8 no BOM) | reused by Prepare-Release |
 | `Sign-PreparedRelease.ps1` | **HUMAN-OPERATOR ONLY.** Interactive masked-password signing of a prepared candidate with the production private key. Refuses non-interactive sessions; requires typed `SIGN` confirmation | NEVER by automation |
-| `Stage-Release.ps1` | uploads the signed trio (exe, latest.json, latest.json.sig) to `/staging/disk-analyzer/` over SFTP (OpenSSH, host-key verification intact); `-IncludeZip` additionally stages the portable ZIP after a strict preflight (exactly one unversioned `ABDiskAnalyzer.exe` entry, byte-identical to the standalone signed exe — mismatch refuses before any upload). The 3-artifact workflow is retained during the transition; the production manifest contract is unchanged (ZIP trust mechanism PROPOSED in SERVER-INTEGRATION-CONTRACT.md §3). Every run: remote pre-inspection of collisions (existing remote finals are backed down to a local backup directory first — backup failure is a hard refusal), upload under unique temporary names, remote size verification AND download-back SHA-256 verification of every temp upload (mismatch = cleanup + refusal), OpenSSH no-clobber rename to finals, finals re-verified by size and download-back hash, trigger content verified by download-back before the run is reported successful. `-Rehearse` uploads NOTHING except the DEPLOY-DRYRUN trigger and refuses unless the artifacts are already staged (verified by download-back hash); never creates VALIDATE or DEPLOY without explicit human action | staging transfer only; the server-side validation outcome stays PENDING |
+| `Stage-Release.ps1` | uploads the signed trio (exe, latest.json, latest.json.sig) to `/staging/disk-analyzer/` over SFTP (OpenSSH, host-key verification intact); `-IncludeZip` additionally stages the portable ZIP after a strict preflight (exactly one unversioned `ABDiskAnalyzer.exe` entry, byte-identical to the standalone signed exe — mismatch refuses before any upload). The 3-artifact workflow is retained during the transition; the production manifest contract is unchanged (ZIP trust mechanism PROPOSED in SERVER-INTEGRATION-CONTRACT.md §3). Every run: remote pre-inspection of collisions (existing remote finals are backed down to a local backup directory first — backup failure is a hard refusal), upload under unique temporary names, remote size verification AND download-back SHA-256 verification of every temp upload (mismatch = cleanup + refusal), OpenSSH no-clobber rename to finals, finals re-verified by size and download-back hash, trigger content verified by download-back before the run is reported successful. `-Rehearse` uploads NOTHING except the DEPLOY-DRYRUN trigger and refuses unless the artifacts are already staged (verified by download-back hash); never creates VALIDATE or DEPLOY without explicit human action. STEP 69B.1 additions: a durable staging-operation journal ({workspace}\staging-operation.json + append-only staging-operations.jsonl; INTENT is recorded BEFORE any externally visible operation; an unresolved journal BLOCKS staging before any remote connection; an INTENT journal is cleared only on positive remote proof that nothing external happened). When the server integration gate is ENABLED (default: disabled) it additionally commits a correlated request file under /staging/disk-analyzer/requests/ (unique 32-hex requestId bound to the exact manifest/signature/exe/zip identity; temp-name upload, no-clobber rename, download-back hash verification). Legacy trigger behaviour is unchanged while the gate is disabled | staging transfer only; the server-side validation outcome stays PENDING |
 | `Get-ReleaseStatus.ps1` | read-only status report (PASS/FAIL/WARNING/PENDING/NOT APPLICABLE/UNKNOWN); never reports unknown as success; exit 1 iff any FAIL row | yes, on request |
-| `Manage-Release.ps1` | CENTRAL ENTRY POINT (STEP 69A): interactive menu (01–16) + individually invocable `-Action <name>`; colour-coded console; guided 20-stage release workflow with safe resume that FAILS CLOSED (external-confirmation stages pause with exit code 3 and are never recorded as success; dependency-aware state invalidation revalidates every recorded identity before resume); approval gates (typed SIGN/STAGE/DRYRUN/PUBLISHED) refuse non-interactive sessions; structured release-history.jsonl in the deployment workspace. See RELEASE-MANAGER-GUIDE.md | yes, on request |
+| `Manage-Release.ps1` | CENTRAL ENTRY POINT (STEP 69A): interactive menu (01–21) + individually invocable `-Action <name>`; colour-coded console; guided 20-stage release workflow with safe resume that FAILS CLOSED (external-confirmation stages pause with exit code 3 and are never recorded as success; dependency-aware state invalidation revalidates every recorded identity before resume); approval gates (typed SIGN/STAGE/DRYRUN/PUBLISHED) refuse non-interactive sessions; structured release-history.jsonl in the deployment workspace. STEP 69B.1 additions: server validation/rehearsal status retrieval from the PROTECTED results area (actions 17/18; disabled by default — with the gate off no remote connection is made), human-confirmed reconciliation of interrupted staging (action 19), read-only outstanding-operations view (action 20) and the interactive enable/disable gate (action 21). See RELEASE-MANAGER-GUIDE.md | yes, on request |
 | `Test-ProductionRelease.ps1` | read-only HTTPS production verification: size-capped manifest fetch, RSA-PSS signature verified BEFORE any field is trusted, tamper/redirect fail-closed, canonical portable-ZIP download URL contract (HTTPS, approved hostname, exact path/filename, no ports/query/fragment/userinfo, no redirects), bounded ZIP decompression with embedded-exe size+SHA cross-check against the authenticated standalone executable, isolated temp directory, never executes downloads, `-TrustedHosts` seam for tests | yes, on request |
-| `Test-ReleaseAutomation.ps1` | §16 self-test harness: 138 tests (V1–V10, C1–C5, P1–P6, SG1–SG7, EV1–EV7, S1–S36, MG1–MG8, WF1–WF20, RS1–RS9, TP1–TP20, Z1–Z5, PR1–PR3, G1–G2) using fixture repos, disposable in-memory signing keys and a MOCKED sftp stub; production baseline probed read-only over HTTPS or via an offline file:/// mock baseline | yes, on request |
+| `Test-ReleaseAutomation.ps1` | §16 self-test harness: 166 tests (V1–V10, C1–C5, P1–P6, SG1–SG7, EV1–EV7, S1–S36, MG1–MG8, WF1–WF20, RS1–RS9, TP1–TP20, Z1–Z5, PR1–PR3, G1–G2, SR1–SR18, JR1–JR10) using fixture repos, disposable in-memory signing keys and a MOCKED sftp stub; production baseline probed read-only over HTTPS or via an offline file:/// mock baseline | yes, on request |
 | `Test-UpdateManifest.ps1` | verifies a manifest+signature pair against a trust key (one implementation of the crypto contract) | yes |
 | `Test-EndToEndUpdate.ps1` | isolated end-to-end update suite with disposable keys (99.0.0 → 99.0.1) | yes, on request |
 | `Push-ClaudeChanges.ps1` | Stop-hook: pushes ONLY `development` when unpushed commits exist, after verifying remote URL + PRIVATE visibility (fail closed) | via Claude Code Stop hook |
+
+**Linux server components (server\linux\, Step 69B.1):** a version-controlled home for
+the server-side pieces of the protected-results architecture, kept separate from the
+application source. Contains the shared request/result contract library
+(ab_server_contract.py), request-intake classification (ab_request_intake.py), the
+authoritative result store (ab_result_store.py), TEMPLATE systemd units (NOT installed),
+the reviewed installation proposal (INSTALLATION-PLAN.md, including the flagged missing
+production information M-1..M-5) and behavioural tests (test_contract.py — runs on any
+platform; test_posix_permissions.py — POSIX only, recorded NOT RUN on Windows with the
+exact commands). Nothing in server\linux\ installs or deploys anything; it never imports
+or executes anything supplied through staging. The production scripts in
+/opt/abservers/scripts/ are NOT in this repository — their contents were not available
+and are deliberately not invented (INSTALLATION-PLAN.md M-3).
 
 ## 2. The pipeline
 
@@ -141,10 +154,15 @@ above. Refusals are reported honestly, never worked around.
 | "Publish the release" | REFUSED without explicit human approval of each production step (sign → stage → server validation → live swap). Never automated. |
 | "Verify the live release" | read-only authenticated production manifest check + `Get-ReleaseStatus.ps1` |
 | "Generate a GitHub release" | REFUSED without explicit human approval (CLAUDE.md branch protection) |
+| "Check the server validation status" | `Manage-Release.ps1 -Action validation-status` (read-only protected-results retrieval; DISABLED BY DEFAULT — with the gate off it states that no remote connection was made and legacy behaviour is preserved) |
+| "Check the server rehearsal status" | `Manage-Release.ps1 -Action rehearsal-status` (operations never cross-authorize) |
+| "Reconcile the interrupted staging" | `Manage-Release.ps1 -Action reconcile` (HUMAN: read-only remote inspection first, then a typed RECONCILE confirmation quarantines the unresolved journal) |
+| "Show outstanding operations" | `Manage-Release.ps1 -Action operations` (read-only) |
+| "Enable server integration" | `Manage-Release.ps1 -Action enable-server-integration` (HUMAN; typed ENABLE; ONLY after the server infrastructure in server\linux\INSTALLATION-PLAN.md is installed) |
 
 ## 5. Self-test harness (§16)
 
-`Test-ReleaseAutomation.ps1` runs 138 tests, all against FIXTURES — never production:
+`Test-ReleaseAutomation.ps1` runs 166 tests, all against FIXTURES — never production:
 
 - **V1–V10** versioning: V1 auto-patch floor retains the pending version; V2 explicit
   target applied consistently (csproj/manifest/pending); V3 downgrade refused; V4 MAJOR
@@ -303,6 +321,33 @@ above. Refusals are reported honestly, never worked around.
   to the system directory.
 - **G1–G2** status: missing candidate reported PENDING (not success); tampered manifest
   reported FAIL with non-zero exit.
+- **SR1–SR18** protected server status client (STEP 69B.1): SR1 all server-status actions
+  default to DISABLED and never connect remotely; SR2 a malformed gate file is treated as
+  DISABLED (fail closed); SR3 a correlated PASS result establishes the outcome only for
+  the exact nine-field identity; SR4 a result carrying a DIFFERENT requestId never
+  authorizes the request; SR5 every correlated identity-field mismatch fails closed; SR6
+  operations never cross-authorize (a rehearsal result is ignored for validation); SR7 a
+  missing/unreachable result store is UNKNOWN and never success; SR8 malformed and
+  oversized results are FAIL rows, never success; SR9 unexpected child names in the
+  protected store are ignored, never processed; SR10 legacy 12-char request records are
+  informational only (never establish automated success); SR11 a PASS result without a
+  local identity is UNVERIFIED; SR12 a correlated FAIL result exits non-zero with the
+  server errorCode; SR13 a correlated UNKNOWN result is never success; SR14 bounded
+  polling terminates within the configured timeout; SR15 staging with the gate DISABLED
+  keeps the legacy three-finals + VALIDATE flow; SR16 staging with the gate ENABLED
+  commits a correlated request file atomically; SR17 the enable-gate refuses a wrong
+  confirmation and leaves the state unchanged; SR18 the enable-gate round-trips ENABLE
+  then DISABLE explicitly.
+- **JR1–JR10** interrupted staging journal (STEP 69B.1): JR1 reconcile with no journal
+  reports nothing to reconcile and connects nowhere; JR2 reconcile leaves a COMPLETED
+  journal untouched; JR3 reconcile quarantines an unresolved journal only after a typed
+  RECONCILE confirmation; JR4 reconcile refuses a wrong confirmation and leaves the
+  journal in place; JR5 a MALFORMED journal is quarantined as corrupt after confirmation;
+  JR6 an unresolved journal BLOCKS staging before any remote operation; JR7 an INTENT
+  journal clears only on positive proof that nothing external happened; JR8 an INTENT
+  journal is NOT cleared when the remote shows an external effect; JR9 a forged COMPLETED
+  journal never establishes external success; JR10 the full recovery chain — blocked
+  staging → reconcile → resumed staging with no duplicate uploads or triggers.
 
 The harness never uses production credentials. Where a test needs a production baseline it
 uses either the read-only live HTTPS probe (V-group baseline tests) or a fully offline

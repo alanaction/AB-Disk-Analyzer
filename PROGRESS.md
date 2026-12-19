@@ -1,6 +1,55 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**Protected server status infrastructure — STEP 69B.1 (2026-12-18, COMPLETE).**
+Request correlation, protected-results contracts and interrupted-staging recovery —
+all in tools\ + a new version-controlled server\linux\ directory; application version
+stays 1.2.1 (no increment), no application source modified, development branch only,
+NO production connection of any kind. Implemented: (1) NEW server\linux\ — shared
+request/result contract library (ab_server_contract.py: schemaVersion 1, strict
+whitelist validation, credential-content scanning, 32-hex request-ID generation,
+path-safety checks; 52 behavioural checks PASS via `py -I server/linux/tests/
+test_contract.py`), server-side request-intake classification (ab_request_intake.py:
+ACCEPT/DUPLICATE/CONFLICT/MALFORMED/STALE/UNSAFE_NAME, content-based, mtimes never
+trusted), authoritative result store (ab_result_store.py: atomic replacement,
+forward-only lifecycle, retention by embedded timestamps, symlink/oversize rejection),
+TEMPLATE systemd units (NOT installed), the reviewed installation proposal
+INSTALLATION-PLAN.md (identities, permission matrix incl. parent traversal, M-1..M-5
+flagged missing production information) and a POSIX-only permission battery recorded
+NOT RUN with exact commands. Production scripts in /opt/abservers/scripts/ are NOT in
+the repository and their contents are deliberately NOT invented. (2) Request
+correlation: every staging operation generates a unique 32-lowercase-hex requestId
+BEFORE any transfer and persists it with the complete candidate identity (manifest/
+signature/exe/zip SHA-256 + version + operation) in a durable journal ({workspace}\
+staging-operation.json + append-only staging-operations.jsonl; states INTENT ->
+UPLOADS_DONE -> FINALS_VERIFIED -> REQUEST_SENT -> TRIGGER_CREATED -> COMPLETED,
+forward-only). With the integration gate enabled, Stage-Release.ps1 additionally
+commits a correlated request file under /staging/disk-analyzer/requests/ (temp name
+-> no-clobber rename -> download-back SHA-256 verification). Legacy VALIDATE /
+DEPLOY-DRYRUN triggers are unchanged; legacy 12-char request records are
+informational only and can NEVER establish automated success. (3) Integration gate:
+{workspace}\server-integration.json — ABSENT/malformed/not-explicitly-true = DISABLED
+(the default); disabled means status actions make NO remote connection and staging
+behaves exactly as before. Enablement is a human action (menu 21; typed ENABLE/
+DISABLE). (4) Server status actions: Manage-Release menu 17–21 — validation-status /
+rehearsal-status (read-only protected-results retrieval via the existing SFTP alias:
+shape validation before any field is trusted; NINE-field identity correlation;
+operations never cross-authorize; malformed/oversized results are MALFORMED/UNTRUSTED
+rows; bounded polling via -ServerStatusPollSeconds/-ServerStatusPollTimeoutSeconds,
+never infinite), reconcile (human-confirmed quarantine of an unresolved/malformed
+journal; remote observations INFORMATION ONLY; never deletes, never mutates remote),
+operations (read-only outstanding view), enable-server-integration. (5) Interrupted
+staging recovery (Step 69A.2 remaining issue): an unresolved journal BLOCKS staging
+before any remote connection; an INTENT journal is cleared only when a read-only
+remote probe POSITIVELY shows no externally visible effect (no finals/trigger/upload
+temps); any later unresolved state ALWAYS refuses; a missing server result alone never
+proves a request was never received; human gates preserved. Harness expanded 138 →
+166 tests (SR1–SR18 protected server status client; JR1–JR10 journal recovery) —
+results recorded in TEST-RESULTS.md. App suite and build re-verified this session
+(recorded in TEST-RESULTS.md). No production action: nothing prepared, signed, staged,
+validated, deployed, tagged, merged or published; production remains 1.2.0; server-side
+infrastructure PROPOSED, not installed; integration stays DISABLED until a human
+enables it after installation.
 **Release-tooling hardening — STEP 69A.2 (2026-12-18, COMPLETE).** Resume/drift and
 evidence hardening, all in tools\ only — application version stays 1.2.1 (no increment),
 no application source modified, development branch only. Corrections: (1) Guided-workflow
@@ -480,6 +529,18 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
       Test-ProductionRelease.ps1, ISE signing refusal; harness 115 → 138 tests (WF15–
       WF20, RS1–RS9, TP13–TP20) — 138/138 PASS; app suite 62/0; build 0/0; application
       version stays 1.2.1; no production action
+- [x] Protected server status infrastructure — STEP 69B.1 (2026-12-18): request
+      correlation contract (unique 32-hex requestId bound to the exact
+      manifest/signature/exe/zip identity), disabled-by-default integration gate,
+      durable staging-operation journal (unresolved journal blocks staging; INTENT
+      clears only on positive remote proof), human-confirmed reconciliation,
+      protected-results client actions (Manage-Release menu 17–21, bounded polling),
+      server\linux\ Python components (contract 52/52 checks; intake; result store; TEMPLATE
+      systemd units NOT installed; INSTALLATION-PLAN.md with M-1..M-5 flagged);
+      harness 138 → 166 tests (SR1–SR18, JR1–JR10); POSIX permission battery NOT RUN
+      on Windows (exact commands recorded in TEST-RESULTS.md); no production connection,
+      integration stays DISABLED until server infrastructure is installed and
+      explicitly enabled; application version stays 1.2.1
 - [x] Git/GitHub integration (2026-12-16, user instruction): permanent development-only
       workflow + branch-protection approval rules recorded in CLAUDE.md; project-local Stop
       hook (.claude/settings.local.json, git-ignored) runs tools\Push-ClaudeChanges.ps1,
@@ -517,6 +578,17 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
   manual single-file build crashes at startup)
 
 ## Next action
+**Protected server status infrastructure — STEP 69B.1 (2026-12-18) is COMPLETE:**
+request correlation, protected-results contracts (client side), disabled-by-default
+integration gate, durable staging journal, human reconciliation and the server\linux\
+component set are implemented and tested on development. The production integration
+stays DISABLED: no server infrastructure is installed, nothing connected to
+abservers.com, no live trigger was created, production remains 1.2.0. Next human
+action when ready: review server\linux\INSTALLATION-PLAN.md (collect M-1..M-5), then
+execute the documented installation procedure MANUALLY on the server, and only then
+enable the gate via tools\Manage-Release.ps1 -Action enable-server-integration. Stop
+after Step 69B.1 and await owner review; do not start Step 69B.2 (server-side
+installation, ZIP trust fields, website metadata) without a new explicit authorization.
 **Release-tooling hardening — STEP 69A.2 (2026-12-18) is COMPLETE:** resume identity-
 evidence preservation, evidence-map enforcement, external-stage distrust on every resume,
 signing-receipt fail-closed parser + four-hash approval cross-check, Get-CandidateInfo

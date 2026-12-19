@@ -1,5 +1,65 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
+## Protected server status infrastructure (STEP 69B.1) — 2026-12-18 (CURRENT)
+
+Release tooling + new version-controlled server\linux\ components only: application
+version remains 1.2.1 (no increment), NO application source file was modified, work on
+development only. Every claim below was executed against the committed working-tree
+state on 2026-12-18. No production connection, upload, trigger, signing or publication
+occurred; production remains 1.2.0; server-side infrastructure is PROPOSED, NOT
+installed; the server-integration gate stays DISABLED (its default) until a human
+enables it after installation.
+
+- **Claude-executed release-automation self-test (2026-12-18):**
+  `powershell -NoProfile -ExecutionPolicy Bypass -File tools\Test-ReleaseAutomation.ps1` →
+  **166 tests | PASS 166 | FAIL 0 | UNKNOWN 0 | SKIPPED 0** (disposable fixture repos
+  under an isolated temp directory, cleaned after the run).
+  Suite expanded 138 → 166 with SR1–SR18 (protected server status client: disabled-by-
+  default gate, identity correlation, operation separation, malformed/oversized refusal,
+  legacy informational-only, bounded polling) and JR1–JR10 (interrupted staging journal:
+  unresolved journal blocks staging, INTENT positive-proof clearing, human reconciliation
+  quarantine, forged-state refusal, full recovery chain without duplicates). All 138
+  pre-existing tests retained and passing.
+- **Claude-executed application suite (2026-12-18):**
+  `dotnet run --project tests/ABDiskAnalyzer.Tests -c Release` →
+  **Passed: 62 — Failed: 0 — Skipped: 0** when run from a context that ENFORCES NTFS
+  deny ACEs (Windows PowerShell tool context). **Context-dependent environment finding
+  (recorded honestly, not a product defect):** when the same command is run from the
+  Bash tool's sandbox context it reports 61/62 — T08 (AccessDenied scan errors) fails
+  there because that context accepts deny-ACE writes but does NOT ENFORCE them
+  (verified with identical probe scripts: the denied directory is BLOCKED / Win32 error 5
+  via the PowerShell context, but enumeration SUCCEEDS via the Bash context; the deny ACE
+  is present on disk either way). The scan engine's error path is correct (FindFirstFileW
+  error 5 → ErrorCount ≥ 1); no application source was modified by this task. A second
+  observation from the enforcing context, recorded as an environment note only: restoring
+  an ACL with SetAccessControl(originalAcl) did not remove a previously applied deny ACE
+  there (cleanup of the denied directory then failed with UnauthorizedAccessException);
+  the test harness's TestData.Wipe() clears deny ACEs so no residue remains in the test
+  data tree (verified clean).
+- **Build (2026-12-18):** `dotnet build ABDiskAnalyzer.slnx -c Release` —
+  **0 warnings, 0 errors.**
+- **Claude-executed server contract tests (2026-12-18, Windows, Python 3.13.14):**
+  `py -I server/linux/tests/test_contract.py` → **server-contract checks passed: 52 —
+  failures: 0** (RC request contract, SP path/name safety, RS result-store lifecycle, IN
+  intake classification, LG legacy trigger compatibility). Runs on Windows via the
+  isolated (`-I`) flag; no third-party packages.
+- **POSIX permission battery — NOT RUN on this host (no WSL/Linux available):**
+  server/linux/tests/test_posix_permissions.py enforces live owner/mode access control
+  and cannot execute on Windows. Exact commands for the future Linux run (also recorded
+  in the test's docstring):
+  `sudo python3 -m venv /tmp/abda-posix-venv` (optional; stdlib-only) then
+  `python3 -I server/linux/tests/test_posix_permissions.py` as root inside an isolated
+  Linux environment (it self-skips with exit code 2 / NOT RUN otherwise — verified: run
+  on this Windows host it printed the NOT RUN report and exited 2, which is recorded as
+  NOT RUN, never as a pass).
+- **Scope confirmation:** no production signing material touched, no production SFTP/
+  HTTPS connection, no live trigger created, no production service modified, no files
+  deleted on any server, nothing published; the protected-results architecture
+  (/srv/sftp/abdeploy/results/disk-analyzer/, proposed `abresults` UID 1002) is
+  documented as PROPOSED in server/linux/INSTALLATION-PLAN.md with the permission matrix
+  and M-1..M-5 missing-production-information flags; systemd templates in
+  server/linux/systemd/ are NOT installed.
+
 ## Release-tooling hardening (STEP 69A.2) — 2026-12-18 (CURRENT)
 
 Release-tooling hardening only: application version remains 1.2.1 (no increment), no

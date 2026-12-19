@@ -64,6 +64,19 @@ param(
     # trust key location). Used ONLY by the automated test harness.
     [string]$TrustKeyPath = '',
 
+    # SFTP client seam for the read-only protected-results retrieval (Step 69B.1).
+    # Empty = the real 'sftp' client; the automated test harness points this at the
+    # mocked stub. Manage-Release NEVER uploads, renames or removes anything through
+    # this client - it only lists and downloads (read-only retrieval).
+    [string]$SftpPath = '',
+
+    # Bounded polling for the server status actions (validation-status /
+    # rehearsal-status). NEVER infinite: PollSeconds > 0 enables polling at that
+    # interval; PollTimeoutSeconds bounds the TOTAL wait (default 300 s when
+    # polling is enabled). 0/0 (the default) = a single read-only inspection.
+    [int]$ServerStatusPollSeconds = 0,
+    [int]$ServerStatusPollTimeoutSeconds = 0,
+
     # Stage-Release pass-through controls.
     [switch]$IncludeZip,
     [switch]$Rehearse,
@@ -98,6 +111,30 @@ else { $script:TrustKeyPath = $ReleaseConfig.TrustKeyPath }
 $script:HistoryPath  = Join-Path $script:Workspace 'release-history.jsonl'
 $script:WorkflowPath = Join-Path $script:Workspace 'release-workflow-state.json'
 $script:ValidationRequestsDir = Join-Path $script:Workspace 'validation-requests'
+
+# ---------------------------------------------------------------------------
+# Step 69B.1 protected server status infrastructure (client side).
+#
+# Everything below is READ-ONLY with respect to the server: the only remote
+# operations this tool performs are `ls -l` listings and `get` downloads of
+# protected result files. The new integration is DISABLED BY DEFAULT: nothing
+# here ever connects remotely unless a human explicitly enabled the gate
+# ({workspace}\server-integration.json) via -Action enable-server-integration.
+# ---------------------------------------------------------------------------
+$script:SftpPath = if ($SftpPath) { $SftpPath } else { 'sftp' }
+$script:JournalPath = Join-Path $script:Workspace 'staging-operation.json'
+$script:JournalHistory = Join-Path $script:Workspace 'staging-operations.jsonl'
+$script:ServerResultStatesTerminal = @('PASS', 'FAIL', 'UNKNOWN')
+
+# Bounded polling normalization: polling is only active when an explicit positive
+# interval is given; the total wait is always bounded (default 300 s).
+$script:PollSeconds = 0
+$script:PollTimeoutSeconds = 0
+if ($ServerStatusPollSeconds -gt 0) {
+    $script:PollSeconds = $ServerStatusPollSeconds
+    if ($ServerStatusPollTimeoutSeconds -gt 0) { $script:PollTimeoutSeconds = $ServerStatusPollTimeoutSeconds }
+    else { $script:PollTimeoutSeconds = 300 }
+}
 
 # ---------------------------------------------------------------------------
 # Console helpers (§5 colors: Green success, Yellow warning/pending, Red failure,
@@ -438,9 +475,18 @@ function Show-Readiness {
         }
     }
 
-    # 8. Server validation / rehearsal (no Windows-side status infrastructure yet)
-    $rows += ,@('PENDING', 'Server validation', 'no server-to-client status contract in this phase (see SERVER-INTEGRATION-CONTRACT.md)')
-    $rows += ,@('PENDING', 'Server rehearsal', 'DEPLOY-DRYRUN results are reported only when independently confirmed')
+    # 8. Server validation / rehearsal (Step 69B.1 protected status infrastructure;
+    #    the integration gate is DISABLED by default - PENDING until results are
+    #    retrieved and correlated, never assumed).
+    $gate = Get-ServerIntegrationState -WorkspaceOverride $script:Workspace
+    if ($gate.Enabled) {
+        $rows += ,@('PENDING', 'Server validation', 'integration ENABLED - retrieve protected results with -Action validation-status')
+        $rows += ,@('PENDING', 'Server rehearsal', 'integration ENABLED - retrieve protected results with -Action rehearsal-status')
+    }
+    else {
+        $rows += ,@('PENDING', 'Server validation', 'server integration DISABLED (default) - legacy trigger flow; see server\linux\INSTALLATION-PLAN.md')
+        $rows += ,@('PENDING', 'Server rehearsal', 'DEPLOY-DRYRUN results are reported only when independently confirmed')
+    }
 
     Write-Heading 'Readiness rows'
     foreach ($r in $rows) { Write-Row $r[0] $r[1] ([string]$r[2]) }
@@ -542,6 +588,10 @@ function Invoke-StageAction {
     $target = Get-TargetVersion
     $args = @('-Version', $target, '-ProjectRoot', $script:RepoRoot, '-Workspace', $script:Workspace, '-PendingStatePath', $script:PendingStatePath)
     if ($IncludeZip) { $args += '-IncludeZip' }
+    # Step 69B.1: forward the SFTP client seam so the automated test harness (or an
+    # operator pointing at a custom client) reaches Stage-Release through the SAME
+    # mocked/selected client. The default ('sftp') is never forwarded.
+    if ($SftpPath) { $args += @('-SftpPath', $script:SftpPath) }
     Write-History 'stage' 'Pending' ("version {0} exit-pending" -f $target)
     $code = Invoke-ChildTool 'Stage-Release.ps1' $args
     Write-History 'stage' $(if ($code -eq 0) { 'Staged' } else { 'Failed' }) ("version {0} exit {1}" -f $target, $code)
@@ -556,7 +606,9 @@ function Invoke-RehearsalAction {
     Write-Info 'A rehearsal requires the signed artifacts to be ALREADY STAGED. Stage-Release.ps1 -Rehearse uploads only the DEPLOY-DRYRUN trigger.'
     Read-Required 'Type DRYRUN to request a deployment rehearsal: ' 'DRYRUN'
     $target = Get-TargetVersion
-    $code = Invoke-ChildTool 'Stage-Release.ps1' @('-Version', $target, '-ProjectRoot', $script:RepoRoot, '-Workspace', $script:Workspace, '-PendingStatePath', $script:PendingStatePath, '-Rehearse')
+    $stageArgs = @('-Version', $target, '-ProjectRoot', $script:RepoRoot, '-Workspace', $script:Workspace, '-PendingStatePath', $script:PendingStatePath, '-Rehearse')
+    if ($SftpPath) { $stageArgs += @('-SftpPath', $script:SftpPath) }
+    $code = Invoke-ChildTool 'Stage-Release.ps1' $stageArgs
     Write-History 'rehearsal-request' $(if ($code -eq 0) { 'Pending' } else { 'Failed' }) ("version {0} exit {1}" -f $target, $code)
     if ($code -eq 0) { Write-Warn 'DEPLOY-DRYRUN trigger uploaded. Rehearsal outcome is PENDING until independently confirmed on the server.' }
     return $code
@@ -657,8 +709,8 @@ function Show-ApprovalSummary {
     }
     $git = Get-GitInfo
     Write-Info ("Source commit         : {0} (branch {1})" -f $git.Commit, $git.Branch)
-    Write-Info 'Server validation       : PENDING (no status infrastructure this phase)'
-    Write-Info 'Rehearsal              : PENDING until independently confirmed'
+    Write-Info 'Server validation       : PENDING (protected status infrastructure; -Action validation-status)'
+    Write-Info 'Rehearsal              : PENDING until independently confirmed (-Action rehearsal-status)'
     Write-Warn 'Production publication (DEPLOY) is a SEPARATE explicit human action on the server. This tool never performs it.'
     Write-History 'approval-summary' $(if ($blocking -eq 0) { 'Pending' } else { 'Failed' }) ("version {0}; blocking={1}" -f $target, $blocking)
     return $blocking
@@ -741,6 +793,505 @@ function Open-WorkspaceDir {
     foreach ($p in $paths) {
         try { Start-Process explorer.exe -ArgumentList ('"{0}"' -f $p) | Out-Null } catch { Write-Warn ("Could not open: " + $p) }
     }
+}
+
+# ---------------------------------------------------------------------------
+# STEP 69B.1 — protected server status infrastructure (client side).
+#
+# SECURITY BOUNDARIES ENFORCED HERE:
+#   * Everything remote is READ-ONLY: `ls -l` listings and `get` downloads of
+#     protected result files. Manage-Release NEVER uploads, renames, removes or
+#     triggers anything remotely through the -SftpPath seam.
+#   * The correlated request/response integration is DISABLED BY DEFAULT. No
+#     remote connection is ever made unless a human explicitly enabled the gate
+#     ({workspace}\server-integration.json) via -Action enable-server-integration.
+#   * Legacy trigger compatibility is preserved: while the gate is disabled,
+#     staging/rehearsal behaviour is exactly as before (SFTP success proves
+#     TRANSFER only; server outcome must be confirmed out-of-band).
+#   * A server result authorizes ONLY the exact release-candidate identity it
+#     echoes (requestId + operation + application + version + all hashes).
+#     Previous-release results, rehearsal results in a validation question and
+#     vice versa can never establish success; legacy 12-character request IDs
+#     are informational only and never establish automated success.
+#   * Missing / malformed / oversized / uncorrelated results are never success.
+#     A missing result alone does NOT prove a request was never received.
+# ---------------------------------------------------------------------------
+
+function ConvertTo-ManagedSftpLocalPath([string]$Path) {
+    # Forward slashes are always accepted by the OpenSSH sftp client; backslashes
+    # inside quoted batch lines are not reliable across client versions.
+    return ($Path -replace '\\', '/')
+}
+
+function Invoke-ManagedSftpBatch {
+    <# Runs one READ-ONLY sftp batch through the -SftpPath seam and returns
+       [pscustomobject]@{ Exit; Output }. The batch file is ASCII and removed in
+       finally. Only exit codes are logged (never content that could carry
+       credentials). #>
+    param(
+        [Parameter(Mandatory = $true)][string[]]$Lines,
+        [Parameter(Mandatory = $true)][string]$What
+    )
+    $batch = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-manage-sftp-' + [Guid]::NewGuid().ToString('N') + '.txt')
+    try {
+        $Lines | ForEach-Object { $_ } | Set-Content -LiteralPath $batch -Encoding ascii
+        $out = & $script:SftpPath -b $batch ("{0}:" -f $ReleaseConfig.SftpAlias) 2>&1
+        $code = $LASTEXITCODE
+        Write-ReleaseLog -Tool 'Manage-Release' -Message ("sftp batch '{0}': exit {1}" -f $What, $code)
+        return [pscustomobject]@{ Exit = $code; Output = @($out) }
+    }
+    finally { try { Remove-Item -LiteralPath $batch -Force } catch { } }
+}
+
+function Read-ManageJournal {
+    <# Returns the staging journal object, $null when absent, or a Malformed
+       sentinel. Fail closed: an unreadable journal is treated as UNRESOLVED,
+       never silently ignored. #>
+    if (-not (Test-Path -LiteralPath $script:JournalPath -PathType Leaf)) { return $null }
+    try {
+        $text = [System.IO.File]::ReadAllText($script:JournalPath)
+        $obj = $text | ConvertFrom-Json
+        if ($null -eq $obj) { throw 'empty JSON' }
+        return $obj
+    }
+    catch {
+        return [pscustomobject]@{ Malformed = $true; Error = $_.Exception.Message }
+    }
+}
+
+function Get-JournalCorrelationIdentity {
+    <# Builds the EXACT requested identity carried by a journal-bound operation
+       (for correlation of retrieved server results), or $null when the journal
+       cannot supply a complete identity. The journal records local facts only;
+       this identity is used solely to check that any retrieved result echoes it. #>
+    param($Journal)
+    if ($null -eq $Journal) { return $null }
+    if ($Journal.Malformed) { return $null }
+    if (-not (Test-ServerRequestId -RequestId ([string]$Journal.requestId))) { return $null }
+    $id = $Journal.identity
+    if ($null -eq $id) { return $null }
+    $exe = [string]$id.exeSha256
+    $man = [string]$id.manifestSha256
+    $sig = [string]$id.signatureSha256
+    $includeZip = [bool]$Journal.includeZip
+    $zip = ''
+    if ($includeZip) { $zip = [string]$id.zipSha256 }
+    if (-not (Test-ServerSha256Hex $exe)) { return $null }
+    if (-not (Test-ServerSha256Hex $man)) { return $null }
+    if (-not (Test-ServerSha256Hex $sig)) { return $null }
+    if ($includeZip -and -not (Test-ServerSha256Hex $zip)) { return $null }
+    $app = [string]$Journal.application
+    if (-not $app) { $app = $ReleaseConfig.AppName }
+    return [ordered]@{
+        requestId      = [string]$Journal.requestId
+        operation      = [string]$Journal.operation
+        application    = $app
+        version        = [string]$Journal.version
+        manifestSha256 = $man
+        signatureSha256 = $sig
+        exeSha256      = $exe
+        zipSha256      = $zip
+        includeZip     = $(if ($includeZip) { 'true' } else { 'false' })
+    }
+}
+
+function Get-LegacyRequestRecords([string]$Kind) {
+    <# Read-only scan of LEGACY validation-request records of one kind. Legacy
+       records carry 12-character truncated IDs and no signature identity: they
+       are INFORMATIONAL ONLY and can never establish automated success. #>
+    $records = @()
+    if (-not (Test-Path -LiteralPath $script:ValidationRequestsDir)) { return ,$records }
+    foreach ($f in @(Get-ChildItem -LiteralPath $script:ValidationRequestsDir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        try {
+            $r = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction Stop | ConvertFrom-Json
+            if ($null -ne $r -and [string]$r.kind -eq $Kind -and [string]$r.status -eq 'PENDING') {
+                $records += [pscustomobject]@{
+                    File        = $f.FullName
+                    RequestId   = [string]$r.requestId
+                    Version     = [string]$r.version
+                    RequestedUtc = [string]$r.requestedUtc
+                }
+            }
+        }
+        catch { }
+    }
+    return ,$records
+}
+
+function Get-ProtectedResultSnapshot {
+    <#
+        READ-ONLY retrieval of the protected result store ($ReleaseConfig.RemoteResultsDir,
+        SFTP-visible /results/disk-analyzer/):
+          1. one `ls -l` of the directory, parsed by the SHARED fail-closed
+             listing parser (unknown/traversal/foreign output => NOT available);
+          2. bounded `get` of every child named exactly result-<32-hex>.json,
+             size-checked against $ReleaseConfig.MaxResultBytes BEFORE parsing.
+        Returns [pscustomobject]@{ Available; ListNote; Unexpected; Results } where
+        Results items are @{ Name; SizeBytes; ShapeErrors; Obj }. Children with
+        unexpected names are reported in Unexpected and NEVER processed.
+    #>
+    param([string]$RemoteDir)
+    $snap = [pscustomobject]@{
+        Available  = $false
+        ListNote   = ''
+        Unexpected = @()
+        Results    = @()
+    }
+    try {
+        $res = Invoke-ManagedSftpBatch -Lines @('ls -l "{0}"' -f $RemoteDir.TrimEnd('/')) -What ('listing ' + $RemoteDir)
+    }
+    catch {
+        $snap.ListNote = ('remote listing could not be attempted: ' + $_.Exception.Message)
+        return $snap
+    }
+    if ($res.Exit -ne 0) {
+        $snap.ListNote = ("remote listing failed (exit {0}); the result store state is UNKNOWN - this does NOT prove any request was never received" -f $res.Exit)
+        return $snap
+    }
+    $children = Convert-RemoteListingToChildNames -Lines $res.Output -ExpectedDir $RemoteDir
+    if ($null -eq $children) {
+        $snap.ListNote = 'remote listing output could not be established (untrusted, foreign or ambiguous lines); state is UNKNOWN'
+        return $snap
+    }
+    $snap.Available = $true
+    $snap.Unexpected = @($children | Where-Object { $_ -cnotmatch '^result-[0-9a-f]{32}\.json$' })
+    foreach ($name in @($children)) {
+        if ($name -cnotmatch '^result-[0-9a-f]{32}\.json$') { continue }
+        $local = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-result-' + [Guid]::NewGuid().ToString('N') + '.json')
+        try {
+            $res = Invoke-ManagedSftpBatch -Lines @('get "{0}{1}" "{2}"' -f $RemoteDir, $name, (ConvertTo-ManagedSftpLocalPath $local)) -What ('download ' + $name)
+            if ($res.Exit -ne 0 -or -not (Test-Path -LiteralPath $local -PathType Leaf)) {
+                $snap.Results += [pscustomobject]@{ Name = $name; SizeBytes = -1; ShapeErrors = @('download failed or produced no file'); Obj = $null }
+                continue
+            }
+            $sizeBytes = (Get-Item -LiteralPath $local).Length
+            $shapeErrors = @()
+            $obj = $null
+            if ($sizeBytes -gt $ReleaseConfig.MaxResultBytes) {
+                $shapeErrors += ("result exceeds the configured maximum size ({0} bytes)" -f $ReleaseConfig.MaxResultBytes)
+            }
+            else {
+                $text = [System.IO.File]::ReadAllText($local)
+                $shapeErrors = @(Get-ServerResultContractErrors -JsonText $text)
+                if ($shapeErrors.Count -eq 0) { $obj = $text | ConvertFrom-Json }
+            }
+            $snap.Results += [pscustomobject]@{ Name = $name; SizeBytes = $sizeBytes; ShapeErrors = @($shapeErrors); Obj = $obj }
+        }
+        finally { try { Remove-Item -LiteralPath $local -Force } catch { } }
+    }
+    return $snap
+}
+
+function Invoke-ServerOperationStatus([string]$Operation) {
+    <#
+        validation-status / rehearsal-status. Read-only retrieval + bounded
+        polling of the protected result store for ONE operation ('validate' or
+        'rehearsal'). Legacy trigger compatibility: when the integration gate
+        is disabled this reports the legacy out-of-band confirmation guidance
+        and makes NO remote connection.
+    #>
+    if ($Operation -notin @('validate', 'rehearsal')) { throw "unknown server operation: $Operation" }
+    $opLabel = if ($Operation -eq 'validate') { 'validation' } else { 'rehearsal (DEPLOY-DRYRUN)' }
+    Write-Heading ("Server {0} status (protected result store: {1})" -f $opLabel, $ReleaseConfig.RemoteResultsDir)
+
+    $gate = Get-ServerIntegrationState -WorkspaceOverride $script:Workspace
+    Write-Info ("Server integration gate: {0} ({1})" -f $gate.State, $gate.Reason)
+    if (-not $gate.Enabled) {
+        Write-Warn 'Server integration is DISABLED (the default). No remote connection was made.'
+        Write-Info 'Legacy behaviour is preserved: staging success proves TRANSFER only; the server-side outcome must be confirmed out-of-band.'
+        Write-Info 'Enablement is an explicit human action (-Action enable-server-integration) AFTER the server infrastructure in server\linux\INSTALLATION-PLAN.md is installed.'
+        Write-Info ("  Manual inspection: sftp {0} 'ls -l {1}'" -f $ReleaseConfig.SftpAlias, $ReleaseConfig.RemoteStagingDir)
+        Write-History ("server-{0}-status" -f $Operation) 'Pending' 'integration disabled; no remote inspection performed'
+        return 0
+    }
+
+    # Local evidence for correlation. The journal identity is used ONLY when the
+    # journal describes THIS operation; legacy 12-char request records are shown
+    # as informational context and can never establish automated success.
+    $journal = Read-ManageJournal
+    $identity = $null
+    if ($null -ne $journal -and -not $journal.Malformed -and [string]$journal.operation -eq $Operation) {
+        $identity = Get-JournalCorrelationIdentity $journal
+    }
+    $legacyKind = if ($Operation -eq 'validate') { 'server-validation' } else { 'rehearsal-request' }
+    # NOTE: no @() wrapper - Get-LegacyRequestRecords uses the comma-output idiom
+    # and already returns a proper array (empty or not).
+    $legacyRecords = Get-LegacyRequestRecords $legacyKind
+    if ($legacyRecords.Count -gt 0) {
+        Write-Warn ("{0} LEGACY request record(s) exist (12-character IDs, no signature identity). They are informational only and NEVER establish automated success." -f $legacyRecords.Count)
+        foreach ($lr in $legacyRecords) { Write-Info ("  legacy {0}  requestId={1}  version={2}  requested={3}" -f $legacyKind, $lr.RequestId, $lr.Version, $lr.RequestedUtc) }
+    }
+    if ($null -eq $identity) {
+        Write-Warn 'No fully correlated local identity is available for this operation (no matching journal). Retrieved results will be treated as UNVERIFIED context - they can never establish automated success.'
+    }
+
+    $failCount = 0
+    $sawCorrelatedTerminal = $false
+    $deadline = if ($script:PollSeconds -gt 0) { (Get-Date).AddSeconds($script:PollTimeoutSeconds) } else { $null }
+    $iteration = 0
+
+    while ($true) {
+        $iteration++
+        Write-Heading ("Inspection pass {0} ({1})" -f $iteration, $(if ($deadline) { ("polling every {0}s until {1:o}" -f $script:PollSeconds, $deadline) } else { 'single-shot' }))
+        $snap = Get-ProtectedResultSnapshot -RemoteDir $ReleaseConfig.RemoteResultsDir
+        $passThisPass = $false
+        $failThisPass = 0
+
+        if (-not $snap.Available) {
+            Write-Row 'UNKNOWN' 'protected result store' $snap.ListNote
+            Write-Info 'A missing or unreachable result does NOT prove the request was never received. Nothing is inferred as success.'
+        }
+        else {
+            if ($snap.Unexpected.Count -gt 0) {
+                Write-Warn ("{0} unexpected child name(s) in the protected result store (ignored, never processed): {1}" -f $snap.Unexpected.Count, (($snap.Unexpected | Select-Object -First 10) -join ', '))
+            }
+            if ($snap.Results.Count -eq 0) {
+                Write-Row 'PENDING' 'protected result store' 'the store is readable and contains no result-<32-hex>.json child; the request outcome is still PENDING (absence is never failure and never success)'
+            }
+            foreach ($r in @($snap.Results)) {
+                $rid = ''
+                if ($r.Obj -ne $null) {
+                    $p = Get-ServerContractPropertyValue -Obj $r.Obj -Name 'requestId'
+                    if ($null -ne $p) { $rid = [string]$p.Value }
+                }
+                if ($r.Obj -eq $null -or @($r.ShapeErrors).Count -gt 0) {
+                    Write-Bad ("MALFORMED/UNTRUSTED result {0}: {1}" -f $r.Name, (@($r.ShapeErrors) -join '; '))
+                    $failThisPass++
+                    continue
+                }
+                # Operation separation: a rehearsal result can never satisfy a
+                # validation requirement and vice versa.
+                $opProp = Get-ServerContractPropertyValue -Obj $r.Obj -Name 'operation'
+                $rop = if ($null -ne $opProp) { [string]$opProp.Value } else { '' }
+                if ($rop -cne $Operation) {
+                    Write-Warn ("result {0} is for operation '{1}' - ignored for this query (operations never cross-authorize)" -f $r.Name, $rop)
+                    continue
+                }
+                if ($null -ne $identity) {
+                    $corr = @(Get-ServerResultCorrelationFailures -ResultObj $r.Obj -RequestedIdentity $identity)
+                    if ($corr.Count -gt 0) {
+                        Write-Bad ("result {0} does NOT authorize the expected release-candidate identity: {1}" -f $r.Name, ($corr -join '; '))
+                        $failThisPass++
+                        continue
+                    }
+                }
+                $stateProp = Get-ServerContractPropertyValue -Obj $r.Obj -Name 'result'
+                $state = if ($null -ne $stateProp) { [string]$stateProp.Value } else { 'UNKNOWN' }
+                if ($state -eq 'PASS') {
+                    if ($null -ne $identity) {
+                        Write-Ok ("PASS: server {0} completed for the EXACT requested identity (requestId={1})." -f $opLabel, $rid)
+                        $passThisPass = $true
+                    }
+                    else {
+                        Write-Warn ("result {0} reports PASS but NO local identity is available to correlate - treated as UNVERIFIED; it can never establish automated success." -f $r.Name)
+                    }
+                }
+                elseif ($state -eq 'FAIL') {
+                    $ecProp = Get-ServerContractPropertyValue -Obj $r.Obj -Name 'errorCode'
+                    $msgProp = Get-ServerContractPropertyValue -Obj $r.Obj -Name 'message'
+                    Write-Bad ("FAIL: server {0} failed (requestId={1}; errorCode={2}; message={3})" -f $opLabel, $rid, $(if ($null -ne $ecProp) { [string]$ecProp.Value } else { '' }), $(if ($null -ne $msgProp) { [string]$msgProp.Value } else { '' }))
+                    $failThisPass++
+                }
+                elseif ($state -eq 'UNKNOWN') {
+                    Write-Row 'UNKNOWN' ("server result {0}" -f $r.Name) 'the server reported UNKNOWN for this request; UNKNOWN is never success - explicit human reconciliation may be required'
+                    $sawCorrelatedTerminal = $true
+                }
+                else {
+                    Write-Row 'PENDING' ("server result {0}" -f $r.Name) ("state {0} - in progress" -f $state)
+                }
+            }
+        }
+
+        $failCount += $failThisPass
+        if ($passThisPass) { $sawCorrelatedTerminal = $true }
+        Write-Info ("Pass {0}: {1} FAIL row(s) so far." -f $iteration, $failCount)
+
+        if ($sawCorrelatedTerminal) { break }
+        if ($null -eq $deadline) { break }                      # single-shot (default)
+        if ((Get-Date) -ge $deadline) {
+            Write-Warn ("Bounded polling timed out after {0}s; the last observed state is reported above. PENDING is never success." -f $script:PollTimeoutSeconds)
+            break
+        }
+        Start-Sleep -Seconds $script:PollSeconds
+    }
+
+    Write-History ("server-{0}-status" -f $Operation) $(if ($failCount -gt 0) { 'Failed' } else { 'Pending' }) ("{0} pass(es), {1} FAIL row(s)" -f $iteration, $failCount)
+    if ($failCount -eq 0) { Write-Warn 'No FAIL rows - but PENDING/UNKNOWN is never success; only a fully correlated PASS establishes the outcome.' }
+    return $(if ($failCount -gt 0) { 1 } else { 0 })
+}
+
+function Invoke-ReconcileInterruptedStaging {
+    <#
+        Human reconciliation of an UNRESOLVED staging journal (workstation crash
+        after a successful SFTP transfer, or an interrupted operation). Performs a
+        READ-ONLY remote inspection of the staging directory, shows the local
+        journal facts, and ONLY after explicit operator confirmation QUARANTINES
+        the journal (active file moved aside; malformed -> .corrupt) so the next
+        staging run can proceed. It NEVER uploads, triggers, removes or restores
+        anything remotely, and never infers publication from staging contents.
+    #>
+    Write-Heading 'Reconcile interrupted staging operation (read-only inspection + explicit human confirmation)'
+    $journal = Read-ManageJournal
+    if ($null -eq $journal) {
+        Write-Ok 'No staging journal is present - nothing to reconcile.'
+        Write-History 'reconcile' 'Verified' 'no journal; nothing to reconcile'
+        return 0
+    }
+    if ($journal.Malformed) {
+        Write-Bad ('The staging journal is MALFORMED and is treated as UNRESOLVED: ' + $journal.Error)
+    }
+    else {
+        Write-Info ("Journal: state={0} requestId={1} operation={2} version={3} updatedUtc={4}" -f $journal.state, $journal.requestId, $journal.operation, $journal.version, $journal.updatedUtc)
+        Write-Info 'The journal records LOCAL FACTS only - it never claims external success.'
+        if ([string]$journal.state -eq 'COMPLETED') {
+            Write-Ok 'Journal state is COMPLETED (the previous staging operation finished locally). Nothing to reconcile.'
+            Write-History 'reconcile' 'Verified' 'journal COMPLETED; nothing to reconcile'
+            return 0
+        }
+    }
+
+    # READ-ONLY remote inspection (fail-closed shared parser). Observations are
+    # INFORMATION ONLY: the presence of staged finals or a trigger file proves
+    # nothing about validation/publication and is never treated as success.
+    Write-Info ("Inspecting the remote staging directory {0} (read-only) ..." -f $ReleaseConfig.RemoteStagingDir)
+    $remoteNote = ''
+    try {
+        $res = Invoke-ManagedSftpBatch -Lines @('ls -l "{0}"' -f $ReleaseConfig.RemoteStagingDir.TrimEnd('/')) -What 'reconcile: staging listing'
+        if ($res.Exit -ne 0) {
+            $remoteNote = ("listing failed (exit {0}); remote state is UNKNOWN" -f $res.Exit)
+        }
+        else {
+            $children = Convert-RemoteListingToChildNames -Lines $res.Output -ExpectedDir $ReleaseConfig.RemoteStagingDir
+            if ($null -eq $children) { $remoteNote = 'listing output could not be established; remote state is UNKNOWN' }
+            else {
+                $remoteNote = ("{0} child name(s): {1}" -f @($children).Count, (@($children) -join ', '))
+                Write-Warn 'Remote staging contents are INFORMATION ONLY - they never establish validation or publication success.'
+            }
+        }
+    }
+    catch { $remoteNote = ('remote inspection could not be attempted: ' + $_.Exception.Message) }
+    Write-Info ("Remote staging observation: " + $remoteNote)
+    Write-Warn 'Reconciliation NEVER repeats an upload or trigger automatically, and never infers that a server operation succeeded.'
+    Write-Warn 'After reconciliation, verify the external outcome independently (server validation pipeline, production HTTPS verification) before publishing.'
+
+    if (-not [Environment]::UserInteractive) {
+        throw 'Reconciliation requires an interactive operator session (non-interactive host detected). The journal was NOT changed.'
+    }
+    Write-Info 'Reconciliation QUARANTINES the unresolved journal (it is moved aside, never deleted) and clears the local gate so staging can proceed after independent verification.'
+    Read-Required 'Type RECONCILE to quarantine the unresolved journal: ' 'RECONCILE'
+
+    $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss') + 'Z'
+    # Quarantine naming keeps the .json extension (staging-operation.<kind>-<stamp>.json)
+    # so quarantined files match the 'staging-operation.*.json' filter used by the
+    # outstanding-operations report and by the regression suite.
+    $jDir = Split-Path -Parent $script:JournalPath
+    $jBase = [System.IO.Path]::GetFileNameWithoutExtension($script:JournalPath)
+    $quarantineName = if ($journal.Malformed) { ("{0}.corrupt-{1}.json" -f $jBase, $stamp) } else { ("{0}.reconciled-{1}.json" -f $jBase, $stamp) }
+    $quarantine = Join-Path $jDir $quarantineName
+    Move-Item -LiteralPath $script:JournalPath -Destination $quarantine -Force
+    Write-Ok ("Journal quarantined: " + (Split-Path -Leaf $quarantine))
+    try {
+        $dir = Split-Path -Parent $script:JournalHistory
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $record = [ordered]@{
+            state     = 'RECONCILED'
+            requestId = [string]$journal.requestId
+            operation = [string]$journal.operation
+            version   = [string]$journal.version
+            utc       = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            note      = 'journal quarantined by explicit operator reconciliation; external outcome must be established independently'
+        }
+        $line = ($record | ConvertTo-Json -Depth 5 -Compress)
+        [System.IO.File]::AppendAllText($script:JournalHistory, $line + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false)))
+    }
+    catch { Write-Warn ('WARNING: could not append the reconciliation record to the operation history: ' + $_.Exception.Message) }
+    Write-History 'reconcile' 'Verified' ("journal quarantined as {0}; remote observation: {1}" -f (Split-Path -Leaf $quarantine), $remoteNote)
+    Write-Ok 'Reconciliation complete. No remote operation was performed; the next staging run will record a fresh INTENT journal.'
+    return 0
+}
+
+function Show-OutstandingOperations {
+    <# Read-only display of everything locally outstanding: the integration
+       gate, the staging journal, quarantined journals, legacy PENDING request
+       records, and (only when the gate is ENABLED) the protected result store. #>
+    Write-Heading 'Outstanding operations (read-only)'
+    $gate = Get-ServerIntegrationState -WorkspaceOverride $script:Workspace
+    Write-Row $gate.State 'server integration gate' $gate.Reason
+    Write-Info ("Gate file: " + (Get-ServerIntegrationGatePath -WorkspaceOverride $script:Workspace))
+
+    $journal = Read-ManageJournal
+    if ($null -eq $journal) { Write-Row 'PASS' 'staging journal' 'none present - no unresolved operation' }
+    elseif ($journal.Malformed) { Write-Row 'FAIL' 'staging journal' ('MALFORMED (treated as unresolved): ' + $journal.Error) }
+    elseif ([string]$journal.state -eq 'COMPLETED') {
+        Write-Row 'PASS' 'staging journal' ("COMPLETED (requestId={0}, operation={1}, version={2}, updated={3})" -f $journal.requestId, $journal.operation, $journal.version, $journal.updatedUtc)
+    }
+    else {
+        Write-Row 'PENDING' 'staging journal' ("UNRESOLVED state={0} (requestId={1}, operation={2}, version={3}, updated={4}) - reconcile with -Action reconcile before staging again" -f $journal.state, $journal.requestId, $journal.operation, $journal.version, $journal.updatedUtc)
+    }
+    $quarantined = @(Get-ChildItem -LiteralPath $script:Workspace -Filter 'staging-operation.*.json' -File -ErrorAction SilentlyContinue)
+    Write-Row $(if ($quarantined.Count -eq 0) { 'PASS' } else { 'WARNING' }) 'quarantined journals' ("{0} file(s)" -f $quarantined.Count)
+    foreach ($q in $quarantined) { Write-Info ("  " + $q.Name) }
+
+    foreach ($kind in @('server-validation', 'rehearsal-request')) {
+        # NOTE: no @() wrapper - see Get-LegacyRequestRecords (comma-output idiom).
+        $legacy = Get-LegacyRequestRecords $kind
+        Write-Row $(if ($legacy.Count -eq 0) { 'PASS' } else { 'PENDING' }) ("legacy request records ({0})" -f $kind) ("{0} PENDING (informational only; never establish automated success)" -f $legacy.Count)
+    }
+
+    if ($gate.Enabled) {
+        Write-Info ("Protected result store ({0}):" -f $ReleaseConfig.RemoteResultsDir)
+        $snap = Get-ProtectedResultSnapshot -RemoteDir $ReleaseConfig.RemoteResultsDir
+        if (-not $snap.Available) { Write-Row 'UNKNOWN' 'protected result store' $snap.ListNote }
+        else {
+            Write-Row 'PASS' 'protected result store' ("readable; {0} result file(s), {1} unexpected child name(s)" -f @($snap.Results).Count, @($snap.Unexpected).Count)
+        }
+    }
+    else {
+        Write-Row 'NOT APPLICABLE' 'protected result store' 'server integration is disabled - no remote inspection performed (default state)'
+    }
+    Write-History 'operations' 'Pending' 'read-only outstanding-operations report'
+    return 0
+}
+
+function Invoke-SetServerIntegrationGate {
+    <# HUMAN ACTION: enables or disables the correlated server integration gate.
+       Default state is DISABLED; nothing connects remotely until an operator
+       explicitly enables it here (after the server infrastructure described in
+       server\linux\INSTALLATION-PLAN.md is installed). Enabling never changes
+       application functionality and never touches the server directly - the
+       gate only controls whether the Windows tools transmit correlated request
+       files and retrieve protected results. #>
+    Write-Heading 'Server integration enable-gate (HUMAN ACTION)'
+    $gatePath = Get-ServerIntegrationGatePath -WorkspaceOverride $script:Workspace
+    $gate = Get-ServerIntegrationState -WorkspaceOverride $script:Workspace
+    Write-Info ("Current state: {0} ({1})" -f $gate.State, $gate.Reason)
+    Write-Info 'Enable ONLY after the protected server status infrastructure (server\linux\INSTALLATION-PLAN.md) is installed and reviewed.'
+    Write-Info 'While disabled, staging/rehearsal behaviour is exactly the legacy trigger flow (SFTP success proves TRANSFER only).'
+    if (-not [Environment]::UserInteractive) {
+        throw 'Changing the server integration gate requires an interactive operator session. The gate was NOT changed.'
+    }
+    $answer = Read-Host 'Type ENABLE to enable, DISABLE to disable, or anything else to abort'
+    if ($answer -eq 'ENABLE') {
+        $record = [ordered]@{
+            schemaVersion = 1
+            enabled       = $true
+            enabledUtc    = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            note          = 'explicitly enabled by an interactive operator (Step 69B.1 protected server status infrastructure)'
+        }
+        New-Item -ItemType Directory -Path (Split-Path -Parent $gatePath) -Force | Out-Null
+        Write-TextNoBom -Path $gatePath -Text ($record | ConvertTo-Json -Depth 4)
+        Write-Ok 'Server integration ENABLED. The Windows tools may now transmit correlated request files and retrieve protected results.'
+        Write-History 'server-integration' 'Verified' 'gate ENABLED by explicit operator action'
+    }
+    elseif ($answer -eq 'DISABLE') {
+        if (Test-Path -LiteralPath $gatePath -PathType Leaf) { Remove-Item -LiteralPath $gatePath -Force }
+        Write-Ok 'Server integration DISABLED (gate file removed). Legacy trigger behaviour restored.'
+        Write-History 'server-integration' 'Verified' 'gate DISABLED by explicit operator action'
+    }
+    else {
+        Write-Warn 'Aborted - the gate was NOT changed (fail closed).'
+    }
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -1099,6 +1650,11 @@ $script:MenuActions = [ordered]@{
     '14' = @{ Name = 'guided';                Label = 'Guided release workflow';        Fn = { Invoke-GuidedWorkflow } }
     '15' = @{ Name = 'history';               Label = 'Show release history';           Fn = { Show-History } }
     '16' = @{ Name = 'open-dir';              Label = 'Open candidate/workspace folder'; Fn = { Open-WorkspaceDir } }
+    '17' = @{ Name = 'validation-status';     Label = 'Server validation status (protected results)'; Fn = { Invoke-ServerOperationStatus 'validate' } }
+    '18' = @{ Name = 'rehearsal-status';     Label = 'Server rehearsal status (protected results)';   Fn = { Invoke-ServerOperationStatus 'rehearsal' } }
+    '19' = @{ Name = 'reconcile';             Label = 'Reconcile interrupted staging (HUMAN)';         Fn = { Invoke-ReconcileInterruptedStaging } }
+    '20' = @{ Name = 'operations';            Label = 'Show outstanding operations (read-only)';       Fn = { Show-OutstandingOperations } }
+    '21' = @{ Name = 'enable-server-integration'; Label = 'Enable/disable server integration gate (HUMAN)'; Fn = { Invoke-SetServerIntegrationGate } }
 }
 
 function Show-Menu {
@@ -1158,7 +1714,7 @@ while ($true) {
     if ($choice -eq '00' -or $choice -eq 'q' -or $choice -eq 'quit') { break }
     if ($script:MenuActions.Contains($choice)) {
         Invoke-Action $script:MenuActions[$choice].Name | Out-Null
-    } elseif ($choice -match '^\d+$' -and $choice.Length -le 2 -and [int]$choice -ge 1 -and [int]$choice -le 16) {
+    } elseif ($choice -match '^\d+$' -and $choice.Length -le 2 -and [int]$choice -ge 1 -and [int]$choice -le 21) {
         $k = $choice.PadLeft(2, '0')
         if ($script:MenuActions.Contains($k)) { Invoke-Action $script:MenuActions[$k].Name | Out-Null }
         else { Write-Bad 'Invalid selection.' }

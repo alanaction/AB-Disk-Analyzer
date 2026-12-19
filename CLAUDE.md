@@ -147,10 +147,22 @@ map, VERSIONING.md for the versioning policy, DEPLOYMENT.md for the production t
   including earlier authorizations. Read-only production HTTPS verification:
   tools\Test-ProductionRelease.ps1 (size caps; signature verified before any field is
   trusted; canonical portable-ZIP download URL contract; bounded ZIP decompression;
-  never executes downloads). See RELEASE-MANAGER-GUIDE.md; the server-status,
-  ZIP-trust and website-metadata contracts are PROPOSED (not implemented) in
-  SERVER-INTEGRATION-CONTRACT.md (Step 69B).
-- Self-test: tools\Test-ReleaseAutomation.ps1 (138 tests — V1–V10, C1–C5, P1–P6, SG1–SG7,
+  never executes downloads). See RELEASE-MANAGER-GUIDE.md; the ZIP-trust and
+  website-metadata contracts remain PROPOSED in SERVER-INTEGRATION-CONTRACT.md.
+  STEP 69B.1 (2026-12-18): the protected server status architecture is DESIGNED and
+  the Windows CLIENT side is implemented — request correlation (unique 32-hex
+  requestId bound to the exact manifest/signature/exe/zip identity), disabled-by-
+  default integration gate (absent/malformed/not-explicitly-true = disabled;
+  enablement is a human action, Manage-Release -Action enable-server-integration),
+  durable staging-operation journal (unresolved journal blocks staging; INTENT clears
+  only on positive remote proof), human-confirmed reconciliation (actions 17–21).
+  Server-side infrastructure (protected results area, restricted abresults identity,
+  systemd templates in server\linux\systemd\) is PROPOSED and NOT INSTALLED; nothing
+  connects to production unless a human explicitly enables the gate. Server-side Python
+  components live in server\linux\ (contract library, intake classification, result
+  store); production scripts in /opt/abservers/scripts/ are NOT in the repository and
+  their contents are deliberately not invented.
+- Self-test: tools\Test-ReleaseAutomation.ps1 (166 tests — V1–V10, C1–C5, P1–P6, SG1–SG7,
   EV1–EV7 executable-version comparison, S1–S36 staging incl. failure-recovery,
   fail-closed listing, trigger preservation and Windows OpenSSH client listing shapes
   + final size-verification recovery routing, MG1–MG8 release manager, WF1–WF20
@@ -159,7 +171,12 @@ map, VERSIONING.md for the versioning policy, DEPLOYMENT.md for the production t
   resumes, forged-state refusal), RS1–RS9 signing-receipt parser fail-closed battery +
   ISE signing refusal, TP1–TP20 production HTTPS
   verification + canonical ZIP URL contract + strict-mode candidate/product-page
-  evidence escalation, Z1–Z5 ZIP staging, PR1–PR3 path/CWD
+  evidence escalation, SR1–SR18 protected server status client (disabled-by-default
+  gate, identity correlation, operation separation, malformed/oversized refusal,
+  legacy informational-only, bounded polling, gate enable/disable), JR1–JR10
+  interrupted staging journal (unresolved journal blocks staging, INTENT positive-
+  proof clearing, human reconciliation quarantine, forged-state refusal, full
+  recovery chain), Z1–Z5 ZIP staging, PR1–PR3 path/CWD
   compatibility, G1–G2;
   fixture repos + disposable in-memory signing keys + mocked sftp + offline
   file:/// mock production baseline). Run it after any change to the release tooling;

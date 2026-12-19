@@ -53,11 +53,25 @@ the private key is held outside the repository and outside the web server.
   read-only, size-capped, signature verified before any field is trusted); preserve
   semantic version management (pending stays 1.2.1); dynamic test-banner version (T58).
   Harness 73 → 96 tests. See RELEASE-MANAGER-GUIDE.md.
-- **Release automation — STEP 69B (PROPOSED, not started)** — server validation status
-  contract, backward-compatible ZIP trust mechanism (optional authenticated zip fields
-  in the existing signed manifest) and website release-metadata updates; contracts
-  designed in SERVER-INTEGRATION-CONTRACT.md. Automate ZIP publication; improve
-  release-finalization automation. Requires explicit user authorization.
+- **Release automation — STEP 69B.1 (DONE 2026-12-18)** — protected server status
+  infrastructure design + Windows client: request correlation contract (32-hex
+  requestId bound to the exact manifest/signature/exe/zip identity), structured
+  server result contract (PENDING/RUNNING/PASS/FAIL/UNKNOWN; nine-field identity
+  correlation; operations never cross-authorize), disabled-by-default integration
+  gate, durable staging-operation journal with blocked staging on unresolved state,
+  human-confirmed reconciliation (actions 17–21), server/linux Python components
+  (contract library, intake classification, result store, TEMPLATE systemd units —
+  NOT installed) and the reviewed installation proposal (server\linux\
+  INSTALLATION-PLAN.md, M-1..M-5 flagged). Harness 138 → 166 tests (SR1–SR18,
+  JR1–JR10). Contracts in SERVER-INTEGRATION-CONTRACT.md. No production connection,
+  no live trigger, no server change; production integration stays DISABLED until the
+  server infrastructure is installed and explicitly enabled.
+- **Release automation — STEP 69B.2+ (PROPOSED, not started)** — server-side
+  installation of the protected-results infrastructure (human-executed, per
+  server\linux\INSTALLATION-PLAN.md), backward-compatible ZIP trust mechanism
+  (optional authenticated zip fields in the existing signed manifest) and website
+  release-metadata updates. Automate ZIP publication; improve release-finalization
+  automation. Requires explicit user authorization.
 - **Testing** (deferred) — complete production in-place upgrade 1.2.0 → 1.2.1 when ready;
   settings preservation; automatic restart; rollback behavior via controlled testing.
 

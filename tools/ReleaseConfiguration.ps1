@@ -58,6 +58,26 @@ $ReleaseConfig = [ordered]@{
     MaxChangelogEntries    = 200
     MinTrustKeyBits        = 3072
 
+    # ---------- protected server status contract (STEP 69B.1) --------------------------------
+    # These values mirror server\linux\ab_server_contract.py exactly. The server-side
+    # components live under server\linux\ (repository, version-controlled, separate from
+    # application source). NOTHING here connects to the production server; the new
+    # integration is DISABLED by default and can only be enabled by an explicit human
+    # action (see Get-ServerIntegrationState in tools\Manage-Release.ps1).
+    ServerContractSchemaVersion = 1
+    MaxRequestBytes             = 16384      # 16 KiB - correlated request JSON bound
+    MaxResultBytes              = 65536      # 64 KiB - server result JSON bound
+    MaxResultChecks             = 200
+    MaxFieldLen                 = 512        # max length of detail/errorCode strings
+    MaxMessageLen               = 4096       # max length of the result message string
+    RemoteRequestsDir           = '/staging/disk-analyzer/requests/'   # SFTP-visible request area (untrusted)
+    RemoteResultsDir            = '/results/disk-analyzer/'             # SFTP-visible PROTECTED results area
+    ServerResultStatePending    = 'PENDING'
+    ServerResultStateRunning    = 'RUNNING'
+    ServerResultStatePass       = 'PASS'
+    ServerResultStateFail       = 'FAIL'
+    ServerResultStateUnknown    = 'UNKNOWN'
+
     # ---------- approved production trust anchor -------------------------------------------
     # SHA-256 of the SubjectPublicKeyInfo (DER) of the PERMANENT production trust key
     # (RSA-3072, keyOrigin="prod", embedded in the application and installed by the user
@@ -553,6 +573,80 @@ function Get-SpkiFingerprintHex {
     return $sb.ToString()
 }
 
+# ---------- protected server status contract helpers (STEP 69B.1) -----------------------------
+
+function New-ServerRequestId {
+    <#
+        Creates a unique, unpredictable request ID: 128 bits -> 32 lowercase hex
+        characters (mirrors server\linux\ab_server_contract.py new_request_id()).
+        The legacy 12-character truncated IDs used by the old validation-request
+        records are NOT used for new correlated requests.
+    #>
+    return [System.Guid]::NewGuid().ToString('N')
+}
+
+function Test-ServerRequestId {
+    param([AllowNull()][string]$RequestId)
+    if (-not $RequestId) { return $false }
+    return ($RequestId -cmatch '^[0-9a-f]{32}$')
+}
+
+function Test-ServerSha256Hex {
+    param([AllowNull()][string]$Hex)
+    if (-not $Hex) { return $false }
+    return ($Hex -cmatch '^[0-9a-f]{64}$')
+}
+
+function Test-ServerUtcStamp {
+    <# Validates a yyyy-MM-ddTHH:mm:ssZ stamp (format + real calendar date). #>
+    param([AllowNull()][string]$Stamp)
+    if (-not $Stamp) { return $false }
+    if ($Stamp -cnotmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$') { return $false }
+    $parsed = [datetime]::MinValue
+    $ok = [datetime]::TryParseExact($Stamp, 'yyyy-MM-ddTHH:mm:ssZ',
+              [System.Globalization.CultureInfo]::InvariantCulture,
+              [System.Globalization.DateTimeStyles]::AssumeUniversal -bor
+              [System.Globalization.DateTimeStyles]::AdjustToUniversal, [ref]$parsed)
+    return $ok
+}
+
+function Get-ServerIntegrationGatePath {
+    <#
+        Path of the human-controlled integration enable-gate file in the deployment
+        workspace. Default state when the file is absent, malformed or anything
+        other than an explicit enablement: DISABLED (fail closed). An optional
+        workspace override honors caller isolation seams (tests / -Workspace).
+    #>
+    param([string]$WorkspaceOverride = '')
+    $ws = if ($WorkspaceOverride) { $WorkspaceOverride } else { $ReleaseConfig.DeploymentWorkspace }
+    return (Join-Path $ws 'server-integration.json')
+}
+
+function Get-ServerIntegrationState {
+    <#
+        Returns [pscustomobject]@{ Enabled = <bool>; State = 'disabled'|'enabled'|'malformed'; Reason = <string> }.
+        Read-only: this function NEVER enables the integration. Enablement is an
+        explicit human action performed by Manage-Release.ps1 (menu 17-20 gate),
+        which writes the gate file after interactive confirmation.
+    #>
+    param([string]$WorkspaceOverride = '')
+    $gatePath = Get-ServerIntegrationGatePath -WorkspaceOverride $WorkspaceOverride
+    if (-not (Test-Path -LiteralPath $gatePath -PathType Leaf)) {
+        return [pscustomobject]@{ Enabled = $false; State = 'disabled'; Reason = 'gate file absent (default: integration DISABLED)' }
+    }
+    try {
+        $text = [System.IO.File]::ReadAllText($gatePath)
+        $obj = $text | ConvertFrom-Json
+        if ($null -ne $obj.enabled -and $obj.enabled -eq $true) {
+            return [pscustomobject]@{ Enabled = $true; State = 'enabled'; Reason = "explicitly enabled at $($obj.enabledUtc)" }
+        }
+        return [pscustomobject]@{ Enabled = $false; State = 'disabled'; Reason = 'gate file present but not enabled' }
+    }
+    catch {
+        return [pscustomobject]@{ Enabled = $false; State = 'malformed'; Reason = ('gate file is malformed and was treated as DISABLED: ' + $_.Exception.Message) }
+    }
+}
+
 function Test-ApprovedProductionTrustKey {
     <#
         Verifies that a trust-key XML file is the APPROVED production trust anchor:
@@ -569,4 +663,408 @@ function Test-ApprovedProductionTrustKey {
         throw "trust key '$TrustKeyXmlPath' SPKI fingerprint $fingerprint does not match the approved production fingerprint $($ReleaseConfig.ApprovedProductionSpkiFingerprint)."
     }
     return $info
+}
+
+# ---------- shared fail-closed remote listing parser (STEP 69B.1) ---------------------------------
+#
+# ONE parser for every `ls -l` consumer in the toolchain. These functions were
+# originally defined in Stage-Release.ps1; they live here (the shared library)
+# so Stage-Release.ps1 (staging) and Manage-Release.ps1 (read-only server
+# status retrieval) use EXACTLY the same structural normalization. Both tools
+# dot-source this file, so no tool needs its own copy.
+
+function Resolve-RemoteListingName {
+    <#
+        SHARED structural parser for one `ls -l` output line, used by BOTH the initial
+        remote-directory inspection and every recovery inspection. It accepts the two
+        real-world OpenSSH sftp formats without guessing:
+          * conventional Unix:  -rw-r--r-- 1 user group <size> Mon DD HH:MM <name>
+          * Windows OpenSSH:   -rw-******    ? 1001 1001 <size> Mon DD HH:MM <path>
+            (masked permissions, '?' link count, numeric uid/gid, absolute remote paths)
+        and both 'Mon DD HH:MM' and 'Mon DD YYYY' date fields. Recognized command
+        echoes of the commands this tool actually issues ('sftp>' prompt lines for
+        ls and session termination) are ignored; ANY other line is untrusted.
+
+        Returns:
+          'echo'                          - a recognized command echo (ignored by callers)
+          [pscustomobject]@{Name; Size}    - a trusted regular-file entry; Name is the
+                                             EXACT immediate-child filename, normalized
+                                             against $ExpectedDir
+          $null                             - untrusted line (malformed, ambiguous,
+                                             unsupported file type, unexpected path or
+                                             traversal). Callers MUST fail closed on $null.
+    #>
+    param([string]$Line, [string]$ExpectedDir)
+
+    # Command echoes: only echoes of commands this tool issues are recognized. An echo
+    # of anything else makes the whole listing untrusted (fail closed).
+    if ($Line -match '^\s*sftp>') {
+        if (($Line -match '^\s*sftp>\s*ls(\s+-l)?(\s+.*)?$') -or ($Line -match '^\s*sftp>\s*(bye|quit|exit)\s*$')) { return 'echo' }
+        return $null
+    }
+
+    # OpenSSH ls -l layout: perms links owner group size month day time-or-year name...
+    $tokens = @($Line -split '\s+' | Where-Object { $_ -ne '' })
+    if ($tokens.Count -lt 9) { return $null }
+    if ($tokens[0] -notmatch '^-') { return $null }                 # regular files only
+    if ($tokens[4] -notmatch '^\d+$') { return $null }               # size must be numeric
+    if ($tokens[5] -notmatch '^[A-Za-z]{3}$') { return $null }        # month abbreviation
+    if ($tokens[6] -notmatch '^\d{1,2}$') { return $null }             # day of month
+    if ($tokens[7] -notmatch '^(\d{1,2}:\d{2}|\d{2,4})$') { return $null }  # time or year
+
+    # Name field: tokens 8..N joined with single spaces (filenames may contain spaces).
+    $raw = ($tokens[8..($tokens.Count - 1)] -join ' ')
+    if ($raw.Trim() -eq '') { return $null }
+
+    # Normalize to the exact immediate-child filename. Absolute remote paths are accepted
+    # ONLY when they are direct children of the configured staging directory; anything
+    # else (foreign paths, traversal, embedded separators) is rejected - fail closed.
+    $dir = $ExpectedDir.TrimEnd('/')
+    if (($raw.IndexOf('/') -ge 0) -or ($raw.IndexOf('\') -ge 0)) {
+        if (-not $raw.StartsWith($dir + '/', [System.StringComparison]::Ordinal)) { return $null }
+        $child = $raw.Substring($dir.Length + 1)
+    }
+    else {
+        $child = $raw
+    }
+    if (($child -eq '') -or ($child -eq '.') -or ($child -eq '..')) { return $null }
+    if (($child.IndexOf('/') -ge 0) -or ($child.IndexOf('\') -ge 0)) { return $null }
+    return [pscustomobject]@{ Name = $child; Size = [long]$tokens[4] }
+}
+
+function Convert-RemoteListingToChildNames {
+    <#
+        Shared fail-closed wrapper around Resolve-RemoteListingName for DIRECTORY
+        listings: returns the array of exact immediate-child filenames, or $null when
+        ANY line is untrusted or entries are ambiguous (duplicate normalized names).
+        A fully trusted listing with zero entries is a genuinely empty directory and
+        returns an EMPTY ARRAY - never $null. (The comma-output idiom keeps the
+        0-element case non-null; a plain 'return ,$names' collapses a 1-element array
+        to $null on Windows PowerShell 5.1.)
+    #>
+    param([AllowNull()][object[]]$Lines, [string]$ExpectedDir)
+    $names = @()
+    $seen = @{}
+    foreach ($line in @($Lines)) {
+        if ($null -eq $line) { continue }
+        $text = $line.ToString()
+        if ($text.Trim() -eq '') { continue }
+        $r = Resolve-RemoteListingName -Line $text -ExpectedDir $ExpectedDir
+        if ($null -eq $r) { return $null }        # untrusted line: fail closed
+        if ($r -is [string]) { continue }         # recognized command echo
+        if ($seen.ContainsKey($r.Name)) { return $null }   # ambiguous duplicate entry
+        $seen[$r.Name] = $true
+        $names += $r.Name
+    }
+    , $names
+}
+
+# ---------- protected server status contract: Windows PowerShell mirror ---------------------------------
+#
+# Mirrors server\linux\ab_server_contract.py (the server-side authority for the
+# request/result contract, schemaVersion 1). The Windows side applies the SAME
+# checks to anything it reads back from the server and to the request files it
+# constructs. Everything here FAILS CLOSED: unknown fields, credential-like
+# content, malformed shapes and identity anomalies reject the content. Filesystem
+# mtimes are never consulted; every duplicate/staleness decision is content-based.
+
+function Get-ServerContractPropertyValue {
+    <#
+        Case-SENSITIVE exact property lookup on a ConvertFrom-Json PSCustomObject.
+        Returns the PSNoteProperty or $null when the property is absent. JSON keys
+        are compared exactly (PowerShell's default member access is case-INsensitive;
+        the contract requires case-sensitive field identity).
+    #>
+    param($Obj, [Parameter(Mandatory = $true)][string]$Name)
+    if ($null -eq $Obj) { return $null }
+    foreach ($p in @($Obj.PSObject.Properties)) { if ($p.Name -ceq $Name) { return $p } }
+    return $null
+}
+
+function Get-ServerContractCredentialErrors {
+    <#
+        Credential-like content scan over every string property of a JSON object
+        (mirrors ab_server_contract._check_strings / _CREDENTIAL_PATTERNS).
+        Patterns are deliberately conservative: they can only cause a REJECTION,
+        never a bypass. Returns [string[]] (empty = clean).
+    #>
+    param($Obj)
+    $errors = @()
+    if ($null -eq $Obj) { return $errors }
+    $patterns = @(
+        '-----BEGIN [A-Z ]*PRIVATE KEY-----',
+        '(?i)\bpassword\s*[:=]\s*\S',
+        '(?i)\bapi[_-]?key\s*[:=]\s*\S',
+        '(?i)\btoken\s*[:=]\s*[0-9a-zA-Z]{16,}',
+        '(?i)\bbearer\s+[0-9a-zA-Z._\-]{16,}'
+    )
+    foreach ($p in @($Obj.PSObject.Properties)) {
+        if ($p.Value -is [string]) {
+            foreach ($pattern in $patterns) {
+                if ($p.Value -cmatch $pattern) {
+                    $errors += ("credential-like content in field '{0}'" -f $p.Name)
+                    break
+                }
+            }
+        }
+    }
+    return $errors
+}
+
+function Get-ServerRequestFieldNames {
+    <# Request whitelist (strict: unknown top-level fields are violations). #>
+    return @('schemaVersion', 'requestId', 'operation', 'application', 'version',
+             'requestedUtc', 'manifestSha256', 'signatureSha256', 'exeSha256',
+             'zipSha256', 'includeZip')
+}
+
+function Get-ServerResultFieldNames {
+    <# Result whitelist (server-written; the Windows reader applies the same checks). #>
+    return @('schemaVersion', 'requestId', 'operation', 'application', 'version',
+             'result', 'startedUtc', 'completedUtc', 'manifestSha256', 'signatureSha256',
+             'exeSha256', 'zipSha256', 'includeZip', 'baselineVersion', 'checks',
+             'errorCode', 'message')
+}
+
+function Get-ServerCheckFieldNames {
+    <# check-entry whitelist. #>
+    return @('name', 'status', 'detail')
+}
+
+function Get-ServerRequestContractErrors {
+    <#
+        Mirrors ab_server_contract.validate_request: validates a correlated request
+        document. The request area is staging-owned => UNTRUSTED INPUT. Returns
+        [string[]] violations (EMPTY = valid). The credential scan runs FIRST on
+        the raw object, so credential-bearing content is always reported even when
+        other violations exist.
+    #>
+    param([Parameter(Mandatory = $true)][string]$JsonText)
+    $errors = @()
+    if ([System.Text.Encoding]::UTF8.GetByteCount($JsonText) -gt $ReleaseConfig.MaxRequestBytes) {
+        return @('request document exceeds the configured size bound')
+    }
+    $obj = $null
+    try { $obj = $JsonText | ConvertFrom-Json } catch { return @('request is not valid JSON: ' + $_.Exception.Message) }
+    if ($null -eq $obj -or $obj -isnot [System.Management.Automation.PSCustomObject]) { return @('request is not a JSON object') }
+    $errors += @(Get-ServerContractCredentialErrors -Obj $obj)
+    $allowed = @(Get-ServerRequestFieldNames)
+    foreach ($p in @($obj.PSObject.Properties)) { if ($allowed -cnotcontains $p.Name) { $errors += ("unknown field: '{0}'" -f $p.Name) } }
+    foreach ($req in @('schemaVersion', 'requestId', 'operation', 'application', 'version', 'requestedUtc', 'manifestSha256', 'signatureSha256', 'exeSha256', 'includeZip')) {
+        if ($null -eq (Get-ServerContractPropertyValue -Obj $obj -Name $req)) { $errors += ("missing field: {0}" -f $req) }
+    }
+    if ($errors.Count -gt 0) { return $errors }
+
+    $sv = (Get-ServerContractPropertyValue -Obj $obj -Name 'schemaVersion').Value
+    if (-not ((($sv -is [int]) -or ($sv -is [long])) -and $sv -eq $ReleaseConfig.ServerContractSchemaVersion)) {
+        $errors += ("unsupported schemaVersion: {0}" -f $sv)
+    }
+    $rid = (Get-ServerContractPropertyValue -Obj $obj -Name 'requestId').Value
+    if (-not (($rid -is [string]) -and ($rid -cmatch '^[0-9a-f]{32}$'))) { $errors += 'requestId is not 32 lowercase hex characters' }
+    $op = (Get-ServerContractPropertyValue -Obj $obj -Name 'operation').Value
+    if (-not (($op -is [string]) -and (@('validate', 'rehearsal') -ccontains $op))) { $errors += 'operation must be one of validate, rehearsal' }
+    $app = (Get-ServerContractPropertyValue -Obj $obj -Name 'application').Value
+    if (-not (($app -is [string]) -and ($app -ceq $ReleaseConfig.AppName))) { $errors += 'application identity mismatch' }
+    $ver = (Get-ServerContractPropertyValue -Obj $obj -Name 'version').Value
+    if (-not (($ver -is [string]) -and ($ver -cmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$'))) { $errors += 'version is not a numeric x.y.z triple' }
+    if (-not (Test-ServerUtcStamp -Stamp ([string](Get-ServerContractPropertyValue -Obj $obj -Name 'requestedUtc').Value))) {
+        $errors += 'requestedUtc is not a valid yyyy-MM-ddTHH:mm:ssZ stamp'
+    }
+    foreach ($hashField in @('manifestSha256', 'signatureSha256', 'exeSha256')) {
+        if (-not (Test-ServerSha256Hex -Hex ([string](Get-ServerContractPropertyValue -Obj $obj -Name $hashField).Value))) {
+            $errors += ('{0} is not 64 lowercase hex characters' -f $hashField)
+        }
+    }
+    $izProp = Get-ServerContractPropertyValue -Obj $obj -Name 'includeZip'
+    $iz = if ($null -ne $izProp) { $izProp.Value } else { $null }
+    if (-not ($iz -is [bool])) {
+        $errors += 'includeZip must be a JSON boolean'
+    } else {
+        if ($iz) {
+            if (-not (Test-ServerSha256Hex -Hex ([string](Get-ServerContractPropertyValue -Obj $obj -Name 'zipSha256').Value))) {
+                $errors += 'zipSha256 is required (64 lowercase hex) when includeZip is true'
+            }
+        } else {
+            $zp = Get-ServerContractPropertyValue -Obj $obj -Name 'zipSha256'
+            if ($null -ne $zp -and $null -ne $zp.Value) {
+                $errors += 'zipSha256 must be absent or null when includeZip is false'
+            }
+        }
+    }
+    $errors += @(Get-ServerContractCredentialErrors -Obj $obj)
+    return $errors
+}
+
+function Get-ServerResultContractErrors {
+    <#
+        Mirrors ab_server_contract.validate_result: validates a server-result
+        document retrieved from the server. Returns [string[]] violations (EMPTY =
+        valid). A result is AUTHORITATIVE only after this passes AND full identity
+        correlation (Get-ServerResultCorrelationFailures) succeeds - never on shape
+        alone. The credential scan runs FIRST on the raw object.
+    #>
+    param([Parameter(Mandatory = $true)][string]$JsonText)
+    $errors = @()
+    if ([System.Text.Encoding]::UTF8.GetByteCount($JsonText) -gt $ReleaseConfig.MaxResultBytes) {
+        return @('result document exceeds the configured size bound')
+    }
+    $obj = $null
+    try { $obj = $JsonText | ConvertFrom-Json } catch { return @('result is not valid JSON: ' + $_.Exception.Message) }
+    if ($null -eq $obj -or $obj -isnot [System.Management.Automation.PSCustomObject]) { return @('result is not a JSON object') }
+    $errors += @(Get-ServerContractCredentialErrors -Obj $obj)
+    $allowed = @(Get-ServerResultFieldNames)
+    foreach ($p in @($obj.PSObject.Properties)) { if ($allowed -cnotcontains $p.Name) { $errors += ("unknown field: '{0}'" -f $p.Name) } }
+    foreach ($req in @('schemaVersion', 'requestId', 'operation', 'application', 'version', 'result', 'startedUtc')) {
+        if ($null -eq (Get-ServerContractPropertyValue -Obj $obj -Name $req)) { $errors += ("missing field: {0}" -f $req) }
+    }
+    if ($errors.Count -gt 0) { return $errors }
+
+    $sv = (Get-ServerContractPropertyValue -Obj $obj -Name 'schemaVersion').Value
+    if (-not ((($sv -is [int]) -or ($sv -is [long])) -and $sv -eq $ReleaseConfig.ServerContractSchemaVersion)) {
+        $errors += ("unsupported schemaVersion: {0}" -f $sv)
+    }
+    $rid = (Get-ServerContractPropertyValue -Obj $obj -Name 'requestId').Value
+    if (-not (($rid -is [string]) -and ($rid -cmatch '^[0-9a-f]{32}$'))) { $errors += 'requestId is not 32 lowercase hex characters' }
+    $op = (Get-ServerContractPropertyValue -Obj $obj -Name 'operation').Value
+    if (-not (($op -is [string]) -and (@('validate', 'rehearsal') -ccontains $op))) { $errors += 'operation must be one of validate, rehearsal' }
+    $app = (Get-ServerContractPropertyValue -Obj $obj -Name 'application').Value
+    if (-not (($app -is [string]) -and ($app -ceq $ReleaseConfig.AppName))) { $errors += 'application identity mismatch' }
+    $ver = (Get-ServerContractPropertyValue -Obj $obj -Name 'version').Value
+    if (-not (($ver -is [string]) -and ($ver -cmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$'))) { $errors += 'version is not a numeric x.y.z triple' }
+    $state = (Get-ServerContractPropertyValue -Obj $obj -Name 'result').Value
+    if (-not (($state -is [string]) -and (@('PENDING', 'RUNNING', 'PASS', 'FAIL', 'UNKNOWN') -ccontains $state))) {
+        $errors += 'result state must be one of PENDING, RUNNING, PASS, FAIL, UNKNOWN'
+    }
+    if (-not (Test-ServerUtcStamp -Stamp ([string](Get-ServerContractPropertyValue -Obj $obj -Name 'startedUtc').Value))) {
+        $errors += 'startedUtc is not a valid yyyy-MM-ddTHH:mm:ssZ stamp'
+    }
+    $cp = Get-ServerContractPropertyValue -Obj $obj -Name 'completedUtc'
+    $completedIsNull = ($null -eq $cp) -or ($null -eq $cp.Value)
+    $isTerminalState = ($state -is [string]) -and (@('PASS', 'FAIL', 'UNKNOWN') -ccontains $state)
+    if ($isTerminalState) {
+        if (-not (Test-ServerUtcStamp -Stamp ([string]$cp.Value))) { $errors += 'completedUtc is required (valid stamp) for terminal states' }
+    } else {
+        if (-not $completedIsNull) { $errors += 'completedUtc must be null for non-terminal states' }
+    }
+    foreach ($hashField in @('manifestSha256', 'signatureSha256', 'exeSha256')) {
+        if (-not (Test-ServerSha256Hex -Hex ([string](Get-ServerContractPropertyValue -Obj $obj -Name $hashField).Value))) {
+            $errors += ('{0} is not 64 lowercase hex characters' -f $hashField)
+        }
+    }
+    $izProp = Get-ServerContractPropertyValue -Obj $obj -Name 'includeZip'
+    $iz = if ($null -ne $izProp) { $izProp.Value } else { $null }
+    if (-not ($iz -is [bool])) {
+        $errors += 'includeZip must be a JSON boolean'
+    } else {
+        if ($iz) {
+            if (-not (Test-ServerSha256Hex -Hex ([string](Get-ServerContractPropertyValue -Obj $obj -Name 'zipSha256').Value))) {
+                $errors += 'zipSha256 is required when includeZip is true'
+            }
+        } else {
+            $zp = Get-ServerContractPropertyValue -Obj $obj -Name 'zipSha256'
+            if ($null -ne $zp -and $null -ne $zp.Value) { $errors += 'zipSha256 must be null when includeZip is false' }
+        }
+    }
+    $bv = Get-ServerContractPropertyValue -Obj $obj -Name 'baselineVersion'
+    if ($null -eq $bv -or -not ($bv.Value -is [string])) { $errors += 'baselineVersion must be a string' }
+    $checksProp = Get-ServerContractPropertyValue -Obj $obj -Name 'checks'
+    # Direct statement assignment (NOT an if-expression assignment): an empty JSON array
+    # value would otherwise enumerate into nothing through the statement output pipeline
+    # and arrive as $null, producing a false 'checks must be a list' rejection.
+    $checksValue = $null
+    if ($null -ne $checksProp) { $checksValue = $checksProp.Value }
+    if (-not ($checksValue -is [Array])) {
+        $errors += 'checks must be a list'
+    } else {
+        if ($checksValue.Count -gt $ReleaseConfig.MaxResultChecks) { $errors += ("checks list exceeds {0} entries" -f $ReleaseConfig.MaxResultChecks) }
+        $i = 0
+        foreach ($check in @($checksValue)) {
+            if ($check -isnot [System.Management.Automation.PSCustomObject]) { $errors += ("checks[{0}] is not an object" -f $i); $i++; continue }
+            $checkAllowed = @(Get-ServerCheckFieldNames)
+            foreach ($p in @($check.PSObject.Properties)) { if ($checkAllowed -cnotcontains $p.Name) { $errors += ("checks[{0}]: unknown field: '{1}'" -f $i, $p.Name) } }
+            foreach ($key in @('name', 'status')) {
+                $kp = Get-ServerContractPropertyValue -Obj $check -Name $key
+                if ($null -eq $kp -or -not ($kp.Value -is [string]) -or ($kp.Value -eq '')) { $errors += ("checks[{0}].{1} must be a non-empty string" -f $i, $key) }
+            }
+            $sp = Get-ServerContractPropertyValue -Obj $check -Name 'status'
+            if ($null -ne $sp -and ($sp.Value -is [string]) -and (@('PASS', 'FAIL') -cnotcontains $sp.Value)) {
+                $errors += ("checks[{0}].status must be PASS or FAIL" -f $i)
+            }
+            $dp = Get-ServerContractPropertyValue -Obj $check -Name 'detail'
+            if ($null -ne $dp -and $null -ne $dp.Value) {
+                if (-not ($dp.Value -is [string]) -or ($dp.Value.Length -gt $ReleaseConfig.MaxFieldLen)) {
+                    $errors += ("checks[{0}].detail must be a string <= {1} chars" -f $i, $ReleaseConfig.MaxFieldLen)
+                }
+            }
+            $i++
+        }
+    }
+    $msgProp = Get-ServerContractPropertyValue -Obj $obj -Name 'message'
+    if ($null -ne $msgProp -and $null -ne $msgProp.Value) {
+        if (-not ($msgProp.Value -is [string]) -or ($msgProp.Value.Length -gt $ReleaseConfig.MaxMessageLen)) {
+            $errors += ("message must be a string <= {0} chars or null" -f $ReleaseConfig.MaxMessageLen)
+        }
+    }
+    $ecProp = Get-ServerContractPropertyValue -Obj $obj -Name 'errorCode'
+    if ($null -ne $ecProp -and $null -ne $ecProp.Value) {
+        if (-not ($ecProp.Value -is [string]) -or ($ecProp.Value.Length -gt $ReleaseConfig.MaxFieldLen)) {
+            $errors += ("errorCode must be a string <= {0} chars or null" -f $ReleaseConfig.MaxFieldLen)
+        }
+    }
+    $errors += @(Get-ServerContractCredentialErrors -Obj $obj)
+    return $errors
+}
+
+function Get-ServerRequestIdentity {
+    <#
+        Mirrors ab_server_contract.request_identity: extracts the exact
+        release-candidate identity a request binds to, as an ordered dictionary of
+        strings (includeZip normalized to 'true'/'false'; missing zipSha256 -> '').
+        Used for correlation: a result authorizes ONLY the identity it echoes.
+    #>
+    param($RequestObj)
+    $identity = [ordered]@{}
+    foreach ($field in @('requestId', 'operation', 'application', 'version', 'manifestSha256', 'signatureSha256', 'exeSha256')) {
+        $p = Get-ServerContractPropertyValue -Obj $RequestObj -Name $field
+        $identity[$field] = if ($null -ne $p -and $null -ne $p.Value) { [string]$p.Value } else { '' }
+    }
+    $zp = Get-ServerContractPropertyValue -Obj $RequestObj -Name 'zipSha256'
+    $identity['zipSha256'] = if ($null -ne $zp -and $null -ne $zp.Value) { [string]$zp.Value } else { '' }
+    $iz = Get-ServerContractPropertyValue -Obj $RequestObj -Name 'includeZip'
+    $identity['includeZip'] = if ($null -ne $iz -and $iz.Value -is [bool] -and $iz.Value) { 'true' } else { 'false' }
+    return $identity
+}
+
+function Get-ServerResultCorrelationFailures {
+    <#
+        Mirrors ab_server_contract.correlate_result: returns [string[]] correlation
+        failures between a validated result and the exact requested identity
+        ($RequestedIdentity: an IDictionary with keys requestId, operation,
+        application, version, manifestSha256, signatureSha256, exeSha256,
+        zipSha256, includeZip ('true'/'false')).
+
+        A result may establish success ONLY when this returns EMPTY and the result
+        was read from the PROTECTED results area. Every identity field must match
+        the exact requested identity - a result for a previous release, a different
+        operation, or a different candidate never authorizes the current request.
+        A rehearsal result can never satisfy a validation requirement and vice
+        versa (operation is part of the identity).
+    #>
+    param($ResultObj, [Parameter(Mandatory = $true)][System.Collections.IDictionary]$RequestedIdentity)
+    $failures = @()
+    foreach ($field in @('requestId', 'operation', 'application', 'version', 'manifestSha256', 'signatureSha256', 'exeSha256', 'zipSha256', 'includeZip')) {
+        $prop = Get-ServerContractPropertyValue -Obj $ResultObj -Name $field
+        $want = [string]$RequestedIdentity[$field]
+        $got = ''
+        if ($field -eq 'includeZip') {
+            $got = if ($null -ne $prop -and $prop.Value -is [bool] -and $prop.Value) { 'true' } else { 'false' }
+        } elseif ($null -ne $prop -and $null -ne $prop.Value) {
+            $got = [string]$prop.Value
+        }
+        if ($got -cne $want) { $failures += ("result.{0} ({1}) does not match request ({2})" -f $field, $got, $want) }
+    }
+    $stateProp = Get-ServerContractPropertyValue -Obj $ResultObj -Name 'result'
+    $state = if ($null -ne $stateProp) { [string]$stateProp.Value } else { '' }
+    if (@('PASS', 'FAIL', 'UNKNOWN') -cnotcontains $state) { $failures += ("result state '{0}' is not terminal" -f $state) }
+    return $failures
 }

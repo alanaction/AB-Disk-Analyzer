@@ -270,91 +270,9 @@ function Invoke-SftpBatch([string[]]$Lines, [string]$What) {
     return (Invoke-SftpBatchCapture -Lines $Lines -What $What).Exit
 }
 
-function Resolve-RemoteListingName {
-    <#
-        SHARED structural parser for one `ls -l` output line, used by BOTH the initial
-        remote-directory inspection and every recovery inspection. It accepts the two
-        real-world OpenSSH sftp formats without guessing:
-          * conventional Unix:  -rw-r--r-- 1 user group <size> Mon DD HH:MM <name>
-          * Windows OpenSSH:   -rw-******    ? 1001 1001 <size> Mon DD HH:MM <path>
-            (masked permissions, '?' link count, numeric uid/gid, absolute remote paths)
-        and both 'Mon DD HH:MM' and 'Mon DD YYYY' date fields. Recognized command
-        echoes of the commands this tool actually issues ('sftp>' prompt lines for
-        ls and session termination) are ignored; ANY other line is untrusted.
-
-        Returns:
-          'echo'                          - a recognized command echo (ignored by callers)
-          [pscustomobject]@{Name; Size}    - a trusted regular-file entry; Name is the
-                                             EXACT immediate-child filename, normalized
-                                             against $ExpectedDir
-          $null                             - untrusted line (malformed, ambiguous,
-                                             unsupported file type, unexpected path or
-                                             traversal). Callers MUST fail closed on $null.
-    #>
-    param([string]$Line, [string]$ExpectedDir)
-
-    # Command echoes: only echoes of commands this tool issues are recognized. An echo
-    # of anything else makes the whole listing untrusted (fail closed).
-    if ($Line -match '^\s*sftp>') {
-        if (($Line -match '^\s*sftp>\s*ls(\s+-l)?(\s+.*)?$') -or ($Line -match '^\s*sftp>\s*(bye|quit|exit)\s*$')) { return 'echo' }
-        return $null
-    }
-
-    # OpenSSH ls -l layout: perms links owner group size month day time-or-year name...
-    $tokens = @($Line -split '\s+' | Where-Object { $_ -ne '' })
-    if ($tokens.Count -lt 9) { return $null }
-    if ($tokens[0] -notmatch '^-') { return $null }                 # regular files only
-    if ($tokens[4] -notmatch '^\d+$') { return $null }               # size must be numeric
-    if ($tokens[5] -notmatch '^[A-Za-z]{3}$') { return $null }        # month abbreviation
-    if ($tokens[6] -notmatch '^\d{1,2}$') { return $null }             # day of month
-    if ($tokens[7] -notmatch '^(\d{1,2}:\d{2}|\d{2,4})$') { return $null }  # time or year
-
-    # Name field: tokens 8..N joined with single spaces (filenames may contain spaces).
-    $raw = ($tokens[8..($tokens.Count - 1)] -join ' ')
-    if ($raw.Trim() -eq '') { return $null }
-
-    # Normalize to the exact immediate-child filename. Absolute remote paths are accepted
-    # ONLY when they are direct children of the configured staging directory; anything
-    # else (foreign paths, traversal, embedded separators) is rejected - fail closed.
-    $dir = $ExpectedDir.TrimEnd('/')
-    if (($raw.IndexOf('/') -ge 0) -or ($raw.IndexOf('\') -ge 0)) {
-        if (-not $raw.StartsWith($dir + '/', [System.StringComparison]::Ordinal)) { return $null }
-        $child = $raw.Substring($dir.Length + 1)
-    }
-    else {
-        $child = $raw
-    }
-    if (($child -eq '') -or ($child -eq '.') -or ($child -eq '..')) { return $null }
-    if (($child.IndexOf('/') -ge 0) -or ($child.IndexOf('\') -ge 0)) { return $null }
-    return [pscustomobject]@{ Name = $child; Size = [long]$tokens[4] }
-}
-
-function Convert-RemoteListingToChildNames {
-    <#
-        Shared fail-closed wrapper around Resolve-RemoteListingName for DIRECTORY
-        listings: returns the array of exact immediate-child filenames, or $null when
-        ANY line is untrusted or entries are ambiguous (duplicate normalized names).
-        A fully trusted listing with zero entries is a genuinely empty directory and
-        returns an EMPTY ARRAY - never $null. (The comma-output idiom keeps the
-        0-element case non-null; a plain 'return ,$names' collapses a 1-element array
-        to $null on Windows PowerShell 5.1.)
-    #>
-    param([AllowNull()][object[]]$Lines, [string]$ExpectedDir)
-    $names = @()
-    $seen = @{}
-    foreach ($line in @($Lines)) {
-        if ($null -eq $line) { continue }
-        $text = $line.ToString()
-        if ($text.Trim() -eq '') { continue }
-        $r = Resolve-RemoteListingName -Line $text -ExpectedDir $ExpectedDir
-        if ($null -eq $r) { return $null }        # untrusted line: fail closed
-        if ($r -is [string]) { continue }         # recognized command echo
-        if ($seen.ContainsKey($r.Name)) { return $null }   # ambiguous duplicate entry
-        $seen[$r.Name] = $true
-        $names += $r.Name
-    }
-    , $names
-}
+# Resolve-RemoteListingName and Convert-RemoteListingToChildNames (the shared
+# fail-closed `ls -l` parser) live in ReleaseConfiguration.ps1 so that ONE parser
+# serves every tool that consumes remote listing output (Step 69B.1).
 
 function Get-RemoteChildNames([string]$RemoteDirPath) {
     <#
@@ -525,12 +443,258 @@ function Get-SftpDownloaded([string]$RemotePath, [string]$LocalDest) {
     return (Get-Sha256Hex $LocalDest)
 }
 
+# ---------- durable operation journal (STEP 69B.1 interrupted-staging recovery) ----------------
+#
+# The journal ({workspace}\staging-operation.json) is written BEFORE the first
+# externally visible SFTP operation of this run and records the request ID plus
+# the COMPLETE candidate identity. Every state replacement is atomic (unique temp
+# file + flush-to-disk + same-volume Move-Item rename) so a workstation crash can
+# never lose the fact that an operation was ATTEMPTED. The journal records LOCAL
+# FACTS only: it never claims external success, and a missing server result alone
+# never proves a request was never received. An unresolved journal BLOCKS the
+# next staging run until a human reconciles it via Manage-Release.ps1
+# -Action reconcile (the one automatic exception: state INTENT where a
+# fail-closed remote inspection positively proves no externally visible effect).
+
+$journalPath    = Join-Path $workspace 'staging-operation.json'
+$journalHistory = Join-Path $workspace 'staging-operations.jsonl'
+$journalStates  = @('INTENT', 'UPLOADS_DONE', 'FINALS_VERIFIED', 'REQUEST_SENT', 'TRIGGER_CREATED', 'COMPLETED')
+
+function Read-StagingJournal {
+    <# Returns the journal object, or $null when absent. A MALFORMED journal is
+       returned as a sentinel with Malformed=$true (fail closed: treated as
+       unresolved - never silently ignored). #>
+    if (-not (Test-Path -LiteralPath $journalPath -PathType Leaf)) { return $null }
+    try {
+        $text = [System.IO.File]::ReadAllText($journalPath)
+        $obj = $text | ConvertFrom-Json
+        if ($null -eq $obj) { throw 'empty JSON' }
+        return $obj
+    }
+    catch {
+        return [pscustomobject]@{ Malformed = $true; Error = $_.Exception.Message }
+    }
+}
+
+function Write-StagingJournalAtomic {
+    <# Atomic durable replacement: unique temp file, flush-to-disk, same-volume rename. #>
+    param([Parameter(Mandatory = $true)][pscustomobject]$Journal)
+    $dir = Split-Path -Parent $journalPath
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $json = $Journal | ConvertTo-Json -Depth 8
+    $tmp = $journalPath + '.tmp-' + [Guid]::NewGuid().ToString('N')
+    Write-TextNoBom -Path $tmp -Text $json
+    $fs = [System.IO.File]::Open($tmp, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try { $fs.Flush($true) } finally { $fs.Dispose() }
+    Move-Item -LiteralPath $tmp -Destination $journalPath -Force
+}
+
+function Append-StagingHistory {
+    <# Append-only operation history (one JSON object per line); never replaces. #>
+    param([Parameter(Mandatory = $true)][pscustomobject]$Record)
+    $dir = Split-Path -Parent $journalHistory
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $line = ($Record | ConvertTo-Json -Depth 8 -Compress)
+    [System.IO.File]::AppendAllText($journalHistory, $line + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function New-StagingJournal {
+    <# Builds the INTENT journal for THIS operation (request ID + full candidate identity). #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Operation,   # 'validate' | 'rehearsal'
+        [Parameter(Mandatory = $true)][string]$RequestId,
+        [Parameter(Mandatory = $true)][string]$Version,
+        [Parameter(Mandatory = $true)][bool]$IncludeZip,
+        [Parameter(Mandatory = $true)][hashtable]$Identity
+    )
+    $now = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    return [pscustomobject]@{
+        schemaVersion = $ReleaseConfig.ServerContractSchemaVersion
+        requestId     = $RequestId
+        operation     = $Operation
+        application   = $ReleaseConfig.AppName
+        version       = $Version
+        includeZip    = $IncludeZip
+        identity      = [pscustomobject]$Identity
+        state         = 'INTENT'
+        history       = @([pscustomobject]@{ state = 'INTENT'; utc = $now })
+        updatedUtc    = $now
+        note          = 'journal written BEFORE the first externally visible SFTP operation; local facts only - never claims external success'
+    }
+}
+
+function Set-JournalState {
+    <# Records a forward state transition (atomic replacement + history append). #>
+    param(
+        [Parameter(Mandatory = $true)][pscustomobject]$Journal,
+        [Parameter(Mandatory = $true)][string]$NewState
+    )
+    if ($journalStates -notcontains $NewState) { throw "unknown journal state: $NewState" }
+    $oldIndex = [array]::IndexOf($journalStates, [string]$Journal.state)
+    $newIndex = [array]::IndexOf($journalStates, $NewState)
+    if ($newIndex -le $oldIndex -and $NewState -ne 'COMPLETED') {
+        throw "journal state may only move forward ($($Journal.state) -> $NewState refused)"
+    }
+    $now = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $Journal.state = $NewState
+    $Journal.updatedUtc = $now
+    $Journal.history = @($Journal.history) + @([pscustomobject]@{ state = $NewState; utc = $now })
+    Write-StagingJournalAtomic -Journal $Journal
+    Append-StagingHistory -Record $Journal
+    Write-Host ("  [journal] state={0} requestId={1}" -f $NewState, $Journal.requestId) -ForegroundColor DarkGray
+}
+
+function Assert-JournalGate {
+    <#
+        Fail-closed interrupted-staging gate, invoked BEFORE the first externally
+        visible SFTP operation of this run:
+          * no journal                       -> begin (INTENT recorded by caller);
+          * journal COMPLETED                 -> begin (previous operation finished);
+          * journal unresolved, state INTENT  -> the crashed run recorded intent but
+            nothing was proven externally. A READ-ONLY fail-closed remote inspection
+            decides: only a successful listing that positively shows NO externally
+            visible effect (no finals for a validate operation, no trigger, no
+            temporary uploads) may proceed; anything else refuses;
+          * journal unresolved, later state   -> ALWAYS refuses: the external outcome
+            cannot be established locally and must never be inferred. A human must
+            reconcile with tools\Manage-Release.ps1 -Action reconcile.
+        A missing server result alone NEVER establishes that a request was never
+        received; this gate never treats absence as success.
+    #>
+    $journal = Read-StagingJournal
+    if ($null -eq $journal) { return }
+    if ($journal.PSObject.Properties['Malformed'] -and $journal.Malformed) {
+        Fail-Stage ("the local staging-operation journal is MALFORMED ({0}); remote state cannot be established from local facts. Reconcile with tools\Manage-Release.ps1 -Action reconcile (which quarantines the corrupt journal after human confirmation) before staging again." -f $journal.Error)
+    }
+    $state = [string]$journal.state
+    if ($state -eq 'COMPLETED') { return }
+    if ($state -eq 'INTENT') {
+        # Read-only proof attempt: list the remote staging directory with the shared
+        # fail-closed parser. Only a SUCCESSFUL, fully-parsed listing that shows no
+        # externally visible effect of the interrupted operation may proceed.
+        Write-Host 'An unresolved INTENT journal was found (previous run crashed before recording any completed step).' -ForegroundColor Yellow
+        Write-Host 'Performing a read-only remote inspection to decide whether the interrupted operation had any external effect ...' -ForegroundColor Yellow
+        $probeBatch = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-sftp-journalprobe-' + [Guid]::NewGuid().ToString('N') + '.txt')
+        try {
+            @('ls -l "{0}"' -f $remoteDir.TrimEnd('/')) | Set-Content -LiteralPath $probeBatch -Encoding ascii
+            $probeOut = & $SftpPath -b $probeBatch ("{0}:" -f $ReleaseConfig.SftpAlias) 2>&1
+            $probeExit = $LASTEXITCODE
+        }
+        finally { try { Remove-Item -LiteralPath $probeBatch -Force } catch { } }
+        $parsed = $null
+        if ($probeExit -eq 0) {
+            $parsed = Convert-RemoteListingToChildNames -Lines $probeOut -ExpectedDir $remoteDir
+        }
+        if ($null -eq $parsed) {
+            Fail-Stage 'remote inspection for the unresolved INTENT journal failed or produced untrusted output; remote state is UNKNOWN - staging is BLOCKED. Reconcile with tools\Manage-Release.ps1 -Action reconcile.'
+        }
+        $suspicious = @($parsed | Where-Object {
+            ($finalNames -contains $_) -or ($_ -eq $triggerName) -or ($_ -like '*.upload-*')
+        })
+        if ($Rehearse.IsPresent) {
+            # Rehearsal uploads NOTHING: finals are EXPECTED to exist from the prior
+            # staging; only trigger artifacts would be externally visible effects.
+            $suspicious = @($parsed | Where-Object { ($_ -eq $triggerName) -or ($_ -like '*.upload-*') })
+        }
+        if ($suspicious.Count -gt 0) {
+            Fail-Stage ("the unresolved INTENT journal cannot be cleared automatically: the remote staging directory shows entries consistent with the interrupted operation [{0}]. Reconcile with tools\Manage-Release.ps1 -Action reconcile." -f ($suspicious -join ', '))
+        }
+        Write-Host 'Remote inspection positively shows no externally visible effect of the interrupted operation; proceeding (recorded in the journal history).' -ForegroundColor Green
+        return
+    }
+    Fail-Stage ("an UNRESOLVED staging operation is recorded in the local journal (state={0}, requestId={1}, version={2}). The external outcome of that operation CANNOT be established from local facts and must never be inferred or blindly repeated. Reconcile it explicitly with tools\Manage-Release.ps1 -Action reconcile (read-only inspection + human confirmation) before staging again." -f $state, $journal.requestId, $journal.version)
+}
+
+function Send-CorrelatedRequestFile {
+    <#
+        Uploads the versioned correlated request file request-<requestId>.json to
+        the server request area - ONLY when the server integration has been
+        explicitly enabled by a human (gate file; default DISABLED). The request
+        is committed atomically (unique temp name -> rename) AFTER all staging
+        artifacts were verified. When integration is disabled this is a no-op and
+        the legacy trigger path is unaffected (migration compatibility).
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$RequestId,
+        [Parameter(Mandatory = $true)][string]$Operation,
+        [Parameter(Mandatory = $true)][string]$Version,
+        [Parameter(Mandatory = $true)][bool]$IncludeZip,
+        [Parameter(Mandatory = $true)][hashtable]$Identity
+    )
+    $gate = Get-ServerIntegrationState -WorkspaceOverride $workspace
+    if (-not $gate.Enabled) {
+        Write-Host ('Server integration is DISABLED ({0}) - the correlated request file is NOT sent; legacy trigger behaviour is unchanged.' -f $gate.Reason) -ForegroundColor Yellow
+        return 'skipped'
+    }
+    $request = [ordered]@{
+        schemaVersion  = $ReleaseConfig.ServerContractSchemaVersion
+        requestId      = $RequestId
+        operation      = $Operation
+        application    = $ReleaseConfig.AppName
+        version        = $Version
+        requestedUtc   = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        manifestSha256 = $Identity.manifestSha256
+        signatureSha256 = $Identity.signatureSha256
+        exeSha256      = $Identity.exeSha256
+        includeZip     = $IncludeZip
+    }
+    if ($IncludeZip) { $request['zipSha256'] = $Identity.zipSha256 } else { $request['zipSha256'] = $null }
+    $json = ($request | ConvertTo-Json -Depth 5 -Compress)
+    if ($json.Length -gt $ReleaseConfig.MaxRequestBytes) {
+        Fail-Stage 'internal error: correlated request JSON exceeds the configured size bound.'
+    }
+    $reqName = 'request-' + $RequestId + '.json'
+    $reqLocal = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-request-' + [Guid]::NewGuid().ToString('N') + '.txt')
+    try {
+        Write-TextNoBom -Path $reqLocal -Text $json
+        $remoteReqDir = $ReleaseConfig.RemoteRequestsDir
+        # Ensure the request area exists (server infrastructure must already be
+        # installed; mkdir failure on an existing directory is expected and ignored).
+        $null = Invoke-SftpBatch -Lines @('mkdir "{0}"' -f $remoteReqDir.TrimEnd('/')) -What 'mkdir requests area'
+        $tmpRemote = $remoteReqDir + $reqName + '.upload-' + [Guid]::NewGuid().ToString('N')
+        $code = Invoke-SftpBatch -Lines @('put "{0}" "{1}"' -f (ConvertTo-SftpLocalPath $reqLocal), $tmpRemote) -What 'correlated request upload'
+        if ($code -ne 0) { Fail-Stage "correlated request upload failed (exit $code); the VALIDATE trigger was NOT created - fix the server request area and re-run." }
+        $code = Invoke-SftpBatch -Lines @('rename "{0}" "{1}"' -f $tmpRemote, ($remoteReqDir + $reqName)) -What 'correlated request rename'
+        if ($code -ne 0) {
+            Remove-RemotePaths @($tmpRemote) -Why 'correlated request rename failed'
+            Fail-Stage "correlated request rename failed (exit $code); the VALIDATE trigger was NOT created - inspect $remoteReqDir."
+        }
+        # Verify the request landed with the exact expected bytes (download-back).
+        $backLocal = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-request-back-' + [Guid]::NewGuid().ToString('N') + '.txt')
+        $sha = Get-SftpDownloaded -RemotePath ($remoteReqDir + $reqName) -LocalDest $backLocal
+        $expectedSha = Get-Sha256Hex $reqLocal
+        if ($null -eq $sha -or $sha -ne $expectedSha) {
+            Fail-Stage "the correlated request file could not be verified in place (download-back mismatch); the VALIDATE trigger was NOT created - inspect $remoteReqDir."
+        }
+        try { Remove-Item -LiteralPath $backLocal -Force } catch { }
+        Write-Host ("Correlated request file committed: {0}{1} (requestId={2})" -f $remoteReqDir, $reqName, $RequestId) -ForegroundColor Green
+        return 'sent'
+    }
+    finally { try { Remove-Item -LiteralPath $reqLocal -Force } catch { } }
+}
+
 # ---------- remote pre-inspection (explicit collision handling) ------------------------------------------------
 
 $finalNames = @($exeName, 'latest.json', 'latest.json.sig')
 if ($IncludeZip) { $finalNames += $zipName }
 $triggerName = if ($Rehearse) { $ReleaseConfig.RehearseTriggerFile } else { $ReleaseConfig.ValidateTriggerFile }
 if ($triggerName -eq 'DEPLOY') { Fail-Stage 'internal error: trigger name must never be DEPLOY.' }
+
+# ---------- durable journal gate (STEP 69B.1): record intent BEFORE the first externally
+# visible SFTP operation; an unresolved journal from an interrupted run blocks blind repeats.
+$operationName = if ($Rehearse) { 'rehearsal' } else { 'validate' }
+$operationRequestId = New-ServerRequestId
+$operationIdentity = @{
+    exeSha256      = (Get-Sha256Hex $exeLocal)
+    manifestSha256 = (Get-Sha256Hex $manifestLocal)
+    signatureSha256 = (Get-Sha256Hex $sigLocal)
+    zipSha256      = $(if ($IncludeZip) { Get-Sha256Hex $zipLocal } else { $null })
+}
+Assert-JournalGate
+$journalObj = New-StagingJournal -Operation $operationName -RequestId $operationRequestId -Version $targetVersion -IncludeZip ([bool]$IncludeZip) -Identity $operationIdentity
+Write-StagingJournalAtomic -Journal $journalObj
+Append-StagingHistory -Record $journalObj
+Write-Host ("  [journal] state=INTENT requestId={0} operation={1} (written before the first externally visible SFTP operation)" -f $operationRequestId, $operationName) -ForegroundColor DarkGray
 
 Write-Host 'Inspecting the remote staging directory (existing contents are handled explicitly, never assumed away) ...'
 $remoteListing = $null
@@ -645,10 +809,12 @@ if ($Rehearse) {
                 Fail-Stage "the DEPLOY-DRYRUN trigger could not be verified in place (download-back mismatch); inspect $remoteDir."
             }
             try { Remove-Item -LiteralPath $triggerBack -Force } catch { }
+            Set-JournalState -Journal $journalObj -NewState 'TRIGGER_CREATED'
         }
         finally { try { Remove-Item -LiteralPath $triggerLocal -Force } catch { } }
     }
     finally { try { Remove-Item -LiteralPath $verifyDir -Recurse -Force -ErrorAction SilentlyContinue } catch { } }
+    Set-JournalState -Journal $journalObj -NewState 'COMPLETED'
 
     Write-Host ''
     Write-Host ("=== Rehearsal trigger '{0}' created for {1} {2} ===" -f $triggerName, $ReleaseConfig.AppName, $targetVersion) -ForegroundColor Green
@@ -687,6 +853,7 @@ foreach ($a in $artifacts) {
     $tmpRemotePaths += ($remoteDir + $tmpName)
 }
 Write-Host ("All {0} artifact(s) uploaded under unique temporary names." -f @($artifacts).Count) -ForegroundColor Green
+Set-JournalState -Journal $journalObj -NewState 'UPLOADS_DONE'
 
 # Step 2: verify remote sizes before renaming (UNKNOWN never counts as success).
 $sizes = Get-SftpLsSizes -RemotePaths $tmpRemotePaths
@@ -784,6 +951,13 @@ try {
 finally { try { Remove-Item -LiteralPath $finalVerifyDir -Recurse -Force -ErrorAction SilentlyContinue } catch { } }
 if (-not $finalsOk) { Invoke-StagingFailureRecovery -Headline 'final artifact hash verification failed (one or more finals could not be confirmed by download-back hash)' }
 Write-Host 'Final artifact verification (size + download-back hash): PASS' -ForegroundColor Green
+Set-JournalState -Journal $journalObj -NewState 'FINALS_VERIFIED'
+
+# Step 5b: commit the correlated request file (STEP 69B.1) AFTER all staging
+# artifacts are verified and BEFORE the trigger. Gated by the human-controlled
+# server-integration enablement (default DISABLED -> legacy behaviour unchanged).
+$requestFileState = Send-CorrelatedRequestFile -RequestId $operationRequestId -Operation 'validate' -Version $targetVersion -IncludeZip ([bool]$IncludeZip) -Identity $operationIdentity
+if ($requestFileState -eq 'sent') { Set-JournalState -Journal $journalObj -NewState 'REQUEST_SENT' }
 
 # Step 6: create the VALIDATE trigger ONLY after all finals are verified by hash.
 # Publication authorization hash = SHA-256 of the EXACT signed latest.json bytes (server contract).
@@ -807,8 +981,10 @@ try {
         Fail-Stage "the VALIDATE trigger could not be verified in place (download-back mismatch); artifacts are staged - inspect $remoteDir."
     }
     try { Remove-Item -LiteralPath $triggerBack -Force } catch { }
+    Set-JournalState -Journal $journalObj -NewState 'TRIGGER_CREATED'
 }
 finally { try { Remove-Item -LiteralPath $triggerLocal -Force } catch { } }
+Set-JournalState -Journal $journalObj -NewState 'COMPLETED'
 
 Write-Host ''
 Write-Host ("=== Staged {0} {1} -> {2} ; trigger '{3}' created ===" -f $ReleaseConfig.AppName, $targetVersion, $remoteDir, $triggerName) -ForegroundColor Green
