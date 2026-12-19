@@ -10,7 +10,7 @@ Windows release tooling (`tools/`).
 |---|---|
 | `ab_server_contract.py` | Shared request/result contract: schema constants, strict validation, request-ID generation, credential-content scanning, path-safety checks. Library only — no I/O, no networking. |
 | `ab_request_intake.py` | Server-side intake classification of staging request files: ACCEPT / DUPLICATE / CONFLICT / MALFORMED / STALE / UNSAFE_NAME. Content-based decisions; mtimes never trusted. |
-| `ab_result_store.py` | Authoritative result writer/reader: atomic replacement, forward-only lifecycle, PASS gating, retention by embedded timestamps, symlink/oversize rejection. |
+| `ab_result_store.py` | Authoritative result writer/reader: atomic replacement, forward-only lifecycle, PASS gating, retention by embedded timestamps, symlink/oversize rejection, inter-process store-lock serialization of every mutation (competing writers can never overwrite each other's decisions), and a configurable publication permission policy (temp files private 0600 while writing; approved mode/group applied via os.chmod BEFORE the atomic publish, umask-proof, fail-closed). |
 | `systemd/ab-disk-results-writer.service` | TEMPLATE (not installed): restricted `abresults` identity unit, hardening copied from the existing production validation units. |
 | `systemd/ab-disk-results-writer.path` | TEMPLATE (not installed): PathChanged watcher on the staging request area. |
 | `INSTALLATION-PLAN.md` | Reviewed proposal for the future human-executed deployment: identities, ownership/permission matrix, installation order, backup requirements, verification, rollback, and the flagged missing production information (M-1..M-5). |
@@ -37,11 +37,25 @@ M-1 is RESOLVED for the validation service: `abservers-validate.service` runs
 trusted public key `/opt/abservers/keys/disk-analyzer.xml` is root:root 0644;
 the trusted scripts directory `/opt/abservers/scripts/` is root:root 0755;
 staging, website and deployment backups share one 25 GB filesystem (24 GB
-available at assessment time). The assessment was read-only — production was
-NOT modified. Details, the updated permission matrix, the preservation
-requirements (the override and the public key are never replaced) and the
-remaining open items (M-2, M-4, M-5, M-3 script contents, rehearse-unit
-identity) are in `INSTALLATION-PLAN.md` §§2-3, 7-8.
+available at assessment time. The assessment was read-only — production was
+NOT modified.
+
+M-2 is RESOLVED (Step 69B.1.1): the owner's inventory confirmed the chroot root
+`/srv/sftp/abdeploy/` is root:root **0755**, while `staging/` and
+`staging/disk-analyzer/` are abdeploy:abdeploy **0750** with uploaded artifacts
+generally 0640. The restrictive staging modes are PRESERVED — no document or
+template loosens them (earlier documents that said staging was 0755 were wrong
+and have been corrected). Protected-area read access for `abdeploy` is granted
+through a dedicated read-only group **`abrelease-read`** (results directory
+abresults:abrelease-read 2750, published result files 0640) — never world bits;
+unrelated accounts have no access.
+
+Details, the updated permission matrix, the preservation requirements (the
+override and the public key are never replaced), the future
+`ab-disk-results-process.py` integration dependency (§12 of the installation
+plan — NOT implemented, deliberately not fabricated) and the remaining open
+items (M-4, M-5, M-3 script contents, rehearse-unit identity) are in
+`INSTALLATION-PLAN.md` §§2-5, 7-9, 12.
 
 ## Design constraints honoured
 

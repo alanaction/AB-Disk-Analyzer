@@ -19,10 +19,14 @@
     REHEARSAL PATH (-Rehearse):
         A SEPARATE request, used only AFTER the server validation of the normal staging
         has been independently confirmed by a human. It NEVER re-uploads the release
-        artifacts and NEVER creates or touches VALIDATE. It verifies that the three
+        artifacts and NEVER creates or touches VALIDATE. It verifies that the release
         artifacts are already staged remotely (download-back SHA-256 comparison) and
-        then creates the DEPLOY-DRYRUN trigger only. If the artifacts are not staged
-        (or do not match), it refuses.
+        ONLY THEN commits the correlated rehearsal request (its OWN requestId,
+        operation='rehearsal', bound to the exact staged artifact identity - when
+        server integration is explicitly enabled) and creates the DEPLOY-DRYRUN
+        trigger. If the artifacts are not staged (or do not match), it refuses. The
+        validation and rehearsal request identities remain separately retrievable on
+        the server; a rehearsal result can never satisfy the validation requirement.
 
     SAFETY DESIGN (all fail closed):
       * refuses to stage anything unless the local candidate is complete, SIGNED and
@@ -49,6 +53,9 @@
       * interrupted/failed transfers are cleaned up (this run's unique temporary
         uploads are removed; previously staged finals are protected by the local
         backup);
+      * a same-session named mutex refuses CONCURRENT staging runs (STEP 69B.1.1);
+        the durable journal remains the authoritative fail-closed gate across
+        sessions and reboots;
       * the VALIDATE trigger is created ONLY after all three final artifacts are
         verified in place BY HASH; this script NEVER creates a production DEPLOY
         trigger;
@@ -619,7 +626,10 @@ function Send-CorrelatedRequestFile {
         [Parameter(Mandatory = $true)][string]$Operation,
         [Parameter(Mandatory = $true)][string]$Version,
         [Parameter(Mandatory = $true)][bool]$IncludeZip,
-        [Parameter(Mandatory = $true)][hashtable]$Identity
+        [Parameter(Mandatory = $true)][hashtable]$Identity,
+        # Name of the trigger that this request gates (VALIDATE or DEPLOY-DRYRUN);
+        # failure messages must never claim the wrong trigger was affected.
+        [string]$TriggerLabel = 'VALIDATE'
     )
     $gate = Get-ServerIntegrationState -WorkspaceOverride $workspace
     if (-not $gate.Enabled) {
@@ -653,18 +663,18 @@ function Send-CorrelatedRequestFile {
         $null = Invoke-SftpBatch -Lines @('mkdir "{0}"' -f $remoteReqDir.TrimEnd('/')) -What 'mkdir requests area'
         $tmpRemote = $remoteReqDir + $reqName + '.upload-' + [Guid]::NewGuid().ToString('N')
         $code = Invoke-SftpBatch -Lines @('put "{0}" "{1}"' -f (ConvertTo-SftpLocalPath $reqLocal), $tmpRemote) -What 'correlated request upload'
-        if ($code -ne 0) { Fail-Stage "correlated request upload failed (exit $code); the VALIDATE trigger was NOT created - fix the server request area and re-run." }
+        if ($code -ne 0) { Fail-Stage "correlated $Operation request upload failed (exit $code); the $TriggerLabel trigger was NOT created - fix the server request area and re-run." }
         $code = Invoke-SftpBatch -Lines @('rename "{0}" "{1}"' -f $tmpRemote, ($remoteReqDir + $reqName)) -What 'correlated request rename'
         if ($code -ne 0) {
             Remove-RemotePaths @($tmpRemote) -Why 'correlated request rename failed'
-            Fail-Stage "correlated request rename failed (exit $code); the VALIDATE trigger was NOT created - inspect $remoteReqDir."
+            Fail-Stage "correlated $Operation request rename failed (exit $code); the $TriggerLabel trigger was NOT created - inspect $remoteReqDir."
         }
         # Verify the request landed with the exact expected bytes (download-back).
         $backLocal = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-request-back-' + [Guid]::NewGuid().ToString('N') + '.txt')
         $sha = Get-SftpDownloaded -RemotePath ($remoteReqDir + $reqName) -LocalDest $backLocal
         $expectedSha = Get-Sha256Hex $reqLocal
         if ($null -eq $sha -or $sha -ne $expectedSha) {
-            Fail-Stage "the correlated request file could not be verified in place (download-back mismatch); the VALIDATE trigger was NOT created - inspect $remoteReqDir."
+            Fail-Stage "the correlated $Operation request file could not be verified in place (download-back mismatch); the $TriggerLabel trigger was NOT created - inspect $remoteReqDir."
         }
         try { Remove-Item -LiteralPath $backLocal -Force } catch { }
         Write-Host ("Correlated request file committed: {0}{1} (requestId={2})" -f $remoteReqDir, $reqName, $RequestId) -ForegroundColor Green
@@ -689,6 +699,22 @@ $operationIdentity = @{
     manifestSha256 = (Get-Sha256Hex $manifestLocal)
     signatureSha256 = (Get-Sha256Hex $sigLocal)
     zipSha256      = $(if ($IncludeZip) { Get-Sha256Hex $zipLocal } else { $null })
+}
+# Concurrency guard (STEP 69B.1.1 section 5): a same-session named mutex prevents
+# two concurrent Stage-Release.ps1 runs from racing the journal gate within one
+# Windows session. The kernel releases a mutex when its owning process exits (even
+# after a crash), so an abandoned lock can never block later runs. The durable
+# journal remains the authoritative fail-closed gate ACROSS sessions and reboots;
+# the mutex is an additional same-session guarantee only.
+$stageMutex = $null
+try {
+    $stageMutex = New-Object System.Threading.Mutex($false, 'Local\ABDA-Stage-Release-Journal')
+    if (-not $stageMutex.WaitOne(0)) {
+        Fail-Stage 'another Stage-Release.ps1 is already running in this Windows session (staging journal mutex held); concurrent staging is refused. Wait for the running operation to finish, then retry.'
+    }
+}
+catch {
+    Fail-Stage ("could not acquire the staging journal mutex: $($_.Exception.Message)")
 }
 Assert-JournalGate
 $journalObj = New-StagingJournal -Operation $operationName -RequestId $operationRequestId -Version $targetVersion -IncludeZip ([bool]$IncludeZip) -Identity $operationIdentity
@@ -787,6 +813,18 @@ if ($Rehearse) {
         if (-not $allMatch) {
             Fail-Stage 'the release artifacts are not staged remotely (missing or hash mismatch); run the NORMAL staging path first (tools\Stage-Release.ps1 without -Rehearse), confirm the validation outcome, and only then request a rehearsal.'
         }
+
+        # Step R1 (STEP 69B.1.1 section 4): commit the CORRELATED REHEARSAL request
+        # AFTER the staged finals were verified by download-back hash and BEFORE the
+        # DEPLOY-DRYRUN trigger. Gated by the human-controlled server-integration
+        # enablement (default DISABLED -> legacy rehearsal behaviour unchanged). The
+        # rehearsal request carries its OWN requestId and operation='rehearsal', so it
+        # can never satisfy or overwrite the validation requirement, and both request
+        # files remain separately retrievable on the server. One run = one logical
+        # rehearsal operation = exactly one request file (the journal gate prevents a
+        # blind repeat of an interrupted one).
+        $requestFileState = Send-CorrelatedRequestFile -RequestId $operationRequestId -Operation 'rehearsal' -Version $targetVersion -IncludeZip ([bool]$IncludeZip) -Identity $operationIdentity -TriggerLabel 'DEPLOY-DRYRUN'
+        if ($requestFileState -eq 'sent') { Set-JournalState -Journal $journalObj -NewState 'REQUEST_SENT' }
 
         # Publication authorization hash = SHA-256 of the EXACT signed latest.json bytes.
         $triggerContent = ('{0}  {1}' -f (Get-Sha256Hex $manifestLocal), $targetVersion)

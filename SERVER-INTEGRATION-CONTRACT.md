@@ -117,6 +117,17 @@ Get-ServerRequestContractErrors and server-side by server\linux\ab_server_contra
 5. Staging content is untrusted input: traversal names, symlinks and unexpected
    types are rejected fail-closed. Nothing supplied through staging is ever imported
    or executed.
+6. **Rehearsal correlation is independent (IMPLEMENTED client-side, Step
+   69B.1.1):** every staging run — validate or rehearsal — mints its OWN 32-hex
+   requestId BEFORE any externally visible operation and commits its OWN
+   `request-<requestId>.json`; a rehearsal run never reuses, replaces or
+   overwrites the correlated request of a preceding validation run, so both
+   identities remain separately retrievable for the same candidate. The
+   `operation` field is part of the correlated identity and operations never
+   cross-authorize (§2.3 rule 3). `-IncludeZip` is preserved end-to-end through
+   Manage-Release.ps1 into both request kinds (regression tests SR19/SR20 prove
+   distinct request ids, correct includeZip/zipSha256 and one request per run;
+   MG9 proves a ZIP the candidate lacks is refused before any remote traffic).
 
 ### 2.3 PROPOSED: protected server result contract (server -> client)
 
@@ -174,15 +185,18 @@ Client-side enforcement (IMPLEMENTED):
 ### 2.4 PROPOSED: permission matrix (not installed)
 
 Full matrix, rationale and installation procedure: server\linux\INSTALLATION-PLAN.md
-(§§2-5, 8). Summary of the proposed boundaries:
+(§§2-5, 8-9, 12). Summary of the proposed boundaries (staging modes corrected to
+the actual production inventory of 2026-12-18; protected-area access uses the
+dedicated read-only group `abrelease-read`, never world bits):
 
 | Path | Owner | Mode | abdeploy (upload) | abresults (results writer) | Notes |
 |---|---|---|---|---|---|
-| /srv/sftp/abdeploy (chroot root) | root:root | 0755 | r-x traverse | r-x traverse | Must be root-owned; prevents abdeploy deleting/recreating the results tree. VERIFY, do not assume (M-2). |
-| /srv/sftp/abdeploy/staging/disk-analyzer | abdeploy:abdeploy | 0755 | rw- | --- | Existing upload area; unchanged behaviour. |
-| /srv/sftp/abdeploy/staging/disk-analyzer/requests | abdeploy:abdeploy | 0755 | rw- | r-x traverse | Correlated request files land here; results writer may traverse/read, never write. |
-| /srv/sftp/abdeploy/results/disk-analyzer | abresults:abresults | 0750 | r-x traverse only (via chroot) | rwx | Authoritative results; abdeploy cannot create/replace/modify/rename/delete. |
-| results files (result-<32hex>.json) | abresults | 0640 | r-- read | rw- (atomic replace) | No credential material ever appears in a result. |
+| /srv/sftp/abdeploy (chroot root) | root:root | 0755 | r-x traverse | r-x traverse | **CONFIRMED root:root 0755** (owner inventory 2026-12-18 — M-2 RESOLVED). Prevents abdeploy deleting/recreating the results tree. |
+| /srv/sftp/abdeploy/staging/ and /staging/disk-analyzer | abdeploy:abdeploy | **0750** | rwx | r-x traverse | EXISTING production modes 0750 (owner inventory 2026-12-18 — earlier documents saying 0755 were wrong and are corrected). Uploaded artifacts generally 0640. PRESERVED unchanged — nothing here loosens staging. |
+| /srv/sftp/abdeploy/staging/disk-analyzer/requests | abdeploy:abdeploy | **0750** | rw- | r-x traverse | Correlated request files land here; results writer may traverse/read, never write. Created with the restrictive staging convention, never world-readable. |
+| /srv/sftp/abdeploy/results/disk-analyzer | abresults:abrelease-read | **2750** | r-x traverse only (via chroot) | rwx | Authoritative results; abdeploy cannot create/replace/modify/rename/delete. Setgid so new children inherit abrelease-read; abdeploy reads ONLY via explicit abrelease-read group membership — never world bits. |
+| results files (result-<32hex>.json) | abresults:abrelease-read | **0640** | r-- read (via group) | rw- (atomic replace) | Publication policy applied by ab_result_store.py BEFORE the atomic os.replace (temp files private 0600 while writing); os.chmod sets the mode exactly so a restrictive umask cannot weaken it; permission/ownership errors fail closed. No credential material ever appears in a result. |
+| /srv/sftp/abdeploy/results/disk-analyzer/rejected | abresults:abresults | 0700 | --- | rwx | Quarantine of malformed/oversize/unsafe content; private internal records stay restricted to the writer identity. |
 
 Design constraints honoured: root-owned chroot preserved; no sudo; no public HTTP
 status endpoint; SSH host-key verification untouched; neither the uploading nor the
@@ -293,10 +307,14 @@ PROPOSED contract:
 | Trigger files VALIDATE / DEPLOY-DRYRUN (Windows side) | IMPLEMENTED (Stage-Release.ps1) |
 | DEPLOY trigger | NEVER created by Windows tooling (by design) |
 | Local validation-request record (legacy 12-char IDs) | IMPLEMENTED - informational only, never automated success |
-| Durable staging journal + blocked staging on unresolved state | IMPLEMENTED (Stage-Release.ps1, journal tests JR1-JR10) |
+| Durable staging journal + blocked staging on unresolved state | IMPLEMENTED (Stage-Release.ps1, journal tests JR1-JR15; same-session named mutex prevents concurrent staging bypassing the journal gate) |
 | Integration gate, disabled by default | IMPLEMENTED (SR1, SR2, SR15, SR17, SR18) |
-| Correlated request-file commit | IMPLEMENTED client-side; server intake is PROPOSED (schema ready in server\linux\) |
+| Correlated request-file commit | IMPLEMENTED client-side (validate AND rehearsal each mint their own request; SR19/SR20/MG9); server intake is PROPOSED (schema ready in server\linux\) |
+| Evidence-based interrupted-staging reconciliation | IMPLEMENTED (Manage-Release.ps1 `-Action reconcile`: authoritative-result correlation, bounded download-back hash verification of remote finals, UNKNOWN preserved when evidence is unavailable; JR11-JR15) |
+| Result store concurrency (serialized mutations, conflicting-identity refusal) | IMPLEMENTED in server\linux\ab_result_store.py (inter-process store lock; CC1-CC6e) |
+| Published result file permissions (abresults:abrelease-read 0640, umask-proof) | IMPLEMENTED in ab_result_store.py publication policy; the production deployment of the group/area is PROPOSED - NOT INSTALLED |
 | Protected results area + restricted writer identity (section 2.3/2.4) | PROPOSED - NOT INSTALLED (server\linux\INSTALLATION-PLAN.md) |
+| `/opt/abservers/scripts/ab-disk-results-process.py` | **FUTURE INTEGRATION DEPENDENCY - NOT IMPLEMENTED, deliberately not fabricated** (interface contract + production-script collection list: INSTALLATION-PLAN.md §12) |
 | Server request intake / result store (Python) | PROPOSED - library + tests exist (server\linux\), nothing deployed |
 | ZIP trust fields in latest.json (section 3) | PROPOSED - requires explicit approval |
 | Website metadata contract (section 4) | PROPOSED - Step 69B+ |

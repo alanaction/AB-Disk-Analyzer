@@ -1,6 +1,55 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**Protected results permissions, rehearsal correlation and recovery corrections —
+STEP 69B.1.1 (2026-12-18, COMPLETE).** An independent review of ae3c0af (STEP 69B.1)
+found seven defects; all were corrected on development only — application version stays
+1.2.1 (no increment), NO application source modified, NO production connection/account/
+permission change, nothing installed/enabled/published, integration gate stays DISABLED.
+Corrections: (1) Protected result-file permissions — ab_result_store.py gained an
+explicit publication permission policy (`configure_publication_permissions`: temp files
+are private 0600 while writing; the APPROVED mode+group are applied via chmod-exact +
+chown BEFORE the atomic os.replace, umask-proof; a configured policy on a non-POSIX
+platform fails closed) plus an inter-process store lock (_StoreLock: exclusive flock /
+Windows LockFile on .ab-store.lock 0600) serializing write_initial_result /
+transition_result / retain_results, so conflicting identities can no longer replace each
+other, ownership cannot be established twice concurrently, terminal outcomes cannot be
+silently overwritten and retention cannot race. (2) Staging permission facts corrected
+everywhere (INSTALLATION-PLAN.md §§2-3/8-9, SERVER-INTEGRATION-CONTRACT.md,
+README.md, CLAUDE.md): the owner's inventory confirms chroot root root:root 0755 —
+**M-2 RESOLVED**; staging/ and staging/disk-analyzer/ are abdeploy:abdeploy 0750 with
+artifacts 0640 — PRESERVED unchanged, never loosened; abdeploy's read access to the
+protected area is granted through the new dedicated read-only group `abrelease-read`
+(results dir abresults:abrelease-read 2750 setgid, published files 0640), never world
+bits. (3) test_posix_permissions.py rewritten — correct setpriv invocation (the old
+harness duplicated --reuid and never configured supplementary groups), the identity
+switch is verified before any negative permission test is accepted (a setpriv launch
+failure can never count as a successful permission-denied test), no permanent OS
+accounts, unavailable root-dependent tests report NOT RUN. NOT RUN on this Windows
+host — exact commands recorded in TEST-RESULTS.md. (4) Rehearsal request correlation
+completed — the rehearsal path mints its OWN correlated 32-hex requestId bound to the
+exact staged candidate identity BEFORE any externally visible operation; -IncludeZip is
+preserved end-to-end through Manage-Release.ps1 (it used to be dropped by
+Invoke-RehearsalAction); a validation result can never satisfy a rehearsal and never
+overwrites the validation correlation evidence (tests SR19/SR20/MG9). (5) Interrupted
+staging recovery is now evidence-based when the integration gate is enabled —
+reconciliation correlates the authoritative result by full nine-field identity, performs
+bounded read-only download-back SHA-256 comparisons of the finals, distinguishes
+transfer success from validation outcome, and preserves UNKNOWN without authoritative
+evidence (never infers success from filenames/sizes; manual quarantine still never
+records Verified; a same-session named mutex prevents concurrent staging bypassing the
+journal gate; tests JR11–JR15). (6) Server result-store concurrency hardened (tests
+CC1–CC6e; Python suite 52 → 68 checks). (7) /opt/abservers/scripts/
+ab-disk-results-process.py identified as a FUTURE integration dependency and documented
+with its precise interface and the production-script collection list (INSTALLATION-PLAN.
+md §12) — deliberately NOT implemented; no PASS-producing stub fabricated. Harness
+expanded 166 → 174 tests (JR11–JR15, MG9, SR19–SR20): 174/174 PASS official run. One
+harness-assertion correction during development (JR13 matched a substring that is
+legitimately emitted for empty-remote finals notes — replaced with the
+match-confirmation phrase, a precision improvement, no assertion weakened; details in
+TEST-RESULTS.md). App suite 62/0/0; build 0 warnings/0 errors; Python contract 68/68.
+No production action: nothing prepared, signed, staged, validated, deployed, tagged,
+merged or published; production remains 1.2.0; Step 69B.2 NOT started.
 **Protected server status infrastructure — STEP 69B.1 (2026-12-18, COMPLETE).**
 Request correlation, protected-results contracts and interrupted-staging recovery —
 all in tools\ + a new version-controlled server\linux\ directory; application version
@@ -555,6 +604,19 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
       on Windows (exact commands recorded in TEST-RESULTS.md); no production connection,
       integration stays DISABLED until server infrastructure is installed and
       explicitly enabled; application version stays 1.2.1
+- [x] Protected results permissions, rehearsal correlation and recovery corrections —
+      STEP 69B.1.1 (2026-12-18): seven review defects corrected — result-file
+      publication permission policy (0640 abresults:abrelease-read via umask-proof
+      chmod+chown before atomic replace) + inter-process store lock serializing all
+      store writes; staging-mode facts corrected to abdeploy 0750/0640 (PRESERVED)
+      with M-2 RESOLVED and the abrelease-read read-only group design; POSIX battery
+      rewritten (verified identity switch; NOT RUN on Windows, commands recorded);
+      independent rehearsal request correlation with end-to-end -IncludeZip
+      (SR19/SR20/MG9); evidence-based reconciliation (JR11–JR15); store concurrency
+      (CC1–CC6e); ab-disk-results-process.py documented as a future dependency
+      (INSTALLATION-PLAN.md §12, not fabricated); harness 166 → 174 tests — 174/174
+      PASS; app suite 62/0; build 0/0; Python contract 68/68; application version
+      stays 1.2.1; no production action
 - [x] Git/GitHub integration (2026-12-16, user instruction): permanent development-only
       workflow + branch-protection approval rules recorded in CLAUDE.md; project-local Stop
       hook (.claude/settings.local.json, git-ignored) runs tools\Push-ClaudeChanges.ps1,
@@ -592,6 +654,18 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
   manual single-file build crashes at startup)
 
 ## Next action
+**Protected results permissions, rehearsal correlation and recovery corrections —
+STEP 69B.1.1 (2026-12-18) is COMPLETE:** all seven independently reviewed defects
+were corrected in tools\ + server\linux\ + documentation only (publication permission
+policy + store lock in ab_result_store.py; staging-mode facts corrected to 0750/0640
+with M-2 RESOLVED; POSIX harness rewritten; independent rehearsal correlation with
+end-to-end -IncludeZip; evidence-based reconciliation; JR11–JR15/MG9/SR19–SR20 added).
+Harness 174/174 PASS; app suite 62/0/0; Python contract 68/68; POSIX battery NOT RUN
+(commands recorded). Pending version remains 1.2.1; production remains 1.2.0; nothing
+prepared, signed, staged, validated, deployed, tagged, merged or published. Next human
+action when ready: owner review of this step; then, if approved, the future
+ab-disk-results-process.py integration (INSTALLATION-PLAN.md §12) — NOT started, and
+Step 69B.2 must not begin without a new explicit authorization.
 **Protected server status infrastructure — STEP 69B.1 (2026-12-18) is COMPLETE:**
 request correlation, protected-results contracts (client side), disabled-by-default
 integration gate, durable staging journal, human reconciliation and the server\linux\

@@ -4121,6 +4121,315 @@ Invoke-Test 'JR10 the full recovery chain: blocked staging -> reconcile -> resum
     return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
 }
 
+# ---------- STEP 69B.1.1 behavioral regression tests -----------------------------------------------------------------
+# JR11-JR15: evidence-based interrupted-staging reconciliation (Manage-Release.ps1).
+# MG9: manager -IncludeZip propagation to the rehearsal child.
+# SR19-SR20: independent rehearsal request correlation and ZIP identity propagation.
+# Every test below asserts the CORRECTED behaviour; none replaces or weakens an existing test.
+
+Invoke-Test 'JR11 evidence-based reconciliation establishes Validated ONLY from authoritative correlated evidence' {
+    $ctx = New-StagingTestContext 'jr11'
+    Set-StubEnv 'normal' $ctx.Remote ''
+    Set-ServerIntegrationGateFixture $ctx.Ws $true
+    # 1. One real staging run with the gate enabled: finals + correlated request + trigger.
+    $r1 = Invoke-Tool 'Stage-Release.ps1' $ctx.Common
+    $problems = @()
+    if ($r1.Exit -ne 0) { return @{ Status = 'FAIL'; Detail = ("baseline staging failed: exit {0}" -f $r1.Exit) } }
+    # 2. Simulate the interruption: the local completion record was lost, leaving an
+    #    unresolved journal that carries the REAL correlation identity of the staged
+    #    candidate, and the protected store holds the authoritative correlated PASS.
+    $exeSha = Get-Sha256Hex (Join-Path $ctx.Ws '1.2.0\ABDiskAnalyzer-1.2.0.exe')
+    $manifestSha = Get-Sha256Hex (Join-Path $ctx.Ws '1.2.0\latest.json')
+    $sigSha = Get-Sha256Hex (Join-Path $ctx.Ws '1.2.0\latest.json.sig')
+    Write-TextNoBom -Path (Join-Path $ctx.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'REQUEST_SENT' -ExeSha256 $exeSha -ManifestSha256 $manifestSha -SignatureSha256 $sigSha)
+    New-Item -ItemType Directory -Path (Get-StubResultsDir) -Force | Out-Null
+    Write-TextNoBom -Path (Join-Path (Get-StubResultsDir) ('result-' + $script:SRTestId + '.json')) -Text (New-ServerResultDoc -State 'PASS' -ExeSha256 $exeSha -ManifestSha256 $manifestSha -SignatureSha256 $sigSha)
+    # 3. Reconcile: read-only remote traffic only; the outcome is established from
+    #    authoritative evidence, never from filenames.
+    $log = Join-Path $fixtureRoot 'jr11-sftp.log'
+    if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log -Force }
+    Set-StubEnv 'normal' $ctx.Remote $log
+    $r2 = Invoke-ManagerActionWithStub 'reconcile' $ctx.Ws $ctx.Fx @() @('RECONCILE')
+    if ($r2.Exit -ne 0) { $problems += ("reconcile exit {0}" -f $r2.Exit) }
+    if ($r2.Output -notmatch 'integration gate=enabled') { $problems += 'the evidence line does not show the enabled gate' }
+    if ($r2.Output -notmatch 'journal identity complete=yes') { $problems += 'the evidence line does not show a complete identity' }
+    if ($r2.Output -notmatch 'overall=Validated') { $problems += 'the outcome was not established as Validated' }
+    if ($r2.Output -notmatch 'server state=PASS') { $problems += 'missing the authoritative PASS note' }
+    if ($r2.Output -notmatch 'SHA-256 matches the journal identity') { $problems += 'the staged finals were not hash-verified' }
+    if ($r2.Output -notmatch 'NEVER recorded as Verified') { $problems += 'missing the never-Verified notice' }
+    if (@(Get-ChildItem -LiteralPath $ctx.Ws -Filter 'staging-operation.reconciled-*.json' -File).Count -ne 1) { $problems += 'no quarantined journal after reconciliation' }
+    if (Test-Path -LiteralPath (Join-Path $ctx.Ws 'staging-operation.json')) { $problems += 'the active journal was not moved aside' }
+    $history = Join-Path $ctx.Ws 'staging-operations.jsonl'
+    $rec = @()
+    if (Test-Path -LiteralPath $history) {
+        $rec = @([System.IO.File]::ReadAllLines($history) | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.state -eq 'RECONCILED' })
+    }
+    if ($rec.Count -ne 1) { $problems += ("expected 1 RECONCILED record; saw {0}" -f $rec.Count) }
+    elseif ([string]$rec[0].evidence -ne 'Validated') { $problems += ("RECONCILED evidence is '{0}'" -f [string]$rec[0].evidence) }
+    $relHist = Join-Path $ctx.Ws 'release-history.jsonl'
+    $rows = @()
+    if (Test-Path -LiteralPath $relHist) {
+        $rows = @([System.IO.File]::ReadAllLines($relHist) | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.operation -eq 'reconcile' })
+    }
+    if ($rows.Count -lt 1) { $problems += 'no reconcile row in the release history' }
+    if (@($rows | Where-Object { $_.result -eq 'Verified' }).Count -gt 0) { $problems += 'the release history recorded the reconciliation as Verified' }
+    # 4. Reconciliation must be read-only remotely: only listing and download-back.
+    if (Test-Path -LiteralPath $log) {
+        $bad = @([System.IO.File]::ReadAllLines($log) | Where-Object { $_ -notmatch '^(ls -l |get )' })
+        if ($bad.Count -gt 0) { $problems += ("non-read-only remote traffic during reconciliation: {0}" -f ($bad -join ' | ')) }
+    } else { $problems += 'the sftp stub log was not written' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'correlated PASS + hash-verified finals -> Validated; journal quarantined; history never Verified' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'JR12 a remote hash mismatch keeps the reconciled outcome UNKNOWN despite an authoritative PASS' {
+    $ctx = New-StagingTestContext 'jr12'
+    Set-StubEnv 'normal' $ctx.Remote ''
+    Set-ServerIntegrationGateFixture $ctx.Ws $true
+    # Synthetic journal identity + a correlated PASS result that MATCH each other, but
+    # the remotely staged finals carry DIFFERENT bytes. Hash evidence must refuse to
+    # upgrade the outcome: a PASS result alone is never enough while finals mismatch.
+    Write-TextNoBom -Path (Join-Path $ctx.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'REQUEST_SENT')
+    $staged = Get-StubStagedDir
+    New-Item -ItemType Directory -Path $staged -Force | Out-Null
+    $bad = [System.Text.Encoding]::ASCII.GetBytes('DIFFERENT REMOTE CONTENT - hash mismatch')
+    [System.IO.File]::WriteAllBytes((Join-Path $staged 'ABDiskAnalyzer-1.2.0.exe'), $bad)
+    [System.IO.File]::WriteAllBytes((Join-Path $staged 'latest.json'), $bad)
+    [System.IO.File]::WriteAllBytes((Join-Path $staged 'latest.json.sig'), $bad)
+    New-Item -ItemType Directory -Path (Get-StubResultsDir) -Force | Out-Null
+    Write-TextNoBom -Path (Join-Path (Get-StubResultsDir) ('result-' + $script:SRTestId + '.json')) -Text (New-ServerResultDoc -State 'PASS')
+    $r = Invoke-ManagerActionWithStub 'reconcile' $ctx.Ws $ctx.Fx @() @('RECONCILE')
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("reconcile exit {0}" -f $r.Exit) }
+    if ($r.Output -notmatch 'SHA-256 MISMATCH') { $problems += 'missing the hash-mismatch note' }
+    if ($r.Output -match 'overall=Validated') { $problems += 'a PASS result alone upgraded the outcome despite the mismatch' }
+    if ($r.Output -notmatch 'overall=Unknown') { $problems += 'the outcome was not recorded as Unknown' }
+    $history = Join-Path $ctx.Ws 'staging-operations.jsonl'
+    $rec = @()
+    if (Test-Path -LiteralPath $history) {
+        $rec = @([System.IO.File]::ReadAllLines($history) | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.state -eq 'RECONCILED' })
+    }
+    if ($rec.Count -ne 1) { $problems += ("expected 1 RECONCILED record; saw {0}" -f $rec.Count) }
+    elseif ([string]$rec[0].evidence -ne 'Unknown') { $problems += ("RECONCILED evidence is '{0}'" -f [string]$rec[0].evidence) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'hash mismatch forces UNKNOWN even with a correlated PASS result' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'JR13 absence of an authoritative result is never failure and never success (UNKNOWN)' {
+    $ctx = New-StagingTestContext 'jr13'
+    Set-StubEnv 'normal' $ctx.Remote ''
+    Set-ServerIntegrationGateFixture $ctx.Ws $true
+    # Synthetic journal with a complete identity; the store holds only a result for a
+    # DIFFERENT requestId, and no finals are staged remotely. Absence must stay UNKNOWN.
+    Write-TextNoBom -Path (Join-Path $ctx.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'REQUEST_SENT')
+    New-Item -ItemType Directory -Path (Get-StubResultsDir) -Force | Out-Null
+    $foreign = 'ffffffffffffffffffffffffffffffff'
+    Write-TextNoBom -Path (Join-Path (Get-StubResultsDir) ('result-' + $foreign + '.json')) -Text (New-ServerResultDoc -RequestId $foreign -State 'PASS')
+    $r = Invoke-ManagerActionWithStub 'reconcile' $ctx.Ws $ctx.Fx @() @('RECONCILE')
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("reconcile exit {0}" -f $r.Exit) }
+    if ($r.Output -notmatch 'absence is never failure and never success') { $problems += 'missing the absence notice' }
+    if ($r.Output -notmatch 'overall=Unknown') { $problems += 'the outcome was not recorded as Unknown' }
+    # The store holds a PASS result for a DIFFERENT requestId. It must never be
+    # treated as the journal's authoritative result: the match-confirmation phrase
+    # ("matches the journal identity exactly") must NOT appear. (The finals notes may
+    # legitimately read "MISSING remotely" because nothing is staged in this test -
+    # that is the empty-remote case, not a foreign-result leak.)
+    if ($r.Output -match 'matches the journal identity exactly') { $problems += 'a foreign store result was treated as the journal result' }
+    $history = Join-Path $ctx.Ws 'staging-operations.jsonl'
+    $rec = @()
+    if (Test-Path -LiteralPath $history) {
+        $rec = @([System.IO.File]::ReadAllLines($history) | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.state -eq 'RECONCILED' })
+    }
+    if ($rec.Count -ne 1) { $problems += ("expected 1 RECONCILED record; saw {0}" -f $rec.Count) }
+    elseif ([string]$rec[0].evidence -ne 'Unknown') { $problems += ("RECONCILED evidence is '{0}'" -f [string]$rec[0].evidence) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'a foreign requestId never authorizes the journal identity; absence stays UNKNOWN' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'JR14 a malformed authoritative result is never trusted (UNKNOWN)' {
+    $ctx = New-StagingTestContext 'jr14'
+    Set-StubEnv 'normal' $ctx.Remote ''
+    Set-ServerIntegrationGateFixture $ctx.Ws $true
+    Write-TextNoBom -Path (Join-Path $ctx.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'REQUEST_SENT')
+    New-Item -ItemType Directory -Path (Get-StubResultsDir) -Force | Out-Null
+    # The store child has the exact trusted NAME but untrusted CONTENT. A malformed
+    # document must never become authoritative evidence.
+    Write-TextNoBom -Path (Join-Path (Get-StubResultsDir) ('result-' + $script:SRTestId + '.json')) -Text '{ not valid json'
+    $r = Invoke-ManagerActionWithStub 'reconcile' $ctx.Ws $ctx.Fx @() @('RECONCILE')
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("reconcile exit {0}" -f $r.Exit) }
+    if ($r.Output -notmatch 'malformed/untrusted') { $problems += 'missing the malformed-result note' }
+    if ($r.Output -notmatch 'overall=Unknown') { $problems += 'the outcome was not recorded as Unknown' }
+    if ($r.Output -match 'overall=Validated') { $problems += 'a malformed result was trusted' }
+    $history = Join-Path $ctx.Ws 'staging-operations.jsonl'
+    $rec = @()
+    if (Test-Path -LiteralPath $history) {
+        $rec = @([System.IO.File]::ReadAllLines($history) | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.state -eq 'RECONCILED' })
+    }
+    if ($rec.Count -ne 1) { $problems += ("expected 1 RECONCILED record; saw {0}" -f $rec.Count) }
+    elseif ([string]$rec[0].evidence -ne 'Unknown') { $problems += ("RECONCILED evidence is '{0}'" -f [string]$rec[0].evidence) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'malformed store content is refused as evidence; outcome stays UNKNOWN' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'JR15 operations never cross-authorize: a validate result cannot rehearse a rehearsal journal' {
+    $ctx = New-StagingTestContext 'jr15'
+    Set-StubEnv 'normal' $ctx.Remote ''
+    Set-ServerIntegrationGateFixture $ctx.Ws $true
+    # The journal records a REHEARSAL operation; the store holds a correlated PASS for
+    # the VALIDATE operation of the same identity. The rehearsal must NOT be satisfied
+    # by the validation result: the outcome stays UNKNOWN.
+    Write-TextNoBom -Path (Join-Path $ctx.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'REQUEST_SENT' -Operation 'rehearsal')
+    New-Item -ItemType Directory -Path (Get-StubResultsDir) -Force | Out-Null
+    Write-TextNoBom -Path (Join-Path (Get-StubResultsDir) ('result-' + $script:SRTestId + '.json')) -Text (New-ServerResultDoc -State 'PASS' -Operation 'validate')
+    $r = Invoke-ManagerActionWithStub 'reconcile' $ctx.Ws $ctx.Fx @() @('RECONCILE')
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("reconcile exit {0}" -f $r.Exit) }
+    if ($r.Output -match 'overall=Rehearsed') { $problems += 'a validate result authorized a rehearsal journal' }
+    if ($r.Output -notmatch 'overall=Unknown') { $problems += 'the outcome was not recorded as Unknown' }
+    if ($r.Output -notmatch 'absence is never failure and never success') { $problems += 'missing the absence notice for the unmatched operation' }
+    $history = Join-Path $ctx.Ws 'staging-operations.jsonl'
+    $rec = @()
+    if (Test-Path -LiteralPath $history) {
+        $rec = @([System.IO.File]::ReadAllLines($history) | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.state -eq 'RECONCILED' })
+    }
+    if ($rec.Count -ne 1) { $problems += ("expected 1 RECONCILED record; saw {0}" -f $rec.Count) }
+    elseif ([string]$rec[0].evidence -ne 'Unknown') { $problems += ("RECONCILED evidence is '{0}'" -f [string]$rec[0].evidence) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'validate and rehearsal identities stay separate; cross-operation authorization refused' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'MG9 the manager preserves -IncludeZip for rehearsal and never forwards a ZIP the candidate lacks' {
+    $f = Get-ManagerFixtureArgs 'mg9'
+    $signing = New-DisposableSigningFixture 'mg9-keys'
+    New-SignedCandidateFixture $f.Ws '1.2.0' $signing | Out-Null
+    $log = Join-Path $fixtureRoot 'mg9-sftp.log'
+    if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log -Force }
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'mg9-remote') $log
+    $problems = @()
+    # (a) With -IncludeZip the child must demand the ZIP final before ANY transfer.
+    $ra = Invoke-ManagerActionWithStub 'request-rehearsal' $f.Ws $f.Fx @('-IncludeZip') @('DRYRUN')
+    if ($ra.Exit -eq 0) { $problems += '(a) the rehearsal proceeded with -IncludeZip despite the missing ZIP' }
+    if ($ra.Output -notmatch 'required candidate artifact missing') { $problems += '(a) missing the required-artifact refusal' }
+    if ($ra.Output -notmatch 'ABDiskAnalyzer-1\.2\.0-win-x64\.zip') { $problems += '(a) the refusal does not name the ZIP artifact' }
+    # (b) Without -IncludeZip the ZIP is NOT required: the child must get past the
+    #     required-local check and fail at candidate signature verification (disposable-key
+    #     candidate vs the committed production trust key) - proving the ZIP was not demanded.
+    $rb = Invoke-ManagerActionWithStub 'request-rehearsal' $f.Ws $f.Fx @() @('DRYRUN')
+    if ($rb.Exit -eq 0) { $problems += '(b) the rehearsal proceeded without signature verification failing' }
+    if ($rb.Output -notmatch 'candidate signature failed verification; refusing to stage') { $problems += '(b) missing the signature-verification refusal' }
+    if ($rb.Output -match 'required candidate artifact missing') { $problems += '(b) the ZIP was demanded although -IncludeZip was not given' }
+    # Neither run may touch the remote: staging preflight precedes every SFTP operation.
+    if ((Test-Path -LiteralPath $log) -and ((Get-Item -LiteralPath $log).Length -gt 0)) { $problems += 'the sftp stub was contacted' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'IncludeZip propagates manager->child; ZIP demanded only when requested; no remote traffic' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'SR19 rehearsal correlation: a rehearsal run creates its OWN correlated request, separate from validation' {
+    $ctx = New-StagingTestContext 'sr19'
+    Set-StubEnv 'normal' $ctx.Remote ''
+    Set-ServerIntegrationGateFixture $ctx.Ws $true
+    $r1 = Invoke-Tool 'Stage-Release.ps1' $ctx.Common
+    $r2 = Invoke-Tool 'Stage-Release.ps1' (@($ctx.Common) + @('-Rehearse'))
+    $problems = @()
+    if ($r1.Exit -ne 0) { $problems += ("staging run exit {0}" -f $r1.Exit) }
+    if ($r2.Exit -ne 0) { $problems += ("rehearsal run exit {0}" -f $r2.Exit) }
+    $requestsDir = Join-Path (Get-StubStagedDir) 'requests'
+    $reqFiles = @(Get-ChildItem -LiteralPath $requestsDir -Filter 'request-*.json' -File -ErrorAction SilentlyContinue)
+    if ($reqFiles.Count -ne 2) { $problems += ("expected exactly 2 correlated requests; saw {0}" -f $reqFiles.Count) }
+    $reqIds = @()
+    $parsed = @{}
+    foreach ($rf in $reqFiles) {
+        if ($rf.Name -notmatch '^request-([0-9a-f]{32})\.json$') { $problems += ("untrusted request file name: {0}" -f $rf.Name); continue }
+        $reqIds += $Matches[1]
+        try { $parsed[$Matches[1]] = [System.IO.File]::ReadAllText($rf.FullName) | ConvertFrom-Json }
+        catch { $problems += ("request {0} is not valid JSON" -f $rf.Name) }
+    }
+    if (($reqIds | Select-Object -Unique).Count -ne $reqIds.Count) { $problems += 'the two runs reused the same requestId' }
+    # Both requests must carry the exact identity of the staged candidate.
+    $exeSha = Get-Sha256Hex (Join-Path $ctx.Ws '1.2.0\ABDiskAnalyzer-1.2.0.exe')
+    $manifestSha = Get-Sha256Hex (Join-Path $ctx.Ws '1.2.0\latest.json')
+    $sigSha = Get-Sha256Hex (Join-Path $ctx.Ws '1.2.0\latest.json.sig')
+    foreach ($rid in $reqIds) {
+        $doc = $parsed[$rid]
+        if ($null -eq $doc) { continue }
+        if ([string]$doc.requestId -ne $rid) { $problems += ("request {0} carries requestId {1}" -f $rid, $doc.requestId) }
+        if ([string]$doc.version -ne '1.2.0') { $problems += ("request {0} version {1}" -f $rid, $doc.version) }
+        if ([string]$doc.exeSha256 -cne $exeSha) { $problems += ("request {0} exe hash does not match the candidate" -f $rid) }
+        if ([string]$doc.manifestSha256 -cne $manifestSha) { $problems += ("request {0} manifest hash does not match the candidate" -f $rid) }
+        if ([string]$doc.signatureSha256 -cne $sigSha) { $problems += ("request {0} signature hash does not match the candidate" -f $rid) }
+        if ($doc.includeZip) { $problems += ("request {0} must not include a ZIP" -f $rid) }
+        if ($null -ne $doc.zipSha256) { $problems += ("request {0} must not carry a zipSha256" -f $rid) }
+    }
+    $validateReq = @($parsed.Values | Where-Object { [string]$_.operation -eq 'validate' })
+    $rehearsalReq = @($parsed.Values | Where-Object { [string]$_.operation -eq 'rehearsal' })
+    if ($validateReq.Count -ne 1) { $problems += ("expected exactly 1 validate request; saw {0}" -f $validateReq.Count) }
+    if ($rehearsalReq.Count -ne 1) { $problems += ("expected exactly 1 rehearsal request; saw {0}" -f $rehearsalReq.Count) }
+    # Triggers: VALIDATE from the staging run and DEPLOY-DRYRUN from the rehearsal run;
+    # a DEPLOY trigger must NEVER exist.
+    $files = @(Get-ChildItem -LiteralPath (Get-StubStagedDir) -File | ForEach-Object { $_.Name })
+    foreach ($n in @('VALIDATE', 'DEPLOY-DRYRUN')) { if ($files -notcontains $n) { $problems += "remote staging dir is missing trigger: $n" } }
+    if ($files -contains 'DEPLOY') { $problems += 'DEPLOY trigger exists (must never happen)' }
+    # The active journal reflects the rehearsal run (its own requestId).
+    $j = $null
+    if (Test-Path -LiteralPath (Join-Path $ctx.Ws 'staging-operation.json')) {
+        $j = [System.IO.File]::ReadAllText((Join-Path $ctx.Ws 'staging-operation.json')) | ConvertFrom-Json
+    }
+    if ($null -eq $j) { $problems += 'no journal after the rehearsal run' }
+    else {
+        if ([string]$j.state -ne 'COMPLETED') { $problems += ("journal state {0}" -f $j.state) }
+        if ([string]$j.operation -ne 'rehearsal') { $problems += ("journal operation {0}" -f $j.operation) }
+        if ($reqIds -notcontains [string]$j.requestId) { $problems += 'the journal requestId does not match either correlated request' }
+    }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'validate + rehearsal requests correlated independently; distinct requestIds; identical candidate identity' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'SR20 -IncludeZip propagates end-to-end: both correlated requests carry the ZIP identity' {
+    $ctx = New-StagingTestContext 'sr20'
+    Set-StubEnv 'normal' $ctx.Remote ''
+    Set-ServerIntegrationGateFixture $ctx.Ws $true
+    $exePath = Join-Path $ctx.Ws '1.2.0\ABDiskAnalyzer-1.2.0.exe'
+    $zipPath = Join-Path $ctx.Ws '1.2.0\ABDiskAnalyzer-1.2.0-win-x64.zip'
+    New-TestZip -Path $zipPath -Entries @([pscustomobject]@{ Name = 'ABDiskAnalyzer.exe'; Bytes = [System.IO.File]::ReadAllBytes($exePath) })
+    $r1 = Invoke-Tool 'Stage-Release.ps1' (@($ctx.Common) + @('-IncludeZip'))
+    $r2 = Invoke-Tool 'Stage-Release.ps1' (@($ctx.Common) + @('-IncludeZip', '-Rehearse'))
+    $problems = @()
+    if ($r1.Exit -ne 0) { $problems += ("staging run exit {0}" -f $r1.Exit) }
+    if ($r2.Exit -ne 0) { $problems += ("rehearsal run exit {0}" -f $r2.Exit) }
+    $requestsDir = Join-Path (Get-StubStagedDir) 'requests'
+    $reqFiles = @(Get-ChildItem -LiteralPath $requestsDir -Filter 'request-*.json' -File -ErrorAction SilentlyContinue)
+    if ($reqFiles.Count -ne 2) { $problems += ("expected exactly 2 correlated requests; saw {0}" -f $reqFiles.Count) }
+    $zipSha = Get-Sha256Hex $zipPath
+    $reqIds = @()
+    $parsed = @{}
+    foreach ($rf in $reqFiles) {
+        if ($rf.Name -notmatch '^request-([0-9a-f]{32})\.json$') { $problems += ("untrusted request file name: {0}" -f $rf.Name); continue }
+        $reqIds += $Matches[1]
+        try { $parsed[$Matches[1]] = [System.IO.File]::ReadAllText($rf.FullName) | ConvertFrom-Json }
+        catch { $problems += ("request {0} is not valid JSON" -f $rf.Name) }
+    }
+    if (($reqIds | Select-Object -Unique).Count -ne $reqIds.Count) { $problems += 'the two runs reused the same requestId' }
+    foreach ($rid in $reqIds) {
+        $doc = $parsed[$rid]
+        if ($null -eq $doc) { continue }
+        if (-not $doc.includeZip) { $problems += ("request {0} must carry includeZip=true" -f $rid) }
+        if ([string]$doc.zipSha256 -cne $zipSha) { $problems += ("request {0} zipSha256 does not match the staged ZIP" -f $rid) }
+    }
+    $validateReq = @($parsed.Values | Where-Object { [string]$_.operation -eq 'validate' })
+    $rehearsalReq = @($parsed.Values | Where-Object { [string]$_.operation -eq 'rehearsal' })
+    if ($validateReq.Count -ne 1) { $problems += ("expected exactly 1 validate request; saw {0}" -f $validateReq.Count) }
+    if ($rehearsalReq.Count -ne 1) { $problems += ("expected exactly 1 rehearsal request; saw {0}" -f $rehearsalReq.Count) }
+    # Remote finals include the ZIP; triggers VALIDATE + DEPLOY-DRYRUN; no DEPLOY.
+    $files = @(Get-ChildItem -LiteralPath (Get-StubStagedDir) -File | ForEach-Object { $_.Name })
+    if ($files -notcontains 'ABDiskAnalyzer-1.2.0-win-x64.zip') { $problems += 'the ZIP was not staged remotely' }
+    foreach ($n in @('VALIDATE', 'DEPLOY-DRYRUN')) { if ($files -notcontains $n) { $problems += "remote staging dir is missing trigger: $n" } }
+    if ($files -contains 'DEPLOY') { $problems += 'DEPLOY trigger exists (must never happen)' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'both correlated requests carry the ZIP identity; IncludeZip survives manager and rehearsal paths' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
 # ---------- summary ------------------------------------------------------------------------------------------------
 
 Write-Host ''

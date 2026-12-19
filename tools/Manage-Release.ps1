@@ -607,6 +607,10 @@ function Invoke-RehearsalAction {
     Read-Required 'Type DRYRUN to request a deployment rehearsal: ' 'DRYRUN'
     $target = Get-TargetVersion
     $stageArgs = @('-Version', $target, '-ProjectRoot', $script:RepoRoot, '-Workspace', $script:Workspace, '-PendingStatePath', $script:PendingStatePath, '-Rehearse')
+    # STEP 69B.1.1 section 4: preserve the IncludeZip preference through the manager.
+    # The rehearsal identity must carry the SAME artifact set that was staged, so the
+    # ZIP must be part of the rehearsal request exactly when it was part of staging.
+    if ($IncludeZip) { $stageArgs += '-IncludeZip' }
     if ($SftpPath) { $stageArgs += @('-SftpPath', $script:SftpPath) }
     $code = Invoke-ChildTool 'Stage-Release.ps1' $stageArgs
     Write-History 'rehearsal-request' $(if ($code -eq 0) { 'Pending' } else { 'Failed' }) ("version {0} exit {1}" -f $target, $code)
@@ -1120,21 +1124,227 @@ function Invoke-ServerOperationStatus([string]$Operation) {
     return $(if ($failCount -gt 0) { 1 } else { 0 })
 }
 
+function Get-ReconcileEvidence {
+    <#
+        STEP 69B.1.1 section 5: evidence-based reconciliation of an interrupted
+        staging operation. Gathers AUTHORITATIVE evidence about the external
+        outcome - but ONLY when the server integration gate is explicitly ENABLED
+        and the journal carries a complete correlation identity:
+          1. the protected result store is retrieved read-only; a result matching
+             the journal's requestId + operation AND the journal's exact requested
+             identity is authoritative evidence of the server-side outcome;
+          2. the remotely staged finals named by the identity are download-back
+             hashed (bounded) and compared against the identity's SHA-256 values;
+          3. trigger presence is OBSERVED only - a trigger file proves the local
+             transfer completed, never that the server processed the request.
+        With the gate DISABLED (the default) or an incomplete identity, no
+        authoritative evidence can exist: the outcome stays UNKNOWN and nothing is
+        connected remotely. This function performs read-only retrieval only and
+        never mutates anything - remotely or locally. Filenames and sizes alone
+        NEVER establish success.
+    #>
+    param(
+        $Journal,
+        [object[]]$StagedChildren,          # parsed remote staging child names; $null = unknown
+        [long]$MaxArtifactBytes = 268435456  # 256 MiB per-file download-back bound
+    )
+    $ev = [ordered]@{
+        GateEnabled      = $false
+        IdentityComplete = $false
+        ResultState      = ''
+        ResultNote       = ''
+        FinalsNote       = ''
+        FinalsVerified   = $false
+        TriggerNote      = ''
+        TriggerObserved  = $false
+        Overall          = 'Unknown'
+        OverallNote      = ''
+    }
+    $gate = Get-ServerIntegrationState -WorkspaceOverride $script:Workspace
+    if (-not $gate.Enabled) {
+        $ev.OverallNote = 'server integration is DISABLED (the default): no authoritative evidence can exist; the external outcome stays UNKNOWN and must be established out-of-band'
+        return $ev
+    }
+    $ev.GateEnabled = $true
+    $identity = Get-JournalCorrelationIdentity $Journal
+    if ($null -eq $identity) {
+        $ev.OverallNote = 'the journal cannot supply a complete correlation identity; the external outcome stays UNKNOWN'
+        return $ev
+    }
+    $ev.IdentityComplete = $true
+    $op = [string]$identity.operation
+    $rid = [string]$identity.requestId
+    $ver = [string]$identity.version
+
+    # (1) protected result store: the ONLY authoritative source of a server outcome.
+    $resultNotes = @()
+    $authoritative = @()
+    $snap = Get-ProtectedResultSnapshot -RemoteDir $ReleaseConfig.RemoteResultsDir
+    if (-not $snap.Available) {
+        $resultNotes += ('authoritative result store unavailable: ' + $snap.ListNote)
+    }
+    else {
+        if (@($snap.Unexpected).Count -gt 0) {
+            $resultNotes += ('{0} unexpected child name(s) in the result store (ignored, never processed)' -f @($snap.Unexpected).Count)
+        }
+        foreach ($r in @($snap.Results)) {
+            if ($r.Obj -eq $null -or @($r.ShapeErrors).Count -gt 0) {
+                $resultNotes += ('result {0} is malformed/untrusted (shape errors: {1})' -f $r.Name, (@($r.ShapeErrors) -join '; '))
+                continue
+            }
+            $ridProp = Get-ServerContractPropertyValue -Obj $r.Obj -Name 'requestId'
+            $opProp = Get-ServerContractPropertyValue -Obj $r.Obj -Name 'operation'
+            if ($null -eq $ridProp -or [string]$ridProp.Value -cne $rid) { continue }
+            if ($null -eq $opProp -or [string]$opProp.Value -cne $op) { continue }
+            $corr = @(Get-ServerResultCorrelationFailures -ResultObj $r.Obj -RequestedIdentity $identity)
+            if ($corr.Count -eq 0) { $authoritative += $r }
+            else { $resultNotes += ('result {0} carries requestId {1} but does NOT match the journal identity: {2}' -f $r.Name, $rid, ($corr -join '; ')) }
+        }
+        if ($authoritative.Count -eq 1) {
+            $stProp = Get-ServerContractPropertyValue -Obj $authoritative[0].Obj -Name 'result'
+            $ev.ResultState = $(if ($null -ne $stProp) { [string]$stProp.Value } else { 'UNKNOWN' })
+            $resultNotes += ('authoritative result {0} matches the journal identity exactly; server state={1}' -f $authoritative[0].Name, $ev.ResultState)
+        }
+        elseif ($authoritative.Count -gt 1) {
+            $ev.ResultState = ''
+            $resultNotes += ('{0} authoritative results carry the SAME requestId and operation - ambiguous; the outcome stays UNKNOWN' -f $authoritative.Count)
+        }
+        else {
+            $resultNotes += ('no authoritative result for requestId={0} exists in the store (absence is never failure and never success)' -f $rid)
+        }
+    }
+    $ev.ResultNote = ($resultNotes -join ' | ')
+
+    # (2) staged finals: bounded download-back hash comparison against the identity.
+    if ($null -eq $StagedChildren) {
+        $ev.FinalsNote = 'the remote staging listing could not be established; the staged finals cannot be hash-verified'
+    }
+    else {
+        $exeName = '{0}-{1}.exe' -f $ReleaseConfig.ExecutableBaseName, $ver
+        $zipName = '{0}-{1}-win-x64.zip' -f $ReleaseConfig.ExecutableBaseName, $ver
+        $expected = [ordered]@{ }
+        $expected[$exeName] = [string]$identity.exeSha256
+        $expected['latest.json'] = [string]$identity.manifestSha256
+        $expected['latest.json.sig'] = [string]$identity.signatureSha256
+        if ([string]$identity.includeZip -eq 'true') { $expected[$zipName] = [string]$identity.zipSha256 }
+        $notes = @()
+        $allVerified = $true
+        foreach ($name in @($expected.Keys)) {
+            $expSha = [string]$expected[$name]
+            if (@($StagedChildren) -notcontains $name) {
+                $notes += ('{0}: MISSING remotely' -f $name)
+                $allVerified = $false
+                continue
+            }
+            $local = Join-Path ([System.IO.Path]::GetTempPath()) ('abda-recon-' + [Guid]::NewGuid().ToString('N'))
+            try {
+                $res = Invoke-ManagedSftpBatch -Lines @('get "{0}{1}" "{2}"' -f $ReleaseConfig.RemoteStagingDir, $name, (ConvertTo-ManagedSftpLocalPath $local)) -What ('reconcile download-back ' + $name)
+                if ($res.Exit -ne 0 -or -not (Test-Path -LiteralPath $local -PathType Leaf)) {
+                    $notes += ('{0}: download-back failed (exit {1})' -f $name, $res.Exit)
+                    $allVerified = $false
+                    continue
+                }
+                $size = (Get-Item -LiteralPath $local).Length
+                if ($size -gt $MaxArtifactBytes) {
+                    $notes += ('{0}: exceeds the {1}-byte download-back bound; not hashed' -f $name, $MaxArtifactBytes)
+                    $allVerified = $false
+                    continue
+                }
+                $sha = Get-Sha256Hex $local
+                if ($sha -ceq $expSha) { $notes += ('{0}: SHA-256 matches the journal identity' -f $name) }
+                else { $notes += ('{0}: SHA-256 MISMATCH (remote {1} != identity {2})' -f $name, $sha, $expSha); $allVerified = $false }
+            }
+            finally { try { Remove-Item -LiteralPath $local -Force -ErrorAction SilentlyContinue } catch { } }
+        }
+        $ev.FinalsVerified = [bool]$allVerified
+        $ev.FinalsNote = ($notes -join ' | ')
+    }
+
+    # (3) trigger presence: OBSERVATION ONLY - never establishes submission or processing.
+    $triggerName = if ($op -eq 'validate') { $ReleaseConfig.ValidateTriggerFile } else { $ReleaseConfig.RehearseTriggerFile }
+    if ($null -eq $StagedChildren) {
+        $ev.TriggerNote = 'unknown (the remote staging listing could not be established)'
+    }
+    elseif (@($StagedChildren) -contains $triggerName) {
+        $ev.TriggerObserved = $true
+        $ev.TriggerNote = ('{0} trigger observed remotely - proves the local transfer completed, NEVER that the server processed the request' -f $triggerName)
+    }
+    else {
+        $ev.TriggerNote = ('no {0} trigger observed remotely' -f $triggerName)
+    }
+    if ($null -ne $StagedChildren) {
+        $temps = @($StagedChildren | Where-Object { $_ -like '*.upload-*' })
+        if ($temps.Count -gt 0) { $ev.TriggerNote += ('; {0} incomplete upload temp(s) observed (leftovers are never removed by reconciliation)' -f $temps.Count) }
+    }
+
+    # Overall determination: authoritative evidence ONLY.
+    if ($ev.ResultState -ceq 'PASS' -and $ev.FinalsVerified) {
+        $ev.Overall = $(if ($op -eq 'validate') { 'Validated' } else { 'Rehearsed' })
+        $ev.OverallNote = 'authoritative correlated PASS result + all applicable staged finals hash-verified'
+    }
+    elseif ($ev.ResultState -ceq 'FAIL') {
+        $ev.Overall = 'Failed'
+        $ev.OverallNote = 'authoritative correlated FAIL result for the journal identity'
+    }
+    else {
+        $ev.Overall = 'Unknown'
+        $parts = @()
+        if ($ev.ResultNote) { $parts += $ev.ResultNote }
+        if ($ev.FinalsNote) { $parts += $ev.FinalsNote }
+        $ev.OverallNote = $(if ($parts.Count -gt 0) { ($parts -join ' | ') } else { 'no authoritative evidence available' })
+    }
+    return $ev
+}
+
+function Show-ReconcileEvidence([object]$Ev) {
+    Write-Info ("Reconciliation evidence: integration gate={0}; journal identity complete={1}; overall={2}" -f $(if ($Ev.GateEnabled) { 'enabled' } else { 'disabled' }), $(if ($Ev.IdentityComplete) { 'yes' } else { 'no' }), $Ev.Overall)
+    if ($Ev.ResultNote) { Write-Info ('  result store: ' + $Ev.ResultNote) }
+    if ($Ev.FinalsNote) { Write-Info ('  staged finals: ' + $Ev.FinalsNote) }
+    if ($Ev.TriggerNote) { Write-Info ('  trigger: ' + $Ev.TriggerNote) }
+    if ($Ev.OverallNote) { Write-Info ('  overall: ' + $Ev.OverallNote) }
+    if ($Ev.Overall -ne 'Unknown') {
+        Write-Warn ("Authoritative evidence establishes the external outcome as {0}; the quarantine history record reflects that and is NEVER recorded as Verified." -f $Ev.Overall)
+    }
+}
+
 function Invoke-ReconcileInterruptedStaging {
     <#
         Human reconciliation of an UNRESOLVED staging journal (workstation crash
         after a successful SFTP transfer, or an interrupted operation). Performs a
         READ-ONLY remote inspection of the staging directory, shows the local
-        journal facts, and ONLY after explicit operator confirmation QUARANTINES
-        the journal (active file moved aside; malformed -> .corrupt) so the next
-        staging run can proceed. It NEVER uploads, triggers, removes or restores
-        anything remotely, and never infers publication from staging contents.
+        journal facts, and gathers EVIDENCE-BASED authoritative context when the
+        server integration gate is enabled (protected result store + bounded
+        download-back hash comparison). ONLY after explicit operator confirmation
+        it QUARANTINES the journal (active file moved aside; malformed -> .corrupt)
+        so the next staging run can proceed. It NEVER uploads, triggers, removes
+        or restores anything remotely, and never infers publication from staging
+        contents. A quarantined journal is NEVER recorded as 'Verified': the
+        external outcome is recorded as Unknown unless authoritative correlated
+        evidence establishes it (Validated/Rehearsed) or refutes it (Failed).
     #>
-    Write-Heading 'Reconcile interrupted staging operation (read-only inspection + explicit human confirmation)'
+    Write-Heading 'Reconcile interrupted staging operation (read-only inspection + evidence + explicit human confirmation)'
+    # Concurrency guard (STEP 69B.1.1 section 5): refuse to move the journal while
+    # a Stage-Release.ps1 run holds the staging journal mutex in this Windows
+    # session. Best effort only: the durable journal remains the authoritative gate.
+    $reconMutex = $null
+    try {
+        $reconMutex = [System.Threading.Mutex]::OpenExisting('Local\ABDA-Stage-Release-Journal')
+        try {
+            if (-not $reconMutex.WaitOne(0)) {
+                Write-Bad 'A Stage-Release.ps1 staging operation is IN PROGRESS (the staging journal mutex is held); reconciliation is refused.'
+                Write-History 'reconcile' 'Failed' 'refused: a concurrent staging operation is in progress'
+                return 1
+            }
+            $null = $reconMutex.ReleaseMutex()
+        }
+        finally { $reconMutex.Dispose() }
+    }
+    catch { <# OpenExisting failed: no staging run holds the mutex in this session. #> }
+
     $journal = Read-ManageJournal
     if ($null -eq $journal) {
         Write-Ok 'No staging journal is present - nothing to reconcile.'
-        Write-History 'reconcile' 'Verified' 'no journal; nothing to reconcile'
+        Write-History 'reconcile' 'None' 'no journal; nothing to reconcile'
         return 0
     }
     if ($journal.Malformed) {
@@ -1144,8 +1354,16 @@ function Invoke-ReconcileInterruptedStaging {
         Write-Info ("Journal: state={0} requestId={1} operation={2} version={3} updatedUtc={4}" -f $journal.state, $journal.requestId, $journal.operation, $journal.version, $journal.updatedUtc)
         Write-Info 'The journal records LOCAL FACTS only - it never claims external success.'
         if ([string]$journal.state -eq 'COMPLETED') {
+            # A COMPLETED journal proves the LOCAL transfer finished; it NEVER proves
+            # the external outcome (the guided-workflow completion record may not have
+            # been saved - STEP 69B.1.1 section 5). With the gate enabled, evidence is
+            # gathered read-only; the journal itself is left byte-identical.
+            $ev = Get-ReconcileEvidence -Journal $journal -StagedChildren $null
+            Show-ReconcileEvidence $ev
+            $histResult = [string]$ev.Overall
+            if ($histResult -eq 'Unknown') { $histResult = 'Pending' }
+            Write-History 'reconcile' $histResult ("journal COMPLETED (local transfer record only); evidence-based outcome: {0}" -f [string]$ev.Overall)
             Write-Ok 'Journal state is COMPLETED (the previous staging operation finished locally). Nothing to reconcile.'
-            Write-History 'reconcile' 'Verified' 'journal COMPLETED; nothing to reconcile'
             return 0
         }
     }
@@ -1155,6 +1373,7 @@ function Invoke-ReconcileInterruptedStaging {
     # nothing about validation/publication and is never treated as success.
     Write-Info ("Inspecting the remote staging directory {0} (read-only) ..." -f $ReleaseConfig.RemoteStagingDir)
     $remoteNote = ''
+    $stagedChildren = $null
     try {
         $res = Invoke-ManagedSftpBatch -Lines @('ls -l "{0}"' -f $ReleaseConfig.RemoteStagingDir.TrimEnd('/')) -What 'reconcile: staging listing'
         if ($res.Exit -ne 0) {
@@ -1164,13 +1383,21 @@ function Invoke-ReconcileInterruptedStaging {
             $children = Convert-RemoteListingToChildNames -Lines $res.Output -ExpectedDir $ReleaseConfig.RemoteStagingDir
             if ($null -eq $children) { $remoteNote = 'listing output could not be established; remote state is UNKNOWN' }
             else {
-                $remoteNote = ("{0} child name(s): {1}" -f @($children).Count, (@($children) -join ', '))
+                $stagedChildren = @($children)
+                $remoteNote = ("{0} child name(s): {1}" -f $stagedChildren.Count, ($stagedChildren -join ', '))
                 Write-Warn 'Remote staging contents are INFORMATION ONLY - they never establish validation or publication success.'
             }
         }
     }
     catch { $remoteNote = ('remote inspection could not be attempted: ' + $_.Exception.Message) }
     Write-Info ("Remote staging observation: " + $remoteNote)
+
+    # Evidence-based reconciliation (STEP 69B.1.1 section 5). Only AUTHORITATIVE
+    # evidence (a correlated protected result, plus bounded download-back hash
+    # verification of the staged finals) can upgrade the outcome beyond UNKNOWN;
+    # filenames and sizes alone NEVER establish success.
+    $ev = Get-ReconcileEvidence -Journal $journal -StagedChildren $stagedChildren
+    Show-ReconcileEvidence $ev
     Write-Warn 'Reconciliation NEVER repeats an upload or trigger automatically, and never infers that a server operation succeeded.'
     Write-Warn 'After reconciliation, verify the external outcome independently (server validation pipeline, production HTTPS verification) before publishing.'
 
@@ -1194,19 +1421,24 @@ function Invoke-ReconcileInterruptedStaging {
         $dir = Split-Path -Parent $script:JournalHistory
         if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
         $record = [ordered]@{
-            state     = 'RECONCILED'
-            requestId = [string]$journal.requestId
-            operation = [string]$journal.operation
-            version   = [string]$journal.version
-            utc       = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-            note      = 'journal quarantined by explicit operator reconciliation; external outcome must be established independently'
+            state        = 'RECONCILED'
+            requestId    = [string]$journal.requestId
+            operation    = [string]$journal.operation
+            version      = [string]$journal.version
+            evidence     = [string]$ev.Overall
+            evidenceNote = [string]$ev.OverallNote
+            utc          = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            note         = 'journal quarantined by explicit operator reconciliation; external outcome must be established independently'
         }
         $line = ($record | ConvertTo-Json -Depth 5 -Compress)
         [System.IO.File]::AppendAllText($script:JournalHistory, $line + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false)))
     }
     catch { Write-Warn ('WARNING: could not append the reconciliation record to the operation history: ' + $_.Exception.Message) }
-    Write-History 'reconcile' 'Verified' ("journal quarantined as {0}; remote observation: {1}" -f (Split-Path -Leaf $quarantine), $remoteNote)
-    Write-Ok 'Reconciliation complete. No remote operation was performed; the next staging run will record a fresh INTENT journal.'
+    # STEP 69B.1.1 section 5: the quarantine history result is the EVIDENCE-BASED
+    # outcome (Unknown unless authoritative correlated evidence establishes it),
+    # and is NEVER 'Verified' - a quarantined journal is not proof of success.
+    Write-History 'reconcile' ([string]$ev.Overall) ("journal quarantined as {0}; remote observation: {1}" -f (Split-Path -Leaf $quarantine), $remoteNote)
+    Write-Ok 'Reconciliation complete. No remote write operation was performed; the next staging run will record a fresh INTENT journal.'
     return 0
 }
 

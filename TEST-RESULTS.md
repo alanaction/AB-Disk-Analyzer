@@ -1,6 +1,63 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
-## Protected server status infrastructure (STEP 69B.1) — 2026-12-18 (CURRENT)
+## Protected results permissions, rehearsal correlation and recovery corrections (STEP 69B.1.1) — 2026-12-18 (CURRENT)
+
+Release-automation tooling + server\linux\ library/tests + documentation only: application
+version remains 1.2.1 (no increment), NO application source file was modified, work on
+development only. No production connection, upload, trigger, signing or publication
+occurred; no production account or permission change was made; nothing installed or
+enabled; server-integration gate stays DISABLED (its default).
+
+- **Claude-executed release-automation self-test (2026-12-18, official re-run after the
+  JR13 harness-assertion correction):**
+  `powershell -NoProfile -ExecutionPolicy Bypass -File tools\Test-ReleaseAutomation.ps1` →
+  **174 tests | PASS 174 | FAIL 0 | UNKNOWN 0 | SKIPPED 0** (disposable fixture repos
+  under an isolated temp directory). Suite expanded 166 → 174 with JR11–JR15 (evidence-
+  based reconciliation: authoritative-result correlation, remote hash verification,
+  absence/mismatch/cross-operation all stay UNKNOWN), MG9 (IncludeZip propagation +
+  missing-ZIP refusal before remote traffic), SR19–SR20 (independent rehearsal request
+  correlation; end-to-end ZIP identity propagation). All 166 pre-existing tests retained.
+  One test-correctness correction was made during development (not a weakening): the
+  first full run scored 173/174 because JR13's original assertion matched the substring
+  "MISSING remotely" anywhere in the output — but that phrase is legitimately emitted as
+  a finals note when nothing is staged, so it fired on the empty-remote case rather than
+  on a foreign-result leak. The assertion was replaced with the phrase emitted ONLY on a
+  confirmed authoritative identity match ("matches the journal identity exactly"); the
+  intended property (a foreign requestId never authorizes) is now tested more precisely
+  and all other JR13 assertions were retained. Re-run: 174/174.
+- **Claude-executed application suite (2026-12-18):**
+  `dotnet run --project tests/ABDiskAnalyzer.Tests -c Release` →
+  **Passed: 62 — Failed: 0 — Skipped: 0** in the NTFS-deny-ACE-enforcing PowerShell
+  tool context (the known Bash-tool-sandbox environment artifact on T08 is unchanged;
+  see the STEP 69B.1 section below). No application source was modified by this task.
+- **Build (2026-12-18):** `dotnet build ABDiskAnalyzer.slnx -c Release` —
+  **0 warnings, 0 errors.**
+- **Claude-executed server contract tests (2026-12-18, Windows, Python 3.13.14):**
+  `py -I server/linux/tests/test_contract.py` → **68 checks passed — 0 failures**
+  (expanded from 52: publication permission policy, store-lock serialization and the
+  concurrency lifecycle checks CC1–CC6e).
+- **POSIX permission battery (server/linux/tests/test_posix_permissions.py) — NOT RUN
+  on this host (no WSL/Linux available).** The harness was rewritten (correct setpriv
+  invocation — the previous version duplicated `--reuid` and never configured
+  supplementary groups; it now verifies the identity switch succeeded before accepting a
+  negative permission test, so a setpriv launch failure can never count as a successful
+  permission-denied test; no permanent OS accounts are created; unavailable root-
+  dependent tests report NOT RUN). Exact commands for the future Linux run:
+  `python3 -I server/linux/tests/test_posix_permissions.py` as root inside an isolated
+  Linux environment (it self-skips with exit code 2 / NOT RUN otherwise). Recorded as
+  NOT RUN, never as a pass.
+- **Scope confirmation:** no production signing material touched, no production SFTP/
+  HTTPS connection, no production account/permission change, no live trigger created,
+  nothing installed, enabled or published; the protected-results architecture
+  (abresults:abrelease-read 2750 directory, 0640 published files via the umask-proof
+  publication policy in ab_result_store.py) remains PROPOSED — deployment is a future
+  human action. M-2 is RESOLVED from the owner's production inventory (staging modes
+  0750/0640 documented as PRESERVED, never loosened).
+  `/opt/abservers/scripts/ab-disk-results-process.py` is documented as a FUTURE
+  integration dependency (INSTALLATION-PLAN.md §12) — deliberately NOT implemented and
+  no PASS-producing stub was fabricated.
+
+## Protected server status infrastructure (STEP 69B.1) — 2026-12-18
 
 Release tooling + new version-controlled server\linux\ components only: application
 version remains 1.2.1 (no increment), NO application source file was modified, work on

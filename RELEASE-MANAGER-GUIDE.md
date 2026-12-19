@@ -35,7 +35,7 @@ tools\ReleaseConfiguration.ps1.
 | 01 | status | Release status report (Get-ReleaseStatus.ps1 rows, verbatim) |
 | 02 | readiness | Release readiness dashboard (consolidated PASS/FAIL/WARNING/PENDING/NOT RUN/UNKNOWN/NOT APPLICABLE rows) |
 | 03 | app-tests | Run the application test suite (dotnet test harness) |
-| 04 | automation-tests | Run the release-automation self-test harness (166 tests) |
+| 04 | automation-tests | Run the release-automation self-test harness (174 tests) |
 | 05 | prepare | Prepare release candidate (Prepare-Release.ps1: preflight, test gate, mandatory win-x64 profile) |
 | 06 | verify | Verify prepared candidate (Get-ReleaseStatus.ps1 + manifest signature verification) |
 | 07 | sign | Production signing - HUMAN-OPERATOR ONLY (Sign-PreparedRelease.ps1; interactive masked password; refuses non-interactive sessions) |
@@ -50,7 +50,7 @@ tools\ReleaseConfiguration.ps1.
 | 16 | open-dir | Open the candidate/workspace folder in Explorer |
 | 17 | validation-status | Server validation status via the PROTECTED results area (read-only retrieval; identity correlation; bounded polling). Disabled by default: with the integration gate off, NO remote connection is made and legacy behaviour is preserved |
 | 18 | rehearsal-status | Same read-only retrieval for the DEPLOY-DRYRUN operation. Operations never cross-authorize: a rehearsal result can never satisfy a validation query and vice versa |
-| 19 | reconcile | Reconcile an interrupted staging operation (HUMAN). Read-only remote inspection first (observations are INFORMATION ONLY), then a typed RECONCILE confirmation quarantines the unresolved journal (moved aside, never deleted) and records a RECONCILED history line. A missing server result alone never proves a request was never received |
+| 19 | reconcile | Reconcile an interrupted staging operation (HUMAN). Read-only remote inspection first; with the integration gate ENABLED the evidence is evidence-based: the exact protected result for the operation is retrieved and its complete request+artifact identity validated, remote staged finals are checked with bounded download-back SHA-256 comparisons, and the reconciled outcome is Validated/Rehearsed/Failed ONLY from authoritative correlated evidence — otherwise UNKNOWN (never inferred from filenames/sizes). With the gate DISABLED, observations remain INFORMATION ONLY. A typed RECONCILE confirmation quarantines the unresolved journal (moved aside, never deleted) and records a RECONCILED history line (result never "Verified" from a manual quarantine). A missing server result alone never proves a request was never received |
 | 20 | operations | Show outstanding operations (read-only): gate state, journal state, quarantined journals, legacy request records, protected-results availability |
 | 21 | enable-server-integration | Enable/disable the server integration gate (HUMAN; typed ENABLE/DISABLE). Disabled is the DEFAULT and fail-closed: an absent, malformed or non-explicit gate file means disabled. Enable only AFTER the server infrastructure in server\linux\INSTALLATION-PLAN.md is installed and reviewed |
 | 00 | (exit) | Exit |

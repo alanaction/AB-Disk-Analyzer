@@ -687,9 +687,18 @@ function Resolve-RemoteListingName {
 
         Returns:
           'echo'                          - a recognized command echo (ignored by callers)
-          [pscustomobject]@{Name; Size}    - a trusted regular-file entry; Name is the
-                                             EXACT immediate-child filename, normalized
-                                             against $ExpectedDir
+          [pscustomobject]@{Name; Size; IsDirectory}
+                                         - a trusted entry; Name is the EXACT immediate-child
+                                             filename, normalized against $ExpectedDir.
+                                             IsDirectory=$true for 'd'-type subdirectory
+                                             entries (STEP 69B.1.1: once the correlated
+                                             request area /staging/disk-analyzer/requests/
+                                             exists, a real OpenSSH `ls -l` of the staging
+                                             directory legitimately contains a directory
+                                             line; rejecting it would fail closed on every
+                                             later run). File-type semantics for callers are
+                                             unchanged: Convert-RemoteListingToChildNames
+                                             returns FILES only.
           $null                             - untrusted line (malformed, ambiguous,
                                              unsupported file type, unexpected path or
                                              traversal). Callers MUST fail closed on $null.
@@ -706,7 +715,12 @@ function Resolve-RemoteListingName {
     # OpenSSH ls -l layout: perms links owner group size month day time-or-year name...
     $tokens = @($Line -split '\s+' | Where-Object { $_ -ne '' })
     if ($tokens.Count -lt 9) { return $null }
-    if ($tokens[0] -notmatch '^-') { return $null }                 # regular files only
+    # Only regular files ('-') and subdirectory entries ('d') are accepted as trusted
+    # lines. Directory lines legitimately appear once a subdirectory exists under the
+    # listed directory (STEP 69B.1.1: the correlated request area is a subdirectory of
+    # the staging directory). Any other type char (l/c/b/s/p) fails closed.
+    if ($tokens[0] -notmatch '^[-d]') { return $null }
+    $isDirectory = ($tokens[0].StartsWith('d'))
     if ($tokens[4] -notmatch '^\d+$') { return $null }               # size must be numeric
     if ($tokens[5] -notmatch '^[A-Za-z]{3}$') { return $null }        # month abbreviation
     if ($tokens[6] -notmatch '^\d{1,2}$') { return $null }             # day of month
@@ -729,7 +743,7 @@ function Resolve-RemoteListingName {
     }
     if (($child -eq '') -or ($child -eq '.') -or ($child -eq '..')) { return $null }
     if (($child.IndexOf('/') -ge 0) -or ($child.IndexOf('\') -ge 0)) { return $null }
-    return [pscustomobject]@{ Name = $child; Size = [long]$tokens[4] }
+    return [pscustomobject]@{ Name = $child; Size = [long]$tokens[4]; IsDirectory = $isDirectory }
 }
 
 function Convert-RemoteListingToChildNames {
@@ -752,6 +766,7 @@ function Convert-RemoteListingToChildNames {
         $r = Resolve-RemoteListingName -Line $text -ExpectedDir $ExpectedDir
         if ($null -eq $r) { return $null }        # untrusted line: fail closed
         if ($r -is [string]) { continue }         # recognized command echo
+        if ($r.IsDirectory) { continue }           # subdirectory: trusted but not a child FILE
         if ($seen.ContainsKey($r.Name)) { return $null }   # ambiguous duplicate entry
         $seen[$r.Name] = $true
         $names += $r.Name

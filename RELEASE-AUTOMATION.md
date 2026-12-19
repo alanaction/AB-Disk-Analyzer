@@ -20,7 +20,7 @@ fail closed, and never store credentials.
 | `Get-ReleaseStatus.ps1` | read-only status report (PASS/FAIL/WARNING/PENDING/NOT APPLICABLE/UNKNOWN); never reports unknown as success; exit 1 iff any FAIL row | yes, on request |
 | `Manage-Release.ps1` | CENTRAL ENTRY POINT (STEP 69A): interactive menu (01–21) + individually invocable `-Action <name>`; colour-coded console; guided 20-stage release workflow with safe resume that FAILS CLOSED (external-confirmation stages pause with exit code 3 and are never recorded as success; dependency-aware state invalidation revalidates every recorded identity before resume); approval gates (typed SIGN/STAGE/DRYRUN/PUBLISHED) refuse non-interactive sessions; structured release-history.jsonl in the deployment workspace. STEP 69B.1 additions: server validation/rehearsal status retrieval from the PROTECTED results area (actions 17/18; disabled by default — with the gate off no remote connection is made), human-confirmed reconciliation of interrupted staging (action 19), read-only outstanding-operations view (action 20) and the interactive enable/disable gate (action 21). See RELEASE-MANAGER-GUIDE.md | yes, on request |
 | `Test-ProductionRelease.ps1` | read-only HTTPS production verification: size-capped manifest fetch, RSA-PSS signature verified BEFORE any field is trusted, tamper/redirect fail-closed, canonical portable-ZIP download URL contract (HTTPS, approved hostname, exact path/filename, no ports/query/fragment/userinfo, no redirects), bounded ZIP decompression with embedded-exe size+SHA cross-check against the authenticated standalone executable, isolated temp directory, never executes downloads, `-TrustedHosts` seam for tests | yes, on request |
-| `Test-ReleaseAutomation.ps1` | §16 self-test harness: 166 tests (V1–V10, C1–C5, P1–P6, SG1–SG7, EV1–EV7, S1–S36, MG1–MG8, WF1–WF20, RS1–RS9, TP1–TP20, Z1–Z5, PR1–PR3, G1–G2, SR1–SR18, JR1–JR10) using fixture repos, disposable in-memory signing keys and a MOCKED sftp stub; production baseline probed read-only over HTTPS or via an offline file:/// mock baseline | yes, on request |
+| `Test-ReleaseAutomation.ps1` | §16 self-test harness: 174 tests (V1–V10, C1–C5, P1–P6, SG1–SG7, EV1–EV7, S1–S36, MG1–MG9, WF1–WF20, RS1–RS9, TP1–TP20, Z1–Z5, PR1–PR3, G1–G2, SR1–SR20, JR1–JR15) using fixture repos, disposable in-memory signing keys and a MOCKED sftp stub; production baseline probed read-only over HTTPS or via an offline file:/// mock baseline | yes, on request |
 | `Test-UpdateManifest.ps1` | verifies a manifest+signature pair against a trust key (one implementation of the crypto contract) | yes |
 | `Test-EndToEndUpdate.ps1` | isolated end-to-end update suite with disposable keys (99.0.0 → 99.0.1) | yes, on request |
 | `Push-ClaudeChanges.ps1` | Stop-hook: pushes ONLY `development` when unpushed commits exist, after verifying remote URL + PRIVATE visibility (fail closed) | via Claude Code Stop hook |
@@ -162,7 +162,7 @@ above. Refusals are reported honestly, never worked around.
 
 ## 5. Self-test harness (§16)
 
-`Test-ReleaseAutomation.ps1` runs 166 tests, all against FIXTURES — never production:
+`Test-ReleaseAutomation.ps1` runs 174 tests, all against FIXTURES — never production:
 
 - **V1–V10** versioning: V1 auto-patch floor retains the pending version; V2 explicit
   target applied consistently (csproj/manifest/pending); V3 downgrade refused; V4 MAJOR
@@ -348,6 +348,27 @@ above. Refusals are reported honestly, never worked around.
   journal is NOT cleared when the remote shows an external effect; JR9 a forged COMPLETED
   journal never establishes external success; JR10 the full recovery chain — blocked
   staging → reconcile → resumed staging with no duplicate uploads or triggers.
+- **JR11–JR15** evidence-based reconciliation (STEP 69B.1.1): JR11 a correlated
+  authoritative PASS + download-back hash-verified remote finals establish
+  "overall=Validated" and quarantine the journal, with the history row never marked
+  Verified and the reconcile performing ONLY read-only remote traffic (ls + get);
+  JR12 a remote finals hash MISMATCH keeps the reconciled outcome UNKNOWN even when an
+  authoritative correlated PASS exists; JR13 absence of an authoritative result for the
+  journal's requestId is never failure and never success (UNKNOWN) — a store result for
+  a FOREIGN requestId never authorizes the journal identity; JR14 a malformed
+  authoritative result is never trusted (UNKNOWN); JR15 operations never cross-authorize
+  during reconciliation (a validate result cannot rehearse a rehearsal journal).
+- **MG9** rehearsal `-IncludeZip` propagation (STEP 69B.1.1): the manager preserves
+  `-IncludeZip` through Invoke-RehearsalAction into the child, and a rehearsal requested
+  with `-IncludeZip` for a candidate that has NO ZIP is refused by the child's required-
+  artifact preflight BEFORE any remote traffic (stub log empty).
+- **SR19–SR20** rehearsal + ZIP correlation (STEP 69B.1.1): SR19 a rehearsal run creates
+  its OWN correlated request file (distinct requestId from the preceding validation run),
+  with the exact candidate identity (manifest/signature/exe hashes), `includeZip=false`,
+  `zipSha256=null`, one validate + one rehearsal operation and triggers VALIDATE +
+  DEPLOY-DRYRUN (never DEPLOY); SR20 `-IncludeZip` propagates end-to-end — both
+  correlated requests carry `includeZip=true` and the real ZIP SHA-256, and the remote
+  finals include the ZIP.
 
 The harness never uses production credentials. Where a test needs a production baseline it
 uses either the read-only live HTTPS probe (V-group baseline tests) or a fully offline

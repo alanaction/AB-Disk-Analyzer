@@ -46,9 +46,10 @@ a separate restricted identity.
 
 | Identity | Status | Role |
 |---|---|---|
-| `abdeploy` (UID 1001) | EXISTS | SFTP upload account. Writes staging ONLY. Gets read-only (others-bits) access to the protected results area. No write rights anywhere in the protected area. No sudo. No shell hardening change. |
+| `abdeploy` (UID 1001) | EXISTS | SFTP upload account. Writes staging ONLY (existing restrictive permissions preserved: `staging/` and `staging/disk-analyzer/` are `abdeploy:abdeploy` **0750**, uploaded artifacts 0640 — owner inventory 2026-12-18; earlier documents that said 0755 for staging were WRONG and are corrected here and in SERVER-INTEGRATION-CONTRACT.md §2.4). Gets read-only access to the protected results area via **supplementary group membership in `abrelease-read`** — NOT via world-readable modes. No write rights anywhere in the protected area. No sudo. No shell hardening change. |
+| `abrelease-read` (GID proposed) | **TO CREATE (group)** | Dedicated read-only group for the protected results area. Its ONLY purpose is to let explicitly-approved identities (principally `abdeploy`) read authoritative results without any world/others read bit. Membership is granted explicitly by root (a deliberate, audited human action); no other account gains access through it. |
 | `webadmin` (UID 1000) | EXISTS | Website identity. **Gains nothing new.** Publication remains an explicit human action. |
-| `abresults` (UID proposed 1002) | **TO CREATE** | Restricted server-side identity that owns the protected results area and runs the results-writer unit. System account: no login shell (`/usr/sbin/nologin`), no home directory requirements, no sudo, no SSH key. **Narrowly scoped access (requirement):** its ONLY staging access is traverse + read of `staging/disk-analyzer/requests/`; it has NO write access anywhere under staging, and its only WRITE location is the protected results area. |
+| `abresults` (UID proposed 1002) | **TO CREATE** | Restricted server-side identity that owns the protected results area and runs the results-writer unit. System account: no login shell (`/usr/sbin/nologin`), no home directory requirements, no sudo, no SSH key. **Narrowly scoped access (requirement):** its ONLY staging access is traverse + read of `staging/disk-analyzer/requests/`; it has NO write access anywhere under staging, and its only WRITE location is the protected results area. `ab_result_store.py` keeps temp files private (0600) while writing and applies the approved publication policy (`abresults:abrelease-read` 0640) to the completed file BEFORE the atomic `os.replace` publishes it, so every published transition preserves the approved mode regardless of umask; any permission/ownership failure fails closed. |
 | root | EXISTS | Owns the chroot root and all `/opt/abservers/scripts/` content. Only root can create the new account and directories below. |
 
 Neither `abdeploy` nor `abresults` gets publication rights. Publication of
@@ -62,18 +63,25 @@ as `/`). Existing protections (root-owned chroot) are preserved and improved.
 
 | Path | Owner:Group | Mode | `abdeploy` | `abresults` | `webadmin` | Notes |
 |---|---|---|---|---|---|---|
-| `/srv/sftp/abdeploy` (chroot root) | root:root | 0755 | r-x (traverse) | r-x (traverse) | — | **Must be root-owned.** This is what prevents `abdeploy` deleting/recreating the results tree. Verify, do not assume (see §8 M-2). |
-| `/srv/sftp/abdeploy/staging/disk-analyzer/` | abdeploy:abdeploy | 0755 | rwx | r-x | — | Unchanged. Staging content is UNTRUSTED input. |
-| `/srv/sftp/abdeploy/staging/disk-analyzer/requests/` | abdeploy:abdeploy | 0755 | rwx | r-x | — | **NEW.** Correlated request files land here. `abresults` reads; `abdeploy` owns (untrusted by design). |
+| `/srv/sftp/abdeploy` (chroot root) | root:root | 0755 | r-x (traverse) | r-x (traverse) | — | **CONFIRMED root:root 0755** (owner inventory 2026-12-18 — M-2 RESOLVED). This is what prevents `abdeploy` deleting/recreating the results tree. |
+| `/srv/sftp/abdeploy/staging/` | abdeploy:abdeploy | **0750** | rwx | r-x | — | EXISTING production mode — owner inventory 2026-12-18 (earlier documents saying 0755 were wrong). PRESERVED unchanged: this step never loosens staging. |
+| `/srv/sftp/abdeploy/staging/disk-analyzer/` | abdeploy:abdeploy | **0750** | rwx | r-x | — | EXISTING production mode 0750; uploaded artifacts generally **0640**. PRESERVED unchanged; no world-readable staging is created by this plan. |
+| `/srv/sftp/abdeploy/staging/disk-analyzer/requests/` | abdeploy:abdeploy | **0750** (created with the staging mode, not 0755) | rwx | r-x | — | **NEW.** Correlated request files land here. `abresults` reads; `abdeploy` owns (untrusted by design). Restrictive 0750 preserves the staging convention; `abresults` reads it via its own access grant, never via world bits. |
 | `/srv/sftp/abdeploy/results/` | root:root | 0755 | r-x (traverse) | rwx | — | **NEW.** Parent traversal directory; root-owned so `abdeploy` cannot delete or recreate it. |
-| `/srv/sftp/abdeploy/results/disk-analyzer/` | abresults:abresults | 0755 | r-x (read/traverse) | rwx | — | **NEW.** Protected authoritative area. Result files 0644 (others-read lets `abdeploy` retrieve them; only `abresults` can write). |
-| `/srv/sftp/abdeploy/results/disk-analyzer/rejected/` | abresults:abresults | 0755 | r-x | rwx | — | **NEW.** Quarantine for malformed/oversize/unsafe staging content (moved by the restricted identity only; never deleted). |
+| `/srv/sftp/abdeploy/results/disk-analyzer/` | abresults:abrelease-read | **2750** | r-x (traverse) | rwx | — | **NEW.** Protected authoritative area. Setgid (2) so newly created children inherit the `abrelease-read` group; group r-x lets approved members traverse/read. `abdeploy` gets read access ONLY through `abrelease-read` group membership (never world bits), and cannot create/modify/remove/rename/replace authoritative results or replace this parent directory. |
+| result files (`result-<32hex>.json`) | abresults:abrelease-read | **0640** | r-- (via group) | rw- (atomic replace) | — | **NEW.** Publication policy is applied by `ab_result_store.py` (`configure_publication_permissions`) to the completed temp file BEFORE the atomic `os.replace`, so every transition preserves the exact approved mode; `os.chmod` sets the mode exactly, so a restrictive umask cannot weaken it; permission/ownership errors fail closed. Temp files during writing are private (0600). |
+| `/srv/sftp/abdeploy/results/disk-analyzer/rejected/` | abresults:abresults | 0700 | --- | rwx | — | **NEW.** Quarantine for malformed/oversize/unsafe staging content (moved by the restricted identity only; never deleted). Private internal records stay restricted to the writer identity — unrelated accounts have NO access to anything under the protected area except approved result reads via `abrelease-read`. |
 
 Key traversal rule: `abdeploy` reaches the protected area only through the
 root-owned `results/` parent (0755 = traverse + read for others). Because the
 parent directory itself is root-owned and mode 0755, `abdeploy` cannot `rm -rf`
 or `mkdir` anything inside `results/` — directory write permission comes from
-ownership, and `abdeploy` does not own it.
+ownership, and `abdeploy` does not own it. Inside
+`results/disk-analyzer/` (2750, abresults:abrelease-read), `abdeploy` has
+group read/traverse only: it can retrieve authoritative results but can never
+create, modify, remove, rename or replace them, and it cannot replace the
+parent directory. Unrelated accounts have no access at all (no world bits
+anywhere in the protected area).
 
 Restricted-identity scoping (confirmed requirement, 2026-12-18): `abresults`
 may traverse `/srv/sftp/abdeploy` and read ONLY the request directory
@@ -201,10 +209,14 @@ deliberately NOT invented here:
   text of `abservers-rehearse.service`. The results-writer template mirrors the
   confirmed validation shape plus its explicit `ReadWritePaths`; verify against
   the rehearse unit before copying anything to it.
-- **M-2 — OPEN.** Actual ownership/mode of the chroot root
-  `/srv/sftp/abdeploy/` and of `staging/disk-analyzer/` (must be confirmed
-  root-owned/0755 for §3 to hold; if `abdeploy` owns the chroot root, the
-  protected-area guarantee weakens and §3 must be redesigned, not assumed).
+- **M-2 — RESOLVED (owner inventory, 2026-12-18).** Actual ownership/mode
+  recorded: chroot root `/srv/sftp/abdeploy/` is **root:root 0755** (the
+  protected-area guarantee of §3 holds as designed); `staging/` is
+  `abdeploy:abdeploy` **0750**; `staging/disk-analyzer/` is
+  `abdeploy:abdeploy` **0750**; uploaded artifacts generally **0640**. The
+  restrictive staging modes are PRESERVED — nothing in this plan loosens them,
+  and the new `requests/` directory is created with the same 0750 convention
+  (§3). No redesign was needed.
 - **M-3 — PARTIALLY RESOLVED (2026-12-18).** Confirmed: the trusted script
   directory `/opt/abservers/scripts/` is root:root, 0755; the trusted public
   verification key `/opt/abservers/keys/disk-analyzer.xml` is root:root, 0644;
@@ -226,21 +238,29 @@ deliberately NOT invented here:
 
 ## 9. Installation order (future, human-executed)
 
-1. Collect the REMAINING missing information (M-2, M-4, M-5 and the M-3 script
-   contents; M-1 is resolved for the validation service and recorded in §8) and
-   record the answers in this file. Re-check filesystem free space (24 GB was
-   available at the 2026-12-18 assessment; staging, website and backups share
-   that one filesystem — §3 capacity note).
-2. Create account `abresults` (no shell, no sudo) with confirmed free UID.
+1. Collect the REMAINING missing information (M-4, M-5 and the M-3 script
+   contents; M-1 is resolved for the validation service and M-2 is resolved —
+   both recorded in §8) and record the answers in this file. Re-check filesystem
+   free space (24 GB was available at the 2026-12-18 assessment; staging,
+   website and backups share that one filesystem — §3 capacity note).
+2. Create account `abresults` (no shell, no sudo) with confirmed free UID, and
+   create the dedicated read-only group `abrelease-read` with a confirmed free
+   GID. Grant `abdeploy` membership in `abrelease-read` (explicit, audited,
+   root-executed) — this is the ONLY access path by which the uploading account
+   reads authoritative results.
 3. Back up every file/directory that will be touched (root-owned backup dir +
    SHA-256 manifest, §7). Record the SHA-256 of the signed-validation override
    `/etc/systemd/system/abservers-validate.service.d/10-signed-validation.conf`
    and the trusted public key `/opt/abservers/keys/disk-analyzer.xml`; both are
    PRESERVATION-ONLY files (§7 item 5) — they are never replaced, and their
    hashes must be re-verified byte-identical after every step (§10).
-4. Create `staging/disk-analyzer/requests/` (owned by `abdeploy`, 0755).
-5. Create `results/` and `results/disk-analyzer/` (root-owned parent,
-   `abresults`-owned area, 0755) and `results/disk-analyzer/rejected/`.
+4. Create `staging/disk-analyzer/requests/` (owned by `abdeploy:abdeploy`,
+   mode **0750** — matching the existing restrictive staging convention, never
+   0755).
+5. Create `results/` (root-owned parent, 0755) and
+   `results/disk-analyzer/` (`abresults:abrelease-read`, mode **2750** —
+   setgid so new children inherit the group) and
+   `results/disk-analyzer/rejected/` (`abresults:abresults`, 0700).
 6. Install the two systemd templates from §5 **after** they have been reviewed
    against the confirmed production unit shape (M-1, §8); `systemctl
    daemon-reload`; enable the `.path` unit. The existing validation/rehearse
@@ -280,6 +300,70 @@ deliberately NOT invented here:
 - Remove: delete only the paths created in §9 steps 4–5 and the two unit files;
   restore any backed-up file from the §7 backup with SHA-256 verification.
   Never roll back by deleting backups or touching `/var/www/abservers.com/`.
+
+---
+
+## 12. Future integration dependency: `/opt/abservers/scripts/ab-disk-results-process.py`
+
+**NOT IMPLEMENTED — future integration dependency, deliberately not fabricated.**
+The systemd template in `server/linux/systemd/ab-disk-results-writer.service`
+names `ExecStart=/opt/abservers/scripts/ab-disk-results-process.py`. That script
+DOES NOT EXIST and must NOT be invented by guessing at production behaviour.
+Until it is written and reviewed in a separate, explicitly authorized step, the
+results-writer `.path`/`.service` pair must remain uninstalled and the Windows
+integration gate stays DISABLED (the default). Nothing in Step 69B.1 or
+69B.1.1 installs, enables or simulates it.
+
+### 12.1 Precise integration interface the processor must satisfy
+
+The processor is the ONLY bridge between the existing trusted production scripts
+and the protected results store. Its required interface (all of it enforced by
+the repository libraries, so the processor itself stays small):
+
+1. **Inputs (read-only):**
+   - `/srv/sftp/abdeploy/staging/disk-analyzer/requests/request-<32hex>.json`
+     — classified with `ab_request_intake.classify_request_file` (ACCEPT /
+     DUPLICATE / CONFLICT / MALFORMED / STALE / UNSAFE_NAME). Staging content is
+     untrusted: no path from a request is ever followed or executed.
+   - The existing signed-validation outcome of `validate-signed-release.py`
+     (triggered by the legacy `VALIDATE` file, content
+     `"<manifestSha256>  <version>"`) and the rehearsal outcome of
+     `rehearse-disk-analyzer.py` (triggered by `DEPLOY-DRYRUN`). HOW these
+     scripts report outcomes today is **unknown and must be collected** (M-3/
+     M-4) before the processor is written; the processor must NOT assume they
+     write anything.
+2. **Outputs (only via `ab_result_store`):**
+   - `write_initial_result` / `transition_result` for each correlated request
+     (forward-only lifecycle PENDING → RUNNING → PASS/FAIL/UNKNOWN; PASS only
+     when every check PASSes; FAIL only with an errorCode; conflicting identity
+     on the same requestId refused; terminal states never overwritten).
+   - Publication policy configured at startup:
+     `configure_publication_permissions(file_mode=0o640, group="abrelease-read")`
+     so published files are exactly `abresults:abrelease-read` 0640 regardless
+     of umask; the store lock serializes concurrent writers.
+   - Retention by embedded timestamps only (`retain_results`), never mtimes.
+3. **Boundaries it must respect:** runs as `abresults` under
+   `ProtectSystem=strict` with the single `ReadWritePaths` entry
+   `/srv/sftp/abdeploy/results/disk-analyzer`; never writes under staging;
+   never publishes to the website; never touches the signed-validation override,
+   the trusted public key or the existing publisher; no sudo, no elevation.
+4. **Trigger semantics:** the processor consumes the CORRELATED request files,
+   not the legacy trigger files. Legacy triggers keep driving the existing
+   production scripts unchanged; the processor must never delete or modify them.
+
+### 12.2 Production script contents required before the next phase (collection list)
+
+A human operator must provide these READ-ONLY before the processor is designed;
+their contents are deliberately NOT invented in this repository (M-3):
+
+| Production artifact | Why it is needed |
+|---|---|
+| `/opt/abservers/scripts/validate-signed-release.py` | How a signed validation records its outcome (file? journal log? exit code?) determines how the processor learns validation results. |
+| `/opt/abservers/scripts/rehearse-disk-analyzer.py` (and the effective unit text of `abservers-rehearse.service` — M-1 residual) | Same question for rehearsal outcomes; rehearsal must never be able to satisfy a validation query. |
+| `/opt/abservers/scripts/ab-first-signature.py`, `ab-publish.py`, `install-disk-page.py`, `validate-release.py` | To confirm the processor does not collide with or duplicate existing behaviour, and that preservation requirements (§7 item 5) are honoured. |
+| Effective `User=`/`Group=` and full unit text of `abservers-rehearse.service` | M-1 residual; the results-writer template must be verified against it before installation. |
+| Host UID/GID allocation policy (M-5) | Confirm proposed `abresults` UID and `abrelease-read` GID are free. |
+| Whether any persistent status output already exists (M-4) | If it does, the protected area absorbs it in a later authorized step — never silently here. |
 
 ---
 

@@ -66,6 +66,23 @@ the private key is held outside the repository and outside the web server.
   JR1–JR10). Contracts in SERVER-INTEGRATION-CONTRACT.md. No production connection,
   no live trigger, no server change; production integration stays DISABLED until the
   server infrastructure is installed and explicitly enabled.
+- **Release automation — STEP 69B.1.1 (DONE 2026-12-18)** — corrections after an
+  independent review: protected result file publication permissions
+  (abresults:abrelease-read 0640, umask-proof, applied before the atomic replace),
+  result-store concurrency (inter-process store lock; conflicting identities cannot
+  replace each other; terminal outcomes never silently overwritten), staging
+  permission documentation corrected to the actual production inventory (staging
+  0750 / artifacts 0640 — M-2 RESOLVED; restrictive modes preserved), rehearsal
+  request correlation completed (every run mints its OWN correlated request;
+  -IncludeZip propagates end-to-end), evidence-based interrupted-staging
+  reconciliation (authoritative-result correlation + bounded download-back hash
+  verification; UNKNOWN preserved without authoritative evidence; manual quarantine
+  never records Verified), the POSIX permission test harness corrected (setpriv
+  identity-switch verification; a launch failure never counts as a permission-denied
+  test), and the future /opt/abservers/scripts/ab-disk-results-process.py documented
+  as a dependency with its interface contract (INSTALLATION-PLAN.md §12 — not
+  implemented, deliberately not fabricated). Harness 166 → 174 tests (JR11–JR15,
+  MG9, SR19–SR20). No production connection; nothing installed or enabled.
 - **Release automation — STEP 69B.2+ (PROPOSED, not started)** — server-side
   installation of the protected-results infrastructure (human-executed, per
   server\linux\INSTALLATION-PLAN.md), backward-compatible ZIP trust mechanism

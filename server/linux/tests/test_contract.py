@@ -14,6 +14,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import traceback
 
 # The library modules live one directory up.
@@ -346,6 +347,193 @@ def test_legacy_compat():
           contract.validate_request(make_request()) == [])
 
 
+# ---------------------------------------------------------------------------
+# CC group: store concurrency / serialization (Step 69B.1.1 section 6)
+# ---------------------------------------------------------------------------
+
+def _run_concurrently(fn, n):
+    """Run fn on n threads released simultaneously by a barrier.
+    Returns (successes, exceptions)."""
+    barrier = threading.Barrier(n)
+    successes = []
+    errors = []
+    lock = threading.Lock()
+
+    def worker(idx):
+        try:
+            barrier.wait(timeout=30)
+            fn(idx)
+            with lock:
+                successes.append(1)
+        except BaseException as exc:  # noqa: BLE001 - test harness collection
+            with lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    return len(successes), errors
+
+
+def test_concurrency():
+    section("CC: store concurrency and serialization")
+    tmp = tempfile.mkdtemp(prefix="abda-cc-")
+    try:
+        # CC1: a storm of identical initial requests for one requestId - the
+        # store lock serializes them; exactly ONE record is established and no
+        # caller sees corruption (identical-identity re-delivery is accepted).
+        store_a = os.path.join(tmp, "cc1")
+        os.makedirs(store_a)
+        req = make_request(request_id="a" * 32)
+        successes, errors = _run_concurrently(
+            lambda _idx: store.write_initial_result(store_a, req), 6)
+        check("CC1 identical initial-write storm: every caller succeeds, no errors",
+              successes == 6 and not errors,
+              "successes=%d errors=%s" % (successes, errors[:2]))
+        valid, unexpected = store.scan_store(store_a)
+        check("CC1b exactly one consistent record exists for the requestId",
+              len(valid) == 1 and valid[0]["requestId"] == "a" * 32
+              and not any(u.get("entry") == ".ab-store.lock" for u in unexpected))
+
+        # CC2: conflicting identities sharing one requestId can never both
+        # establish ownership - at least one caller is refused with a
+        # "different identity" error and the stored record is one of the two.
+        store_b = os.path.join(tmp, "cc2")
+        os.makedirs(store_b)
+        rid = "b" * 32
+        req1 = make_request(request_id=rid, version="1.2.1")
+        req2 = make_request(request_id=rid, version="9.9.9")
+
+        def alternating(idx):
+            # deterministic even/odd split so both identities genuinely contend
+            store.write_initial_result(store_b, req1 if idx % 2 == 0 else req2)
+        successes, errors = _run_concurrently(alternating, 6)
+        diff_errors = [e for e in errors if "different identity" in str(e)]
+        stored = store._read_bounded_json(
+            os.path.join(store_b, contract.expected_result_filename(rid)))
+        check("CC2 conflicting identities: refused writers get an explicit identity error",
+              len(diff_errors) >= 1, "errors=%s" % errors[:2])
+        check("CC2b the stored record is exactly one of the two contending identities",
+              stored is not None and stored["version"] in ("1.2.1", "9.9.9"),
+              repr(stored and stored.get("version")))
+
+        # CC3: terminal-outcome contention - competing terminal transitions
+        # (PASS vs FAIL) on one requestId produce EXACTLY ONE recorded terminal
+        # outcome; the losers are refused, never silently overwrite.
+        store_c = os.path.join(tmp, "cc3")
+        os.makedirs(store_c)
+        rid3 = "c" * 32
+        store.write_initial_result(store_c, make_request(request_id=rid3))
+        pass_checks = [{"name": "signature", "status": "PASS"}]
+
+        def terminal_race(idx):
+            # deterministic even/odd split: half race for PASS, half for FAIL
+            if idx % 2 == 0:
+                store.transition_result(store_c, rid3, contract.STATE_PASS,
+                                        checks=pass_checks)
+            else:
+                store.transition_result(store_c, rid3, contract.STATE_FAIL,
+                                        error_code="x")
+        successes, errors = _run_concurrently(terminal_race, 8)
+        final = store._read_bounded_json(
+            os.path.join(store_c, contract.expected_result_filename(rid3)))
+        check("CC3 exactly one terminal transition wins; the rest are refused",
+              successes == 1 and len(errors) == 7,
+              "successes=%d errors=%d" % (successes, len(errors)))
+        check("CC3b the surviving terminal outcome is internally consistent",
+              final is not None and final["result"] in contract.TERMINAL_STATES
+              and final["completedUtc"] is not None)
+
+        # CC4: the store's own lock file is internal bookkeeping, never an
+        # unexpected entry, and never quarantined by retention.
+        lock_file = os.path.join(store_c, ".ab-store.lock")
+        check("CC4 scan_store ignores the internal lock file",
+              os.path.isfile(lock_file) and
+              not any(u.get("entry") == ".ab-store.lock"
+                      for u in store.scan_store(store_c)[1]))
+        quarantined, retained = store.retain_results(store_c, max_age_days=30)
+        check("CC4b retention never quarantines the internal lock file",
+              ".ab-store.lock" not in quarantined)
+
+        # CC5: a held external lock fails closed on timeout (never hangs, never
+        # writes), and the store recovers once the lock is released.
+        store_d = os.path.join(tmp, "cc5")
+        os.makedirs(store_d)
+        lock_path = os.path.join(store_d, ".ab-store.lock")
+        held_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            store._lock_fd(held_fd)
+            store.configure_lock_timeout(0.5)
+            try:
+                store.write_initial_result(store_d, make_request(request_id="d" * 32))
+                check("CC5 held external lock fails closed with a timeout error", False)
+            except store.ResultStoreError as exc:
+                check("CC5 held external lock fails closed with a timeout error",
+                      "timed out" in str(exc))
+            try:
+                store.configure_lock_timeout(0)
+                check("CC5b invalid lock timeout rejected", False)
+            except store.ResultStoreError:
+                check("CC5b invalid lock timeout rejected", True)
+        finally:
+            store.configure_lock_timeout(30.0)  # restore the production default
+            store._unlock_fd(held_fd)
+            os.close(held_fd)
+        recovered = store.write_initial_result(store_d, make_request(request_id="d" * 32))
+        check("CC5c the store recovers once the external lock is released",
+              recovered["result"] == contract.STATE_PENDING)
+
+        # CC6: publication policy validation rejects malformed input, and a
+        # configured policy FAILS CLOSED on platforms that cannot enforce POSIX
+        # ownership (Windows), rather than publishing unapproved permissions.
+        try:
+            store.configure_publication_permissions(file_mode=True)
+            check("CC6 publication file_mode rejects bool", False)
+        except store.ResultStoreError:
+            check("CC6 publication file_mode rejects bool", True)
+        try:
+            store.configure_publication_permissions(file_mode=0o1000)
+            check("CC6b publication file_mode rejects out-of-range mode", False)
+        except store.ResultStoreError:
+            check("CC6b publication file_mode rejects out-of-range mode", True)
+        try:
+            store.configure_publication_permissions(group="   ")
+            check("CC6c publication group rejects blank name", False)
+        except store.ResultStoreError:
+            check("CC6c publication group rejects blank name", True)
+        store.configure_publication_permissions(0o640, "1003")
+        store_e = os.path.join(tmp, "cc6")
+        os.makedirs(store_e)
+        try:
+            store.write_initial_result(store_e, make_request(request_id="e" * 32))
+            posix_enforced = (os.name == "posix")
+            check("CC6d configured publication policy fails closed off-POSIX",
+                  posix_enforced)  # on POSIX the write legitimately succeeds
+        except store.ResultStoreError:
+            check("CC6d configured publication policy fails closed off-POSIX",
+                  os.name != "posix")
+        finally:
+            store.configure_publication_permissions(None, None)  # back to private default
+        # After the reset, NEW writes fall back to the private writer default
+        # (0600 on POSIX); off-POSIX the reset simply removes the refusal.
+        if os.name == "posix":
+            store.write_initial_result(store_e, make_request(request_id="f" * 32))
+            st = os.stat(os.path.join(store_e,
+                                      contract.expected_result_filename("f" * 32)))
+            private_default_ok = (st.st_mode & 0o777) == 0o600
+        else:
+            store.write_initial_result(store_e, make_request(request_id="f" * 32))
+            private_default_ok = True
+        check("CC6e resetting the policy restores the private writer default",
+              private_default_ok)
+    finally:
+        store.configure_publication_permissions(None, None)
+        store.configure_lock_timeout(30.0)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     tests = [
         test_request_contract,
@@ -353,6 +541,7 @@ def main():
         test_result_store,
         test_intake,
         test_legacy_compat,
+        test_concurrency,
     ]
     for t in tests:
         try:

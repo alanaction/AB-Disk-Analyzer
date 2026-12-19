@@ -168,22 +168,36 @@ map, VERSIONING.md for the versioning policy, DEPLOYMENT.md for the production t
   public trust key /opt/abservers/keys/disk-analyzer.xml, and single-filesystem
   capacity (24 GB free); recorded in server\linux\INSTALLATION-PLAN.md §§2-3, 7-8 with
   preservation requirements (the override and the public key are never replaced).
-  Production was NOT modified; M-2/M-4/M-5 and the script contents remain open.
-- Self-test: tools\Test-ReleaseAutomation.ps1 (166 tests — V1–V10, C1–C5, P1–P6, SG1–SG7,
+  Production was NOT modified; M-4/M-5 and the script contents remain open.
+  M-2 is RESOLVED (owner inventory 2026-12-18, STEP 69B.1.1): chroot root is
+  root:root 0755; staging/ and staging/disk-analyzer/ are abdeploy:abdeploy 0750
+  with artifacts generally 0640 — the restrictive staging modes are PRESERVED by
+  design (never loosened), and protected-area read access for abdeploy is granted
+  through a dedicated read-only group abrelease-read (results dir abresults:
+  abrelease-read 2750, published result files 0640, umask-proof publication
+  policy in ab_result_store.py), never world bits. The future
+  /opt/abservers/scripts/ab-disk-results-process.py is a DOCUMENTED future
+  integration dependency (interface contract + production-script collection
+  list: server\linux\INSTALLATION-PLAN.md §12) — NOT implemented, deliberately
+  not fabricated.
+- Self-test: tools\Test-ReleaseAutomation.ps1 (174 tests — V1–V10, C1–C5, P1–P6, SG1–SG7,
   EV1–EV7 executable-version comparison, S1–S36 staging incl. failure-recovery,
   fail-closed listing, trigger preservation and Windows OpenSSH client listing shapes
-  + final size-verification recovery routing, MG1–MG8 release manager, WF1–WF20
+  + final size-verification recovery routing, MG1–MG9 release manager, WF1–WF20
   fail-closed guided workflow (pending external stages, dependency invalidation,
   corrupt-state quarantine, strict verification, identity-evidence preservation across
   resumes, forged-state refusal), RS1–RS9 signing-receipt parser fail-closed battery +
   ISE signing refusal, TP1–TP20 production HTTPS
   verification + canonical ZIP URL contract + strict-mode candidate/product-page
-  evidence escalation, SR1–SR18 protected server status client (disabled-by-default
+  evidence escalation, SR1–SR20 protected server status client (disabled-by-default
   gate, identity correlation, operation separation, malformed/oversized refusal,
-  legacy informational-only, bounded polling, gate enable/disable), JR1–JR10
+  legacy informational-only, bounded polling, gate enable/disable, SR19–SR20
+  independent rehearsal correlation + end-to-end IncludeZip propagation), JR1–JR15
   interrupted staging journal (unresolved journal blocks staging, INTENT positive-
   proof clearing, human reconciliation quarantine, forged-state refusal, full
-  recovery chain), Z1–Z5 ZIP staging, PR1–PR3 path/CWD
+  recovery chain, JR11–JR15 evidence-based reconciliation — authoritative-result
+  correlation, remote hash verification, absence/mismatch/cross-operation all stay
+  UNKNOWN), Z1–Z5 ZIP staging, PR1–PR3 path/CWD
   compatibility, G1–G2;
   fixture repos + disposable in-memory signing keys + mocked sftp + offline
   file:/// mock production baseline). Run it after any change to the release tooling;
