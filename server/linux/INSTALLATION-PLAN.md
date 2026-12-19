@@ -66,7 +66,7 @@ as `/`). Existing protections (root-owned chroot) are preserved and improved.
 | `/srv/sftp/abdeploy` (chroot root) | root:root | 0755 | r-x (traverse) | r-x (traverse) | — | **CONFIRMED root:root 0755** (owner inventory 2026-12-18 — M-2 RESOLVED). This is what prevents `abdeploy` deleting/recreating the results tree. |
 | `/srv/sftp/abdeploy/staging/` | abdeploy:abdeploy | **0750** | rwx | r-x | — | EXISTING production mode — owner inventory 2026-12-18 (earlier documents saying 0755 were wrong). PRESERVED unchanged: this step never loosens staging. |
 | `/srv/sftp/abdeploy/staging/disk-analyzer/` | abdeploy:abdeploy | **0750** | rwx | r-x | — | EXISTING production mode 0750; uploaded artifacts generally **0640**. PRESERVED unchanged; no world-readable staging is created by this plan. |
-| `/srv/sftp/abdeploy/staging/disk-analyzer/requests/` | abdeploy:abdeploy | **0750** (created with the staging mode, not 0755) | rwx | r-x | — | **NEW.** Correlated request files land here. `abresults` reads; `abdeploy` owns (untrusted by design). Restrictive 0750 preserves the staging convention; `abresults` reads it via its own access grant, never via world bits. |
+| `/srv/sftp/abdeploy/staging/disk-analyzer/requests/` | abdeploy:abrelease-read | **2750** (setgid; created with the staging convention, not 0755) | rwx | r-x | — | **NEW.** Correlated request files land here. `abresults` reads; `abdeploy` owns (untrusted by design). Setgid (2) so every uploaded request inherits the `abrelease-read` group regardless of the creating process's primary group, plus a default ACL (`d:g::r--`) making uploads group-readable umask-proof (defence in depth; see the ACL design below). The implemented, tested model (installer STEP 69B.2.2 normalises this every run); restrictive group-only access never uses world bits. |
 | `/srv/sftp/abdeploy/results/` | root:root | 0755 | r-x (traverse) | rwx | — | **NEW.** Parent traversal directory; root-owned so `abdeploy` cannot delete or recreate it. |
 | `/srv/sftp/abdeploy/results/disk-analyzer/` | abresults:abrelease-read | **2750** | r-x (traverse) | rwx | — | **NEW.** Protected authoritative area. Setgid (2) so newly created children inherit the `abrelease-read` group; group r-x lets approved members traverse/read. `abdeploy` gets read access ONLY through `abrelease-read` group membership (never world bits), and cannot create/modify/remove/rename/replace authoritative results or replace this parent directory. |
 | result files (`result-<32hex>.json`) | abresults:abrelease-read | **0640** | r-- (via group) | rw- (atomic replace) | — | **NEW.** Publication policy is applied by `ab_result_store.py` (`configure_publication_permissions`) to the completed temp file BEFORE the atomic `os.replace`, so every transition preserves the exact approved mode; `os.chmod` sets the mode exactly, so a restrictive umask cannot weaken it; permission/ownership errors fail closed. Temp files during writing are private (0600). |
@@ -232,9 +232,11 @@ deliberately NOT invented here:
   protected-area guarantee of §3 holds as designed); `staging/` is
   `abdeploy:abdeploy` **0750**; `staging/disk-analyzer/` is
   `abdeploy:abdeploy` **0750**; uploaded artifacts generally **0640**. The
-  restrictive staging modes are PRESERVED — nothing in this plan loosens them,
-  and the new `requests/` directory is created with the same 0750 convention
-  (§3). No redesign was needed.
+  restrictive staging modes are PRESERVED — nothing in this plan loosens them.
+  The new `requests/` directory follows the documented §3 model: setgid **2750**
+  abdeploy:abrelease-read with a default ACL (`d:g::r--`) — group-only access,
+  never world bits, never looser than the staging convention (Step 69B.2.2
+  installer normalises it every run). No redesign was needed.
 - **M-3 — PARTIALLY RESOLVED (2026-12-18).** Confirmed: the trusted script
   directory `/opt/abservers/scripts/` is root:root, 0755; the trusted public
   verification key `/opt/abservers/keys/disk-analyzer.xml` is root:root, 0644;
@@ -272,9 +274,10 @@ deliberately NOT invented here:
    and the trusted public key `/opt/abservers/keys/disk-analyzer.xml`; both are
    PRESERVATION-ONLY files (§7 item 5) — they are never replaced, and their
    hashes must be re-verified byte-identical after every step (§10).
-4. Create `staging/disk-analyzer/requests/` (owned by `abdeploy:abdeploy`,
-   mode **0750** — matching the existing restrictive staging convention, never
-   0755).
+4. Create `staging/disk-analyzer/requests/` (owned by `abdeploy:abrelease-read`,
+   mode **2750** setgid with a default ACL `d:g::r--` — group-only access per
+   the §3 model; never 0755, never world-readable). The Step 69B.2.2 installer
+   normalises this ownership/mode/ACL on every run.
 5. Create `results/` (root-owned parent, 0755) and
    `results/disk-analyzer/` (`abresults:abrelease-read`, mode **2750** —
    setgid so new children inherit the group) and
@@ -526,8 +529,9 @@ and any authoritative result.
 ### 14.1 Identities and the evidence chain
 
 1. **Uploader identity (`abdeploy`, the existing SFTP account).** Uploads
-   request files into `staging/disk-analyzer/requests/` (0750
-   abdeploy:abdeploy, setgid requests/ 2750). By design the uploader can
+   request files into `staging/disk-analyzer/requests/` (2750 setgid
+   abdeploy:abrelease-read + default ACL `d:g::r--` — the §3 model, normalised
+   by the Step 69B.2.2 installer). By design the uploader can
    create and delete in the REQUEST area only. It has NO write access to the
    protected results area — enforced at the filesystem level (protected area
    is `abresults:abrelease-read` 2750; the uploader is not `abresults` and
@@ -599,14 +603,25 @@ never as a pass.
 ## 15. Test-only installation procedure (Step 69B.2 section 11 — GENERATED,
 ## NOT EXECUTED; human-operator runbook for the DISPOSABLE test environment only)
 
-**Executable installer (STEP 69B.2.1):** this procedure is also available as a
-generated script, `tools/Install-IsolatedTestHost.ps1`, with `--plan` (default),
-`--apply`, `--verify`, `--rollback` and `--cleanup` modes. It was GENERATED but
-NOT EXECUTED: no connection to either Linux server has been made. Like this
-runbook it enforces the scope guard below (it refuses production Web-Server and
-10.0.0.148 and requires positive identification of the isolated test host), uses
-disposable test trust material exclusively, and never deletes an account or file
-it did not create or explicitly manage.
+**Executable installer (STEP 69B.2.1; hardened in STEP 69B.2.2):** this
+procedure is also available as a generated script,
+`tools/Install-IsolatedTestHost.ps1`, with `-Mode plan` (default),
+`-Mode apply`, `-Mode verify`, `-Mode rollback` and `-Mode cleanup`. It was
+GENERATED but NOT
+EXECUTED (only its offline plan mode was verified on the development
+workstation): no connection to either Linux server has been made. The
+STEP 69B.2.2 hardening makes watcher activation fail-closed: the
+`ab-disk-results-writer.path` unit is explicitly enabled and started
+immediately, any enablement/activation failure is fatal, the watcher is
+positively verified active AND enabled, the oneshot service's completion is
+verified with systemd exit-status semantics (Result=success AND
+ExecMainStatus=0), installation cannot report success with an inactive
+watcher, and the requests area is normalised every run (2750
+abdeploy:abrelease-read, setgid + default ACL). Like this runbook it enforces
+the scope guard below (it refuses production Web-Server and 10.0.0.148 and
+requires positive identification of the isolated test host), uses disposable
+test trust material exclusively, and never deletes an account or file it did
+not create or explicitly manage.
 
 **Scope guard:** this procedure targets the owner's DISPOSABLE test container
 ABServers-Release-Test (10.0.0.149) ONLY. **Production Web-Server 10.0.0.148
@@ -621,9 +636,10 @@ never automatically, and never as part of the guided release workflow.
 
 1. **Preconditions (verify, read-only).** Confirm the target host is the
    disposable test container (hostname ABServers-Release-Test / 10.0.0.149);
-   confirm Python 3.13.x, `setpriv`, `getfacl`/`setfacl`; snapshot a clean
-   baseline (file list + SHA-256 manifest) of everything the procedure will
-   touch. Refuse to continue if the target is not the disposable environment.
+   confirm Python 3.13.x, `setpriv`, `getfacl`/`setfacl`, `openssl`,
+   `systemctl`; snapshot a clean baseline (file list + SHA-256 manifest) of
+   everything the procedure will touch. Refuse to continue if the target is not
+   the disposable environment.
 2. **Disposable trust material ONLY.** Generate a disposable RSA key pair
    INSIDE the test container for test-origin signature verification
    (`keyOrigin="test"`); production private keys are never touched, copied,
@@ -642,14 +658,21 @@ never automatically, and never as part of the guided release workflow.
 5. **Deploy + enable.** Copy the repository processor to the test path
    `/opt/abservers/scripts/ab-disk-results-process.py` (root:root 0755,
    SHA-256 recorded); install the two template units from §5 after review;
-   `systemctl daemon-reload`; enable the `.path` unit. Existing validation/
-   rehearse units and the signed-validation override are NOT modified.
-6. **Verify.** Run the POSIX battery and the contract/zip/processor/rehearsal
-   suites AS the simulated identities; confirm PP13a/PP13b transition from
-   BLOCKED to PASS only when the unit is genuinely installed; run the §10
-   negative tests (uploader cannot write the protected area; writer cannot
-   write staging; symlink never trusted; malformed request quarantined, never
-   PASS).
+   `systemctl daemon-reload`; enable the `.path` unit. STEP 69B.2.2 makes this
+   fail-closed: the watcher is explicitly enabled AND started immediately, any
+   enablement/activation failure aborts installation, the watcher is verified
+   active and enabled, and the oneshot service's completion is verified
+   (Result=success AND ExecMainStatus=0) — installation can never report
+   success with an inactive watcher. Existing validation/rehearse units and the
+   signed-validation override are NOT modified.
+6. **Verify.** Run the POSIX battery, the watcher functional test
+   (`test_watcher_functional.py` — proves AUTOMATIC processing through the
+   installed watcher; see server/linux/LINUX-TESTING.md) and the
+   contract/zip/processor/rehearsal suites AS the simulated identities; confirm
+   PP13a/PP13b transition from BLOCKED to PASS only when the unit is genuinely
+   installed; run the §10 negative tests (uploader cannot write the protected
+   area; writer cannot write staging; symlink never trusted; malformed request
+   quarantined, never PASS).
 7. **Rollback / cleanup.** Disable the units; remove ONLY the paths created in
    steps 3–5; restore anything backed up in step 1 with SHA-256 verification;
    never roll back by touching unrelated files, `/var/www/abservers.com/`, the

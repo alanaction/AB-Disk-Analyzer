@@ -1,7 +1,8 @@
 # LINUX-TESTING.md — Linux testing procedure for the server-side Python components
 
 Status: DOCUMENTED PROCEDURE (Step 69B.2, 2026-12-19; Step 69B.2.1 added the
-end-to-end behavioral suite `test_end_to_end_69b21.py`). This document describes how to
+end-to-end behavioral suite `test_end_to_end_69b21.py`; Step 69B.2.2 added the watcher
+functional suite `test_watcher_functional.py`). This document describes how to
 run the Linux-facing test suites. The owner-executed Debian 13.8 LXC run of
 2026-12-19 (hostname ABServers-Release-Test, IP 10.0.0.149, Python 3.13.5) ran the
 UNMODIFIED COMMITTED harness from 5368566: the Python CONTRACT suite
@@ -27,7 +28,8 @@ Six suites live in `server/linux/`:
 | Portable-ZIP verification (Step 69B.2) | `tests/test_zip_verify.py` | Python 3; stdlib only | 0 pass / 1 failure |
 | Protected results processor (Step 69B.2) | `tests/test_disk_results_process.py` | Python 3; stdlib only | 0 pass / 1 failure |
 | Deployment rehearsal (Step 69B.2) | `tests/test_deployment_rehearsal.py` | Python 3; stdlib only | 0 pass / 1 failure |
-| End-to-end 69B.2.1 behavioral suite (Step 69B.2.1) | `tests/test_end_to_end_69b21.py` | Python 3; stdlib only (E06 posix-publication-mode check is POSIX-only and SKIPs elsewhere) | 0 pass / 1 failure |
+| End-to-end 69B.2.1 behavioral suite (Step 69B.2.1; RSA-4096 coverage added in Step 69B.2.2) | `tests/test_end_to_end_69b21.py` | Python 3; stdlib only (E06 posix-publication-mode check is POSIX-only and SKIPs elsewhere) | 0 pass / 1 failure |
+| Watcher functional suite (Step 69B.2.2) | `tests/test_watcher_functional.py` | POSIX OS; root (euid 0); the INSTALLED isolated test host (watcher unit active+enabled, abdeploy/abresults identities, trust-key material); `setpriv`; `openssl`; `systemctl` | 0 pass / 1 failure / 2 NOT RUN |
 
 Both run under `python3 -I` (isolated mode): no user site-packages, no cwd injection, no
 environment-dependent imports. The production modules (`ab_server_contract.py`,
@@ -102,6 +104,7 @@ python3 -I server/linux/tests/test_zip_verify.py
 python3 -I server/linux/tests/test_disk_results_process.py
 python3 -I server/linux/tests/test_deployment_rehearsal.py
 python3 -I server/linux/tests/test_end_to_end_69b21.py
+sudo -H python3 -I server/linux/tests/test_watcher_functional.py
 ```
 
 (If already root, drop the `sudo -H`.) PowerShell-equivalent on the development workstation
@@ -136,15 +139,33 @@ NOT RUN (exit 2) and that is the accurate, expected result.
   created and no executable is fabricated to force a result; full systemd verification
   remains a mandatory requirement before installation approval.
 
-- `test_end_to_end_69b21.py` (Step 69B.2.1): exit 0; every check PASS except the one
-  POSIX-only check (E06 posix-publication-mode), which is SKIPPED on non-POSIX hosts and
-  must pass on Linux. This suite exercises the REAL protected-processor entry point with
-  real disposable fixture bytes and proves the STEP 69B.2 request-only-PASS defect is
-  eliminated: a valid request with no artifacts, a missing/invalid/modified artifact, a
-  request-hash mismatch, forged staging evidence, a historical request-only PASS and a
-  previous-candidate PASS all fail closed, while an actual valid disposable signed release
-  and an actual successful rehearsal pass. On Windows it records 149 passed / 0 failed /
-  1 skipped; the Linux run must reproduce the same (with E06 applicable and passing).
+- `test_end_to_end_69b21.py` (Step 69B.2.1; RSA-4096 coverage added in Step 69B.2.2):
+  exit 0; every check PASS except the one POSIX-only check (E06
+  posix-publication-mode), which is SKIPPED on non-POSIX hosts and must pass on Linux.
+  This suite exercises the REAL protected-processor entry point with real disposable
+  fixture bytes and proves the STEP 69B.2 request-only-PASS defect is eliminated: a valid
+  request with no artifacts, a missing/invalid/modified artifact, a request-hash mismatch,
+  forged staging evidence, a historical request-only PASS and a previous-candidate PASS all
+  fail closed, while an actual valid disposable signed release and an actual successful
+  rehearsal pass. The Step 69B.2.2 section additionally proves key-size independence: an
+  earned PASS under a disposable RSA-4096 anchor, and refusal of a 4096-signed candidate
+  under a foreign 3072-bit anchor. On Windows it records 155 passed / 0 failed / 1 skipped;
+  the Linux run must reproduce the same (with E06 applicable and passing).
+- `test_watcher_functional.py` (Step 69B.2.2): exit 0; every check PASS. This suite proves
+  AUTOMATIC processing through the actual installed `.path` watcher — it NEVER invokes the
+  processor manually (only read-only `systemctl` queries). It requires the installed
+  isolated test host: the watcher unit active AND enabled, the abdeploy/abresults
+  identities, the trust-key pair match, the requests/store directories, `setpriv`,
+  `openssl` and `systemctl`. It stages a genuine candidate signed with the installed
+  disposable TEST private key as abdeploy, submits the request atomically, waits a bounded
+  timeout for the automatic terminal result (default 120 s; override with
+  `AB_WATCHER_TIMEOUT_SECONDS`), verifies requestId correlation, PASS state and the
+  published 0640/abrelease-read mode, reuses the full earned-PASS assertion, and proves a
+  request-only submission can never yield a terminal PASS. It leaves the authoritative
+  result files in the store by design (they are the proof of automatic processing) and
+  removes exactly its own request/staged artifacts. Gates: non-Linux or non-root → exit 2
+  (NOT RUN); missing prerequisites → exit 1 listing every failure (fail closed). It must
+  only ever run on the isolated ABServers-Release-Test host — never on production.
 
 Record the REAL output in TEST-RESULTS.md after an actual run. Do not record a Linux pass
 for the battery without executing the complete battery.

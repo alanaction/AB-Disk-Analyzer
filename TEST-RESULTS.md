@@ -1,6 +1,77 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
-## STEP 69B.2.1 complete — critical verification-integration corrections — 2026-12-19 (CURRENT)
+## STEP 69B.2.2 complete — isolated test installer readiness review and hardening — 2026-12-19 (CURRENT)
+
+Application version remains 1.2.1 (no increment), work on development only. No production
+connection, upload, trigger, signing or publication occurred; no production account or
+permission change was made; nothing installed, enabled or published; server-integration gate
+stays DISABLED (its default). No Linux server (production or test container) was accessed
+during this step; the test-only installer (tools/Install-IsolatedTestHost.ps1) was executed
+in OFFLINE PLAN MODE ONLY (-Mode plan, EXIT=0) and remains NOT APPLIED; no SSH/SFTP connection
+occurred.
+
+- **Installer corrections delivered this step (tools/Install-IsolatedTestHost.ps1):**
+  systemd activation hardened — the ab-disk-results-writer.path watcher is explicitly
+  enabled and started immediately after installation, any enablement/activation failure is
+  fatal, the watcher is positively verified active AND enabled, and the oneshot service's
+  successful completion is verified with systemd exit-status semantics (systemd Result=
+  success AND ExecMainStatus=0); installation can no longer report success with an inactive
+  watcher; rollback/cleanup behavior is preserved (the abresults supplementary-group
+  membership grant is recorded for rollback). Readiness audit corrections: requests-area
+  normalisation every run (2750 abdeploy:abrelease-read, setgid + default ACL d:g::r--),
+  fatal traverse ACLs, phase-boundary manifest writes, watcher checks in the verify phase,
+  test_watcher_functional.py added to the required-test list, setpriv added to the
+  preflight command list. Offline plan mode verified: EXIT=0, correct plan output, correct
+  refusal of production Web-Server 10.0.0.148.
+- **NEW watcher functional test (server/linux/tests/test_watcher_functional.py):** proves
+  AUTOMATIC processing through the actual monitored requests directory — it never invokes
+  the processor manually (only read-only systemctl queries); it stages a genuine candidate
+  signed with the installed disposable TEST private key AS abdeploy, submits the request
+  atomically, waits a bounded timeout for the automatic terminal result, verifies requestId
+  correlation, PASS state and published 0640/abrelease-read mode, reuses the full
+  earned-PASS assertion, and proves a request-only submission can never yield a terminal
+  PASS. Fail-closed gates: non-Linux or non-root → exit 2 (NOT RUN); missing prerequisites
+  → exit 1 (listing every failure).
+- **Trust-compatibility regression coverage:** the end-to-end suite now generates a FOURTH
+  disposable keypair (RSA-4096) and proves key-size independence — an earned PASS under the
+  4096-bit anchor, and a 4096-signed candidate is refused under a foreign 3072-bit anchor.
+  No production signing material was accessed or used; all keys are disposable test keys.
+- **T08 cause (documented, test NOT weakened):** T08_AccessDenied applies a deny ACE for the
+  current user and asserts ErrorCount >= 1; this session runs ELEVATED (confirmed via
+  `net session`), and an elevated token's membership bypasses the deny ACE, so no
+  access-denied condition ever arises. The failure is environmental, not a code defect; the
+  test is left exactly as written.
+- **Windows-side verification of Step 69B.2.2 (2026-12-19, this host):**
+  - `dotnet build ABDiskAnalyzer.slnx -c Release` → **0 warnings, 0 errors**.
+  - Application test suite (`dotnet run --project tests/ABDiskAnalyzer.Tests -c Release`)
+    → **61 passed / 1 failed / 0 skipped**. The single failure is **T08**, the documented
+    environment-sensitive elevated-session case (cause above). No WPF or application source
+    was changed in this step (changes are tools\ + server\linux\ + docs only).
+  - Release-automation self-test (`tools\Test-ReleaseAutomation.ps1`) → **184 tests |
+    PASS 184 | FAIL 0 | UNKNOWN 0 | SKIPPED 0** (exit 0).
+  - Server contract suite (`py -3 -I tests/test_contract.py`) → **74 / 0**.
+  - Protected results processor suite (`py -3 -I tests/test_disk_results_process.py`) →
+    **72 / 0**.
+  - Portable-ZIP verification suite (`py -3 -I tests/test_zip_verify.py`) → **47 / 0**.
+  - Deployment rehearsal suite (`py -3 -I tests/test_deployment_rehearsal.py`) → **142 / 0**.
+  - End-to-end 69B.2.1 behavioral suite (`py -3 -I tests/test_end_to_end_69b21.py`) →
+    **155 / 0 / 1 skipped** (the skip is E06 posix-publication-mode, Linux-only by design;
+    149 → 155 checks with the new RSA-4096 section).
+  - POSIX permission battery: NOT RUN on this Windows host (exit 2 by design); remains
+    owner-run Linux-only (server/linux/LINUX-TESTING.md).
+  - Watcher functional test: NOT RUN on this Windows host (exit 2 by design — requires
+    Linux, root and the installed isolated test host); becomes executable once the owner
+    installs the isolated test host.
+  - Installer offline plan mode (`tools\Install-IsolatedTestHost.ps1 -Mode plan`) →
+    **EXIT=0** with the correct full plan (six test suites staged including
+    test_watcher_functional.py; requests-area normalisation; watcher validation; refusal of
+    production Web-Server / 10.0.0.148).
+- **Remaining Linux-only testing:** the POSIX permission battery; the watcher functional
+  test (all three tests W01–W13); E06 posix-publication-mode; the owner-executed run of all
+  suites on the isolated Debian container. Nothing here claims Linux compatibility beyond
+  what has actually been executed.
+
+## STEP 69B.2.1 complete — critical verification-integration corrections — 2026-12-19
 
 Application version remains 1.2.1 (no increment), work on development only. No production
 connection, upload, trigger, signing or publication occurred; no production account or

@@ -11,6 +11,10 @@ paths), that:
   * a genuinely signed disposable release CAN earn PASS through the real
     trusted-verification cascade (RSA-3072/PSS-SHA256 via the installed
     OpenSSL CLI backend);
+  * an RSA-4096 disposable trust anchor authenticates an earned PASS exactly
+    like a 3072-bit one (the trust binding is key-specific, not size-specific:
+    a candidate signed by the 4096 anchor is refused under a foreign 3072
+    anchor);
   * a rehearsal request earns PASS only when the ACTUAL deployment rehearsal
     engine executed every stage inside the protected workspace;
   * engine failures roll back, failed rollbacks are reported and never PASS,
@@ -200,6 +204,7 @@ class DisposableKeyPair:
 MAIN_KEY = None       # DisposableKeyPair(3072) - the fixture trust anchor
 FOREIGN_KEY = None    # DisposableKeyPair(3072) - a DIFFERENT valid anchor
 WEAK_KEY = None        # DisposableKeyPair(2048) - below the minimum bits
+BIG_KEY = None         # DisposableKeyPair(4096) - above the minimum bits
 
 
 # ---------------------------------------------------------------------------
@@ -785,6 +790,52 @@ def t_positive_validate_earned_pass():
         check("B07.zv-all-PASS",
               all(names[n] == "PASS" for n in zv_checks),
               "a zv-* check is not PASS")
+    finally:
+        ws.cleanup()
+
+
+def t_rsa4096_trust_anchor():
+    section("R. RSA-4096 disposable trust anchor (key-size independence)")
+    if BIG_KEY is None or BIG_KEY.bits != 4096:
+        skip("R00.4096-key-present", "BIG_KEY was not generated")
+        return
+    check("R00.4096-key-size", BIG_KEY.bits == 4096,
+          "BIG_KEY.bits=%r" % BIG_KEY.bits)
+    # A candidate signed by the 4096-bit anchor must earn a full earned PASS:
+    # above-minimum key sizes change nothing in the trust binding.
+    ws = Workstation("rsa4096")
+    try:
+        fixture = CandidateFixture(BIG_KEY, b"seed-rsa4096", include_zip=True)
+        fixture.stage(ws.artifacts)
+        ws.set_trust_key(BIG_KEY.trust_xml())
+        req = fixture.request(contract.OPERATION_VALIDATE)
+        ws.put_request(req)
+        res = ws.cli(extra=ws.base_args())
+        check("R01.4096-cli-exit-0", res.returncode == 0,
+              "exit=%d stderr=%s" % (res.returncode,
+                                     res.stderr.decode("utf-8", "replace")[:300]))
+        obj = ws.result_obj(req["requestId"])
+        check("R02.4096-result-PASS", obj["result"] == contract.STATE_PASS,
+              "result=%r message=%r" % (obj.get("result"), obj.get("message")))
+        _assert_earned_pass(ws, req)
+    finally:
+        ws.cleanup()
+
+    # Negative control: the trust binding is key-specific, not size-specific -
+    # a 4096-signed candidate must NEVER be authorised by a foreign 3072-bit
+    # trust anchor.
+    ws = Workstation("rsa4096-foreign-anchor")
+    try:
+        fixture = CandidateFixture(BIG_KEY, b"seed-rsa4096-x",
+                                  include_zip=False)
+        fixture.stage(ws.artifacts)
+        ws.set_trust_key(FOREIGN_KEY.trust_xml())
+        req = fixture.request(contract.OPERATION_VALIDATE)
+        ws.put_request(req)
+        ws.cli(extra=ws.base_args())
+        check("R03.4096-foreign-anchor-never-PASS",
+              ws.verdict(req["requestId"], req)["verdict"] != contract.STATE_PASS,
+              "a foreign 3072-bit anchor authorised a 4096-signed candidate")
     finally:
         ws.cleanup()
 
@@ -1430,6 +1481,7 @@ ALL_TESTS = [
     t_forged_evidence_cannot_pass,
     t_forged_store_result_reader_refuses,
     t_positive_validate_earned_pass,
+    t_rsa4096_trust_anchor,
     t_positive_rehearsal_earned_pass,
     t_rehearsal_operations_fail_closed,
     t_engine_fault_injection,
@@ -1446,7 +1498,7 @@ ALL_TESTS = [
 
 
 def main():
-    global KEYS_DIR, MAIN_KEY, FOREIGN_KEY, WEAK_KEY
+    global KEYS_DIR, MAIN_KEY, FOREIGN_KEY, WEAK_KEY, BIG_KEY
     if OPENSSL is None:
         print("FATAL: no openssl available; the real-crypto end-to-end "
               "battery cannot run (fail closed).")
@@ -1457,7 +1509,8 @@ def main():
         MAIN_KEY = DisposableKeyPair(3072, KEYS_DIR)
         FOREIGN_KEY = DisposableKeyPair(3072, KEYS_DIR)
         WEAK_KEY = DisposableKeyPair(2048, KEYS_DIR)
-        print("disposable RSA keypairs generated (3072/3072/2048 bits)")
+        BIG_KEY = DisposableKeyPair(4096, KEYS_DIR)
+        print("disposable RSA keypairs generated (3072/3072/2048/4096 bits)")
         for test in ALL_TESTS:
             try:
                 test()

@@ -1,6 +1,45 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**Isolated test installer readiness review and hardening — STEP 69B.2.2 (2026-12-19,
+COMPLETE: development and isolated testing only).** Application version stays 1.2.1
+(no increment), NO application source modified, development branch only; NO production
+connection/account/permission change, nothing installed/enabled/published, no permanent
+accounts created, integration gate stays DISABLED, no website change, Step 69B.3 NOT
+started. Delivered: (1) systemd activation hardened in tools/Install-IsolatedTestHost.ps1
+— the ab-disk-results-writer.path watcher is now explicitly enabled and started
+immediately, every enablement/activation failure is fatal, the watcher is positively
+verified active AND enabled, the oneshot service's completion is verified with systemd
+exit-status semantics (Result=success AND ExecMainStatus=0), installation can no longer
+report success with an inactive watcher, and the existing rollback/cleanup behavior is
+preserved (including the abresults supplementary-group membership grant recorded for
+rollback). (2) NEW end-to-end watcher functional test
+(server/linux/tests/test_watcher_functional.py) proves AUTOMATIC processing through the
+actual monitored requests directory — it never invokes the processor manually (only
+read-only systemctl queries); it stages a genuine disposable-key-signed candidate AS
+abdeploy, submits the request atomically, waits for a bounded automatic terminal result,
+verifies requestId correlation, PASS state, published 0640/abrelease-read mode and the
+full earned-PASS assertion, and proves a request-only submission can never yield a
+terminal PASS. Fail-closed gates: non-Linux or non-root → exit 2 (NOT RUN), missing
+prerequisites → exit 1. (3) Installer readiness audit corrections — requests-area
+normalisation every run (2750 abdeploy:abrelease-read, setgid + default ACL d:g::r--),
+fatal traverse ACLs, phase-boundary manifest writes in do_apply, watcher checks in
+do_verify, test_watcher_functional.py added to $RequiredTests, setpriv added to the
+preflight command list; installer verified in offline plan mode (EXIT=0, correct refusal
+of production Web-Server 10.0.0.148). (4) Trust-compatibility regression coverage added
+— test_end_to_end_69b21.py now generates a FOURTH disposable keypair (RSA-4096) and
+proves key-size independence: an earned PASS under the 4096-bit anchor and refusal of a
+4096-signed candidate under a foreign 3072-bit anchor (E2E 149 → 155 checks). (5) T08
+application-test failure cause documented WITHOUT weakening the test: T08_AccessDenied
+applies a deny ACE for the current user and asserts ErrorCount>=1, but an ELEVATED session
+(verified this session via `net session`) has a token whose membership bypasses the deny
+ACE, so the assertion cannot hold — environmental, not a code defect. Verification on this
+Windows host: build 0 warnings/0 errors; app suite 61/1 (T08 environment-sensitive only);
+release-automation harness 184/184 PASS (EXIT=0); Python contract 74/0, results-processor
+72/0, zip-verify 47/0, deployment-rehearsal 142/0, E2E 155/0/1-skipped (E06 POSIX-only);
+POSIX permission battery and watcher functional test NOT RUN on Windows (exit 2 by
+design — owner-run Linux-only). STOP for owner review after Step 69B.2.2; do NOT start
+Step 69B.3 (it is NOT started here).
 **Critical verification-integration corrections — STEP 69B.2.1 (2026-12-19, COMPLETE:
 development and isolated testing only).** Application version stays 1.2.1 (no increment),
 NO application source modified, development branch only; NO production connection/account/
@@ -873,11 +912,35 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
 - (superseded 1.1.0 builds: exe SHA-256 B3A9FB6E… / zip 413D517F… — treemap-geometry build; exe SHA-256 22E04B7C… / zip 6AC0E419… — location-picker drop-down build; exe SHA-256 E5134338… / zip 7F5E208E… — checkbox-legibility build; exe SHA-256 0D156E3F… / zip 82EE29FE… — padding build; exe SHA-256 8DF56325… / zip 06547247… — bar-track-fix build; exe SHA-256 4897E1ED… / zip F0B49FA8… — folder-deletion build, 42/42 UIA; exe SHA-256 E026671F… / zip BAD0C2C2… — menu-legibility build; exe SHA-256 88D68F16… / zip 3C4D4EE8… — treemap-fix build; exe SHA-256 B0FDD15E… — first 1.1.0 build; v1.0.0 artifacts deleted — all hashes remain recorded in TEST-RESULTS.md history)
 
 ## Last successful build
-- 2026-12-18 — `dotnet build ABDiskAnalyzer.slnx -c Release` — 0 warnings, 0 errors (app + tests)
+- 2026-12-19 — `dotnet build ABDiskAnalyzer.slnx -c Release` — 0 warnings, 0 errors (app + tests)
 - Published with `-p:PublishProfile=win-x64` (mandatory — see CLAUDE.md; the uncompressed
   manual single-file build crashes at startup)
 
 ## Next action
+**Isolated test installer readiness review and hardening — STEP 69B.2.2 (2026-12-19) is
+COMPLETE (development and isolated testing only):** systemd activation hardened (path
+watcher enabled/started/verified active+enabled, fatal on any enablement failure, oneshot
+completion verified via Result=success AND ExecMainStatus=0, installation cannot report
+success with an inactive watcher, rollback/cleanup preserved); NEW watcher functional test
+(server/linux/tests/test_watcher_functional.py) proves AUTOMATIC processing through the
+real monitored requests directory with fail-closed Linux/root gates; installer audit
+corrections applied (requests-area normalisation 2750 abdeploy:abrelease-read setgid +
+default ACL, fatal traverse ACLs, phase-boundary manifest writes, watcher verification in
+do_verify, setpriv preflight, test_watcher_functional.py in $RequiredTests); RSA-4096
+disposable trust-anchor coverage added (E2E 149 → 155 checks); T08 cause documented
+(environment-sensitive elevated-session test — not weakened). Verification: build 0/0; app
+suite 61/1 (T08 environmental only); harness 184/184 EXIT=0; Python contract 74/0,
+processor 72/0, zip-verify 47/0, rehearsal 142/0, E2E 155/0/1-skipped; POSIX battery and
+watcher functional test NOT RUN on Windows (exit 2 by design); installer offline plan mode
+EXIT=0. Pending version remains 1.2.1; production remains 1.2.0; nothing prepared, signed,
+staged, validated, deployed, tagged, merged or published; the integration gate stays
+DISABLED; no production or SSH/SFTP access occurred. Next human action when ready: owner
+review of this step; then, if approved, the human-executed isolated test-container
+installation per INSTALLATION-PLAN.md §15 and the Linux-only checks (POSIX battery,
+watcher functional test) on the ABServers-Release-Test host — production Web-Server
+10.0.0.148 must never be targeted, and Step 69B.3 requires its own explicit authorization.
+STOP after Step 69B.2.2 and await owner review; do not start Step 69B.3 (it is NOT
+started here).
 **Critical verification-integration corrections — STEP 69B.2.1 (2026-12-19) is COMPLETE
 (development and isolated testing only):** the STEP 69B.2 request-only-PASS defect is
 eliminated; the protected processor now enforces the full PENDING → RUNNING → actual-operation

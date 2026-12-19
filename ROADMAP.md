@@ -140,6 +140,30 @@ the private key is held outside the repository and outside the web server.
   production connection; nothing installed, enabled or published; application version
   remains 1.2.1; Step 69B.2 is NOT described as complete until the operation-level
   integration exists on installed infrastructure (still human-executed and pending).
+- **Release automation — STEP 69B.2.2 (DONE 2026-12-19, development and isolated
+  testing only)** — isolated test installer readiness review and hardening:
+  systemd activation made fail-closed in tools/Install-IsolatedTestHost.ps1 (the
+  .path watcher is explicitly enabled and started immediately, any
+  enablement/activation failure is fatal, the watcher is verified active AND
+  enabled, the oneshot service's completion is verified via Result=success AND
+  ExecMainStatus=0, installation cannot report success with an inactive watcher,
+  rollback/cleanup preserved); NEW watcher functional test
+  (server/linux/tests/test_watcher_functional.py) proves AUTOMATIC processing
+  through the actual monitored requests directory without ever invoking the
+  processor manually (fail-closed Linux/root gates; owner-executed on the
+  isolated test host only); installer readiness audit corrections applied
+  (requests-area normalisation 2750 abdeploy:abrelease-read setgid + default
+  ACL, fatal traverse ACLs, phase-boundary manifest writes, watcher verification
+  in the verify phase, setpriv preflight, watcher test in $RequiredTests);
+  RSA-4096 disposable trust-anchor coverage added (E2E 149 → 155 checks: earned
+  PASS under the 4096 anchor, foreign 3072 anchor refuses a 4096-signed
+  candidate); T08 cause documented without weakening the test (environment-
+  sensitive elevated-session case). Installer verified in offline plan mode
+  (EXIT=0). Harness stays 184/184; app suite 61/1 (T08 environmental); contract
+  74/0, processor 72/0, zip-verify 47/0, rehearsal 142/0, E2E 155/0/1-skipped;
+  POSIX battery and watcher test NOT RUN on Windows (exit 2 by design). No
+  production connection; no SSH/SFTP; nothing installed, enabled or published;
+  application version remains 1.2.1; Step 69B.3 NOT started.
 - **Release automation — STEP 69B.3+ (PROPOSED roadmap, not started)** — recorded
   2026-12-18 as design only; each phase requires a new explicit user authorization
   before it starts. Production website facts (owner assessment 2026-12-18): the
