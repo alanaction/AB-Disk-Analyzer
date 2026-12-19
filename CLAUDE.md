@@ -180,19 +180,40 @@ map, VERSIONING.md for the versioning policy, DEPLOYMENT.md for the production t
   integration dependency (interface contract + production-script collection
   list: server\linux\INSTALLATION-PLAN.md §12) — NOT implemented, deliberately
   not fabricated.
-- Self-test: tools\Test-ReleaseAutomation.ps1 (174 tests — V1–V10, C1–C5, P1–P6, SG1–SG7,
+- Website automation roadmap (RECORDED 2026-12-18 — DESIGN ONLY; no website
+  change is made before its own phase authorization): production website is static
+  HTML maintained under the webadmin account (root /var/www/abservers.com/, product
+  page /var/www/abservers.com/tools/disk-analyzer/index.html, public URL
+  https://abservers.com/tools/disk-analyzer/; nine WebP screenshots; MiniRack
+  deferred — never restored to the homepage without owner approval). Phases:
+  STEP 69B.2 (authenticated ZIP validation + deployment rehearsal), 69B.3
+  (version-controlled website source + auto-generated release content: version,
+  date, EXE/ZIP URLs, sizes, SHA-256s, What's New, notes, history, homepage
+  metadata, SEO — rendered from the SIGNED manifest per
+  SERVER-INTEGRATION-CONTRACT.md §4), 69B.4 (unified production publication with
+  website content in rehearsal/backup/verification/rollback), 69C (end-to-end
+  release integration testing), 70 (official v1.2.1 publication). Standing rules:
+  every future release includes a website review step; previous-version downloads
+  preserved; screenshots NEVER fabricated (owner-provided or an approved automated
+  capture with a controlled demonstration dataset); local preview before
+  publication; unrelated website content protected; no unrestricted production
+  website access for Claude; production publication always requires explicit human
+  authorization. See ROADMAP.md + RELEASE-AUTOMATION.md §4a.
+- Self-test: tools\Test-ReleaseAutomation.ps1 (178 tests — V1–V10, C1–C5, P1–P6, SG1–SG7,
   EV1–EV7 executable-version comparison, S1–S36 staging incl. failure-recovery,
   fail-closed listing, trigger preservation and Windows OpenSSH client listing shapes
-  + final size-verification recovery routing, MG1–MG9 release manager, WF1–WF20
+  + final size-verification recovery routing, MG1–MG9 release manager, WF1–WF22
   fail-closed guided workflow (pending external stages, dependency invalidation,
   corrupt-state quarantine, strict verification, identity-evidence preservation across
-  resumes, forged-state refusal), RS1–RS9 signing-receipt parser fail-closed battery +
+  resumes, forged-state refusal, WF21–WF22 interrupted-staging crash-window recovery),
+  RS1–RS9 signing-receipt parser fail-closed battery +
   ISE signing refusal, TP1–TP20 production HTTPS
   verification + canonical ZIP URL contract + strict-mode candidate/product-page
-  evidence escalation, SR1–SR20 protected server status client (disabled-by-default
+  evidence escalation, SR1–SR22 protected server status client (disabled-by-default
   gate, identity correlation, operation separation, malformed/oversized refusal,
   legacy informational-only, bounded polling, gate enable/disable, SR19–SR20
-  independent rehearsal correlation + end-to-end IncludeZip propagation), JR1–JR15
+  independent rehearsal correlation + end-to-end IncludeZip propagation, SR21–SR22
+  durable per-requestId correlation records), JR1–JR15
   interrupted staging journal (unresolved journal blocks staging, INTENT positive-
   proof clearing, human reconciliation quarantine, forged-state refusal, full
   recovery chain, JR11–JR15 evidence-based reconciliation — authoritative-result

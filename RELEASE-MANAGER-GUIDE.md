@@ -166,3 +166,22 @@ never as PASS.
   portable ZIP; ZIP trust is PROPOSED (SERVER-INTEGRATION-CONTRACT.md §3, Step 69B).
   Until then, ZIP verification establishes transport integrity and that the embedded exe
   matches the authenticated standalone executable - nothing more.
+
+## 7. Website automation roadmap (PROPOSED - design only)
+
+Recorded 2026-12-18 (ROADMAP.md and RELEASE-AUTOMATION.md §4a). The production
+website is static HTML maintained under the webadmin account (product page
+/var/www/abservers.com/tools/disk-analyzer/index.html, public URL
+https://abservers.com/tools/disk-analyzer/). Planned phases: 69B.2 (authenticated ZIP
+validation + deployment rehearsal), 69B.3 (version-controlled website source +
+auto-generated release content on the product page and homepage metadata, rendered
+from the SIGNED manifest with a field whitelist), 69B.4 (unified production
+publication with website content in rehearsal/backup/verification/rollback), 69C
+(end-to-end release integration testing), 70 (official v1.2.1 publication). Every
+future release will include a website review step once 69B.3 lands. Standing rules:
+previous-version downloads preserved; screenshots never fabricated (owner-provided or
+an approved automated capture with a controlled demonstration dataset); local preview
+before any publication; unrelated website content protected; no unrestricted
+production website access for automation; production publication always requires
+explicit human authorization. NO website change is made in any phase before its own
+authorization - this roadmap entry is design only.

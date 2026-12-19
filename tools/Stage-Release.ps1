@@ -467,6 +467,20 @@ $journalPath    = Join-Path $workspace 'staging-operation.json'
 $journalHistory = Join-Path $workspace 'staging-operations.jsonl'
 $journalStates  = @('INTENT', 'UPLOADS_DONE', 'FINALS_VERIFIED', 'REQUEST_SENT', 'TRIGGER_CREATED', 'COMPLETED')
 
+# ---------- durable per-request correlation records (STEP 69B.1.2 section 3) --------
+#
+# The single-file journal is REPLACED by every new staging operation, so a later
+# operation would otherwise destroy the correlation identity of an earlier one
+# (e.g. starting a rehearsal replaces the active validate journal). Every
+# operation therefore ALSO writes a durable, independently retrievable record to
+# {workspace}\correlation\<requestId>.json. Records are NEVER deleted - not by
+# staging, not by reconciliation, not by quarantine - so incomplete and
+# interrupted operations retain their identity forever. Like the journal, the
+# records are LOCAL FACTS ONLY: a record (even at state COMPLETED) never claims
+# or establishes server-side success; only an independently retrieved protected
+# server result can do that.
+$correlationDir = Join-Path $workspace 'correlation'
+
 function Read-StagingJournal {
     <# Returns the journal object, or $null when absent. A MALFORMED journal is
        returned as a sentinel with Malformed=$true (fail closed: treated as
@@ -503,6 +517,27 @@ function Append-StagingHistory {
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $line = ($Record | ConvertTo-Json -Depth 8 -Compress)
     [System.IO.File]::AppendAllText($journalHistory, $line + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Write-CorrelationRecordAtomic {
+    <#
+        STEP 69B.1.2 section 3: durable, independently retrievable correlation
+        record {workspace}\correlation\<requestId>.json. Atomic durable
+        replacement (unique temp + flush-to-disk + same-volume rename), keyed by
+        the operation's EXACT request ID, so validation and rehearsal identities
+        survive independently of the replaced single-file journal. Records are
+        NEVER deleted (including records stuck at INTENT or any interrupted
+        state) and are LOCAL FACTS ONLY - they never establish server success.
+    #>
+    param([Parameter(Mandatory = $true)][pscustomobject]$Journal)
+    if (-not (Test-Path -LiteralPath $correlationDir)) { New-Item -ItemType Directory -Path $correlationDir -Force | Out-Null }
+    $recordPath = Join-Path $correlationDir ([string]$Journal.requestId + '.json')
+    $json = $Journal | ConvertTo-Json -Depth 8
+    $tmp = $recordPath + '.tmp-' + [Guid]::NewGuid().ToString('N')
+    Write-TextNoBom -Path $tmp -Text $json
+    $fs = [System.IO.File]::Open($tmp, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try { $fs.Flush($true) } finally { $fs.Dispose() }
+    Move-Item -LiteralPath $tmp -Destination $recordPath -Force
 }
 
 function New-StagingJournal {
@@ -548,6 +583,9 @@ function Set-JournalState {
     $Journal.history = @($Journal.history) + @([pscustomobject]@{ state = $NewState; utc = $now })
     Write-StagingJournalAtomic -Journal $Journal
     Append-StagingHistory -Record $Journal
+    # STEP 69B.1.2 section 3: keep the durable per-request correlation record in
+    # step with every journal transition (records are never deleted).
+    Write-CorrelationRecordAtomic -Journal $Journal
     Write-Host ("  [journal] state={0} requestId={1}" -f $NewState, $Journal.requestId) -ForegroundColor DarkGray
 }
 
@@ -720,6 +758,9 @@ Assert-JournalGate
 $journalObj = New-StagingJournal -Operation $operationName -RequestId $operationRequestId -Version $targetVersion -IncludeZip ([bool]$IncludeZip) -Identity $operationIdentity
 Write-StagingJournalAtomic -Journal $journalObj
 Append-StagingHistory -Record $journalObj
+# STEP 69B.1.2 section 3: the durable correlation record for THIS request ID is
+# written at INTENT and updated on every transition; it outlives the journal.
+Write-CorrelationRecordAtomic -Journal $journalObj
 Write-Host ("  [journal] state=INTENT requestId={0} operation={1} (written before the first externally visible SFTP operation)" -f $operationRequestId, $operationName) -ForegroundColor DarkGray
 
 Write-Host 'Inspecting the remote staging directory (existing contents are handled explicitly, never assumed away) ...'

@@ -2818,6 +2818,119 @@ Invoke-Test 'WF20 the staging gate refuses a non-interactive session' {
     return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
 }
 
+Invoke-Test 'WF21 crash-window: a COMPLETED validate journal resumes at server-validation WITHOUT repeating the upload' {
+    # STEP 69B.1.2 section 4: Stage-Release finishes the upload and the journal is
+    # COMPLETED, but the guided workflow terminates before recording the 'stage'
+    # completion. The next guided invocation must detect this BEFORE offering or
+    # performing another upload: zero SFTP traffic, journal untouched, remote state
+    # unchanged, and the workflow pauses at server-validation (exit 3) because a
+    # completed transfer is never server validation.
+    $ctx = New-StagingTestContext 'wf21'
+    Set-StubEnv 'normal' $ctx.Remote ''
+    $head = Initialize-FixtureGit $ctx.Fx
+    $r1 = Invoke-Tool 'Stage-Release.ps1' (@($ctx.Common))
+    $problems = @()
+    if ($r1.Exit -ne 0) {
+        return @{ Status = 'FAIL'; Detail = ("staging run exit {0}; tail: {1}" -f $r1.Exit, (@($r1.Output -split "`r`n" | Where-Object { $_.Trim() } | Select-Object -Last 1))) }
+    }
+    $journalPath = Join-Path $ctx.Ws 'staging-operation.json'
+    if (-not (Test-Path -LiteralPath $journalPath)) { return @{ Status = 'FAIL'; Detail = 'no staging journal exists after a successful staging run' } }
+    # Record the REAL candidate identities so the seeded workflow state revalidates
+    # cleanly (any drift would invalidate stages and mask the crash-window path).
+    $exeSha = Get-Sha256Hex (Join-Path $ctx.Ws '1.2.0\ABDiskAnalyzer-1.2.0.exe')
+    $manifestSha = Get-Sha256Hex (Join-Path $ctx.Ws '1.2.0\latest.json')
+    $sigSha = Get-Sha256Hex (Join-Path $ctx.Ws '1.2.0\latest.json.sig')
+    # The seeded state claims the 'sign' stage completed, and the STEP 69A.2
+    # evidence map requires REAL signing-receipt evidence for it: without a
+    # receipt file on disk whose hash is recorded, the fail-closed gate
+    # truncates at 'sign' and masks the crash-window path under test.
+    $receiptPath = Join-Path $ctx.Ws '1.2.0\SIGNING-RECEIPT.txt'
+    Write-TextNoBom -Path $receiptPath -Text (New-SyntheticSigningReceiptText $manifestSha $exeSha '' $sigSha)
+    $fields = @{ baselineVersion = '1.1.0'; sourceCommit = $head; exeSha256 = $exeSha; manifestSha256 = $manifestSha; signatureSha256 = $sigSha; signingReceiptSha256 = (Get-Sha256Hex $receiptPath); includeZip = 'false' }
+    Seed-WorkflowState $ctx.Ws (Get-StagePrefix 13) $fields
+    # Snapshot the externally visible state BEFORE the guided run.
+    $beforeRemote = @(Get-ChildItem -LiteralPath (Get-StubStagedDir) -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name } | Sort-Object)
+    $journalHash = Get-Sha256Hex $journalPath
+    $log = Join-Path $fixtureRoot 'wf21-sftp.log'
+    if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log -Force }
+    Set-StubEnv 'normal' $ctx.Remote $log
+    $r = Invoke-Tool 'Manage-Release.ps1' (@('-Action', 'guided') + $ctx.Common)
+    if ($r.Exit -ne 3) { $problems += ("exit {0}; expected 3 (halted-pending-external-confirmation)" -f $r.Exit) }
+    if ($r.Output -notmatch 'Crash-window detection') { $problems += 'no crash-window detection notice' }
+    if ($r.Output -notmatch 'The upload will NOT repeat') { $problems += 'missing the explicit no-repeat-upload statement' }
+    if ($r.Output -notmatch "Workflow PAUSED at stage 'server-validation'") { $problems += 'workflow did not pause at server-validation' }
+    if (@([regex]::Matches($r.Output, '\[done\]')).Count -ne 13) { $problems += ("{0} [done] line(s); expected 13" -f @([regex]::Matches($r.Output, '\[done\]')).Count) }
+    if (Test-Path -LiteralPath $log) { $problems += 'the sftp stub was contacted during the guided run (duplicate upload would be visible here)' }
+    $afterRemote = @(Get-ChildItem -LiteralPath (Get-StubStagedDir) -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name } | Sort-Object)
+    if (($afterRemote -join ',') -ne ($beforeRemote -join ',')) { $problems += 'the remote staging contents changed during the guided run' }
+    if ((Get-Sha256Hex $journalPath) -ne $journalHash) { $problems += 'the staging journal was modified by the guided run' }
+    $got = @(Read-WorkflowStateCompleted $ctx.Ws)
+    if (($got -join ',') -ne ((Get-StagePrefix 14) -join ',')) { $problems += ("state completedStages = '{0}'" -f ($got -join ',')) }
+    $hist = @(Read-HistoryLines $ctx.Ws)
+    if (@($hist | Where-Object { $_.operation -eq 'guided-workflow' -and $_.result -eq 'Pending' }).Count -ne 1) { $problems += 'expected exactly one guided-workflow Pending history line' }
+    $recs = @(Read-ValidationRequests $ctx.Ws)
+    if ($recs.Count -ne 1) { $problems += ("{0} validation request record(s); expected exactly 1" -f $recs.Count) }
+    elseif ([string]$recs[0].status -ne 'PENDING' -or [string]$recs[0].kind -ne 'server-validation') { $problems += 'the validation request record is not PENDING server-validation' }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'COMPLETED journal detected before any upload; zero stub traffic; remote state and journal untouched; workflow paused at server-validation (exit 3)' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'WF22 crash-window: contradictory journal evidence pauses at the stage gate without uploading' {
+    # STEP 69B.1.2 section 4: the COMPLETED journal's identity CONTRADICTS the current
+    # candidate (tampered EXE hash). The evidence is insufficient to establish the
+    # previous transfer: nothing is inferred, no upload repeats automatically, and the
+    # workflow pauses at the 'stage' gate for human reconciliation (exit 3).
+    $ctx = New-StagingTestContext 'wf22'
+    Set-StubEnv 'normal' $ctx.Remote ''
+    $head = Initialize-FixtureGit $ctx.Fx
+    $r1 = Invoke-Tool 'Stage-Release.ps1' (@($ctx.Common))
+    $problems = @()
+    if ($r1.Exit -ne 0) {
+        return @{ Status = 'FAIL'; Detail = ("staging run exit {0}; tail: {1}" -f $r1.Exit, (@($r1.Output -split "`r`n" | Where-Object { $_.Trim() } | Select-Object -Last 1))) }
+    }
+    $journalPath = Join-Path $ctx.Ws 'staging-operation.json'
+    if (-not (Test-Path -LiteralPath $journalPath)) { return @{ Status = 'FAIL'; Detail = 'no staging journal exists after a successful staging run' } }
+    $exeSha = Get-Sha256Hex (Join-Path $ctx.Ws '1.2.0\ABDiskAnalyzer-1.2.0.exe')
+    $manifestSha = Get-Sha256Hex (Join-Path $ctx.Ws '1.2.0\latest.json')
+    $sigSha = Get-Sha256Hex (Join-Path $ctx.Ws '1.2.0\latest.json.sig')
+    # The seeded state claims the 'sign' stage completed, and the STEP 69A.2
+    # evidence map requires REAL signing-receipt evidence for it: without a
+    # receipt file on disk whose hash is recorded, the fail-closed gate
+    # truncates at 'sign' and masks the crash-window path under test.
+    $receiptPath = Join-Path $ctx.Ws '1.2.0\SIGNING-RECEIPT.txt'
+    Write-TextNoBom -Path $receiptPath -Text (New-SyntheticSigningReceiptText $manifestSha $exeSha '' $sigSha)
+    $fields = @{ baselineVersion = '1.1.0'; sourceCommit = $head; exeSha256 = $exeSha; manifestSha256 = $manifestSha; signatureSha256 = $sigSha; signingReceiptSha256 = (Get-Sha256Hex $receiptPath); includeZip = 'false' }
+    Seed-WorkflowState $ctx.Ws (Get-StagePrefix 13) $fields
+    # Tamper the journal's identity: it no longer matches the candidate on disk.
+    $doc = [System.IO.File]::ReadAllText($journalPath) | ConvertFrom-Json
+    $doc.identity.exeSha256 = 'a' * 64
+    Write-TextNoBom -Path $journalPath -Text ($doc | ConvertTo-Json -Depth 8)
+    $beforeRemote = @(Get-ChildItem -LiteralPath (Get-StubStagedDir) -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name } | Sort-Object)
+    $journalHash = Get-Sha256Hex $journalPath
+    $log = Join-Path $fixtureRoot 'wf22-sftp.log'
+    if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log -Force }
+    Set-StubEnv 'normal' $ctx.Remote $log
+    $r = Invoke-Tool 'Manage-Release.ps1' (@('-Action', 'guided') + $ctx.Common)
+    if ($r.Exit -ne 3) { $problems += ("exit {0}; expected 3 (halted-pending-external-confirmation)" -f $r.Exit) }
+    if ($r.Output -notmatch 'CONTRADICTS') { $problems += 'no contradiction notice for the insufficient evidence' }
+    if ($r.Output -notmatch 'nothing is inferred') { $problems += 'missing the nothing-is-inferred statement' }
+    if ($r.Output -notmatch "Workflow PAUSED at stage 'stage'") { $problems += 'workflow did not pause at the stage gate' }
+    if (@([regex]::Matches($r.Output, '\[done\]')).Count -ne 13) { $problems += ("{0} [done] line(s); expected 13" -f @([regex]::Matches($r.Output, '\[done\]')).Count) }
+    if (Test-Path -LiteralPath $log) { $problems += 'the sftp stub was contacted during the guided run' }
+    $afterRemote = @(Get-ChildItem -LiteralPath (Get-StubStagedDir) -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name } | Sort-Object)
+    if (($afterRemote -join ',') -ne ($beforeRemote -join ',')) { $problems += 'the remote staging contents changed during the guided run' }
+    if ((Get-Sha256Hex $journalPath) -ne $journalHash) { $problems += 'the staging journal was modified by the guided run' }
+    $got = @(Read-WorkflowStateCompleted $ctx.Ws)
+    if (($got -join ',') -ne ((Get-StagePrefix 13) -join ',')) { $problems += ("state completedStages = '{0}'" -f ($got -join ',')) }
+    $hist = @(Read-HistoryLines $ctx.Ws)
+    if (@($hist | Where-Object { $_.operation -eq 'guided-workflow' -and $_.result -eq 'Pending' }).Count -ne 1) { $problems += 'expected exactly one guided-workflow Pending history line' }
+    if (@($hist | Where-Object { $_.operation -eq 'stage' }).Count -ne 0) { $problems += 'a stage history line was written although the evidence was insufficient' }
+    $recs = @(Read-ValidationRequests $ctx.Ws)
+    if ($recs.Count -ne 0) { $problems += ("{0} validation request record(s); the workflow never reached the external stage" -f $recs.Count) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'contradictory journal evidence paused the workflow at the stage gate; zero stub traffic; nothing inferred, no upload repeated' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
 # ---------- deployment approval summary tests (Step 69A.2 section 2) ----------------------------
 # RS1-RS8 exercise Show-ApprovalSummary's receipt contract: a valid synthetic receipt
 # approves; every receipt defect (missing file, missing/duplicate/malformed field,
@@ -4427,6 +4540,128 @@ Invoke-Test 'SR20 -IncludeZip propagates end-to-end: both correlated requests ca
     foreach ($n in @('VALIDATE', 'DEPLOY-DRYRUN')) { if ($files -notcontains $n) { $problems += "remote staging dir is missing trigger: $n" } }
     if ($files -contains 'DEPLOY') { $problems += 'DEPLOY trigger exists (must never happen)' }
     if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'both correlated requests carry the ZIP identity; IncludeZip survives manager and rehearsal paths' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'SR21 durable correlation records keep validation and rehearsal identities independent' {
+    # STEP 69B.1.2 section 3: every staging operation writes a durable per-requestId
+    # record that OUTLIVES the replaced single-file journal. A completed validation
+    # followed by a rehearsal must leave BOTH identities independently resolvable, and
+    # neither status action may be destroyed by the other. Records are never deleted.
+    $ctx = New-StagingTestContext 'sr21'
+    Set-StubEnv 'normal' $ctx.Remote ''
+    $r1 = Invoke-Tool 'Stage-Release.ps1' (@($ctx.Common))
+    $r2 = Invoke-Tool 'Stage-Release.ps1' (@($ctx.Common) + @('-Rehearse'))
+    $problems = @()
+    if ($r1.Exit -ne 0) { $problems += ("validate staging exit {0}" -f $r1.Exit) }
+    if ($r2.Exit -ne 0) { $problems += ("rehearsal staging exit {0}" -f $r2.Exit) }
+    if ($problems.Count -gt 0) { return @{ Status = 'FAIL'; Detail = ($problems -join '; ') } }
+    $corrDir = Join-Path $ctx.Ws 'correlation'
+    $files = @(Get-ChildItem -LiteralPath $corrDir -File -ErrorAction SilentlyContinue)
+    if ($files.Count -ne 2) { return @{ Status = 'FAIL'; Detail = ("expected exactly 2 correlation records; saw {0}" -f $files.Count) } }
+    $records = @{}
+    foreach ($f in $files) {
+        if ($f.Name -notmatch '^([0-9a-f]{32})\.json$') { $problems += ("untrusted record file name: {0}" -f $f.Name); continue }
+        $rid = $Matches[1]
+        if ($records.ContainsKey($rid)) { $problems += ("duplicate record file name: {0}" -f $f.Name); continue }
+        try { $records[$rid] = (Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json) }
+        catch { $problems += ("record {0} is not valid JSON" -f $f.Name) }
+        if ($records.ContainsKey($rid) -and ([string]$records[$rid].requestId -cne $rid)) { $problems += ("record {0}: the requestId property does not match the file name" -f $rid) }
+    }
+    if ($records.Count -ne 2) { return @{ Status = 'FAIL'; Detail = ($problems -join '; ') } }
+    $validateRid = @($records.Keys | Where-Object { [string]$records[$_].operation -ceq 'validate' })
+    $rehearsalRid = @($records.Keys | Where-Object { [string]$records[$_].operation -ceq 'rehearsal' })
+    if ($validateRid.Count -ne 1 -or $rehearsalRid.Count -ne 1) {
+        return @{ Status = 'FAIL'; Detail = ("expected exactly 1 validate + 1 rehearsal record; saw {0} validate / {1} rehearsal" -f $validateRid.Count, $rehearsalRid.Count) }
+    }
+    $validateRid = [string]$validateRid[0]; $rehearsalRid = [string]$rehearsalRid[0]
+    if ($validateRid -ceq $rehearsalRid) { $problems += 'the two operations reused the same requestId' }
+    $exeSha = Get-Sha256Hex (Join-Path $ctx.Ws '1.2.0\ABDiskAnalyzer-1.2.0.exe')
+    $manifestSha = Get-Sha256Hex (Join-Path $ctx.Ws '1.2.0\latest.json')
+    $sigSha = Get-Sha256Hex (Join-Path $ctx.Ws '1.2.0\latest.json.sig')
+    foreach ($rid in @($validateRid, $rehearsalRid)) {
+        $rec = $records[$rid]
+        if ([string]$rec.version -cne '1.2.0') { $problems += ("record {0}: version '{1}'" -f $rid, [string]$rec.version) }
+        if ([string]$rec.includeZip -cne 'False' -and $rec.includeZip -ne $false) { $problems += ("record {0}: includeZip must be false for a no-ZIP staging run" -f $rid) }
+        if ([string]$rec.state -cne 'COMPLETED') { $problems += ("record {0}: state '{1}'" -f $rid, [string]$rec.state) }
+        if ([string]$rec.identity.exeSha256 -cne $exeSha) { $problems += ("record {0}: exe identity does not match the candidate" -f $rid) }
+        if ([string]$rec.identity.manifestSha256 -cne $manifestSha) { $problems += ("record {0}: manifest identity does not match the candidate" -f $rid) }
+        if ([string]$rec.identity.signatureSha256 -cne $sigSha) { $problems += ("record {0}: signature identity does not match the candidate" -f $rid) }
+        if (-not [string]::IsNullOrEmpty([string]$rec.identity.zipSha256)) { $problems += ("record {0}: a no-ZIP run must not carry a ZIP identity" -f $rid) }
+    }
+    # INDEPENDENCE PROOF: the active journal now describes the REHEARSAL operation (it
+    # replaced the validate journal), yet the validation query must still resolve the
+    # validate identity from the durable records and establish a correlated PASS.
+    Set-ServerIntegrationGateFixture $ctx.Ws $true
+    $results = Get-StubResultsDir
+    New-Item -ItemType Directory -Path $results -Force | Out-Null
+    Write-TextNoBom -Path (Join-Path $results ('result-' + $validateRid + '.json')) -Text (New-ServerResultDoc -RequestId $validateRid -Operation 'validate' -ManifestSha256 $manifestSha -SignatureSha256 $sigSha -ExeSha256 $exeSha)
+    $rv = Invoke-ManagerActionWithStub 'validation-status' $ctx.Ws $ctx.Fx
+    if ($rv.Exit -ne 0) { $problems += ("validation-status exit {0}" -f $rv.Exit) }
+    if ($rv.Output -notmatch 'DURABLE RECORDS') { $problems += 'validation status did not resolve from the durable records' }
+    if ($rv.Output -notmatch ([regex]::Escape('PASS: server validation completed for the EXACT requested identity (requestId=' + $validateRid + ')'))) { $problems += 'the correlated validation PASS was not established for the exact identity' }
+    # The rehearsal query stays independently functional: it resolves the REHEARSAL
+    # identity and never borrows the validate operation's result.
+    $rh = Invoke-ManagerActionWithStub 'rehearsal-status' $ctx.Ws $ctx.Fx
+    if ($rh.Exit -ne 0) { $problems += ("rehearsal-status exit {0}" -f $rh.Exit) }
+    if ($rh.Output -notmatch 'DURABLE RECORDS') { $problems += 'rehearsal status did not resolve from the durable records' }
+    if ($rh.Output -match 'EXACT requested identity') { $problems += 'the validate-operation result satisfied the rehearsal query' }
+    # Explicit request-ID lookup: real records found; unknown/invalid refused.
+    $lv = Invoke-ManagerActionWithStub 'correlation-lookup' $ctx.Ws $ctx.Fx @('-RequestId', $validateRid)
+    if ($lv.Exit -ne 0 -or $lv.Output -notmatch 'LOCAL FACT ONLY') { $problems += 'lookup of the validate record did not succeed with the LOCAL FACT notice' }
+    $lh = Invoke-ManagerActionWithStub 'correlation-lookup' $ctx.Ws $ctx.Fx @('-RequestId', $rehearsalRid)
+    if ($lh.Exit -ne 0 -or $lh.Output -notmatch 'LOCAL FACT ONLY') { $problems += 'lookup of the rehearsal record did not succeed with the LOCAL FACT notice' }
+    $lu = Invoke-ManagerActionWithStub 'correlation-lookup' $ctx.Ws $ctx.Fx @('-RequestId', ('f' * 32))
+    if ($lu.Exit -eq 0) { $problems += 'an unknown requestId was treated as found' }
+    $li = Invoke-ManagerActionWithStub 'correlation-lookup' $ctx.Ws $ctx.Fx @('-RequestId', 'not-a-valid-id')
+    if ($li.Exit -eq 0) { $problems += 'an invalid requestId format was not refused' }
+    # Records are NEVER deleted - both still exist after every lookup/status action.
+    $final = @(Get-ChildItem -LiteralPath $corrDir -File -ErrorAction SilentlyContinue)
+    if ($final.Count -ne 2) { $problems += ("correlation records were deleted: {0} remain" -f $final.Count) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'validate + rehearsal identities survive independently; both status actions functional; lookups fail closed; records never deleted' } }
+    return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
+}
+
+Invoke-Test 'SR22 malformed and foreign correlation records are never evidence; valid records resolve' {
+    # STEP 69B.1.2 section 3: a record whose name does not match its requestId property
+    # is MALFORMED, a foreign child name is UNEXPECTED - both are warned about and never
+    # trusted, while the one valid record still resolves and can carry a correlated
+    # PASS. Nothing is silently deleted.
+    $f = Get-ManagerFixtureArgs 'sr22'
+    Set-StubEnv 'normal' (Join-Path $fixtureRoot 'sr22-remote') ''
+    Set-ServerIntegrationGateFixture $f.Ws $true
+    $corrDir = Join-Path $f.Ws 'correlation'
+    New-Item -ItemType Directory -Path $corrDir -Force | Out-Null
+    $rid1 = '1' * 32   # valid record: name matches the requestId property
+    $rid2 = '2' * 32   # file named after rid2 but the property says rid3 -> MALFORMED
+    $rid3 = '3' * 32   # referenced only inside the malformed record; no file of its own
+    Write-TextNoBom -Path (Join-Path $corrDir ($rid1 + '.json')) -Text (New-ServerJournalDoc -RequestId $rid1 -State 'COMPLETED')
+    Write-TextNoBom -Path (Join-Path $corrDir ($rid2 + '.json')) -Text (New-ServerJournalDoc -RequestId $rid3)
+    Write-TextNoBom -Path (Join-Path $corrDir 'not-a-valid-id.json') -Text '{}'
+    $results = Get-StubResultsDir
+    New-Item -ItemType Directory -Path $results -Force | Out-Null
+    Write-TextNoBom -Path (Join-Path $results ('result-' + $rid1 + '.json')) -Text (New-ServerResultDoc -RequestId $rid1 -Operation 'validate')
+    $r = Invoke-ManagerActionWithStub 'validation-status' $f.Ws $f.Fx
+    $problems = @()
+    if ($r.Exit -ne 0) { $problems += ("validation-status exit {0}" -f $r.Exit) }
+    if ($r.Output -notmatch 'MALFORMED correlation record') { $problems += 'the name/property-mismatched record was not reported as MALFORMED' }
+    if ($r.Output -notmatch 'unexpected child name') { $problems += 'the foreign child name was not reported' }
+    if ($r.Output -notmatch 'DURABLE RECORDS') { $problems += 'the valid record did not resolve' }
+    if ($r.Output -notmatch ([regex]::Escape('PASS: server validation completed for the EXACT requested identity (requestId=' + $rid1 + ')'))) { $problems += 'the correlated PASS for the valid record was not established' }
+    # Lookups: the valid record is found; the malformed one and an absent one are NOT
+    # success; an invalid format is refused.
+    $l1 = Invoke-ManagerActionWithStub 'correlation-lookup' $f.Ws $f.Fx @('-RequestId', $rid1)
+    if ($l1.Exit -ne 0 -or $l1.Output -notmatch 'LOCAL FACT ONLY') { $problems += 'lookup of the valid record did not succeed' }
+    $l2 = Invoke-ManagerActionWithStub 'correlation-lookup' $f.Ws $f.Fx @('-RequestId', $rid2)
+    if ($l2.Exit -eq 0 -or $l2.Output -match 'LOCAL FACT ONLY') { $problems += 'the malformed record was treated as found evidence' }
+    $l3 = Invoke-ManagerActionWithStub 'correlation-lookup' $f.Ws $f.Fx @('-RequestId', $rid3)
+    if ($l3.Exit -eq 0) { $problems += 'an absent record (rid3 has no file) was treated as found' }
+    $l4 = Invoke-ManagerActionWithStub 'correlation-lookup' $f.Ws $f.Fx @('-RequestId', 'ZZ-ZZ')
+    if ($l4.Exit -eq 0) { $problems += 'an invalid requestId format was not refused' }
+    # Nothing is deleted or quarantined away by these read-only actions.
+    $final = @(Get-ChildItem -LiteralPath $corrDir -File -ErrorAction SilentlyContinue)
+    if ($final.Count -ne 3) { $problems += ("correlation children changed: {0} remain (expected 3)" -f $final.Count) }
+    if ($problems.Count -eq 0) { return @{ Status = 'PASS'; Detail = 'malformed + foreign records warned and never trusted; the valid record resolves to a correlated PASS; lookups fail closed; nothing deleted' } }
     return @{ Status = 'FAIL'; Detail = ($problems -join '; ') }
 }
 

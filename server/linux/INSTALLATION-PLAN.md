@@ -95,6 +95,24 @@ confirmed production validation unit runs `ProtectSystem=strict` with EMPTY
 `ReadWritePaths`/`ReadOnlyPaths`, consistent with a read-only validation role;
 this plan does not change it.
 
+**ACL design for protected-area read access (Step 69B.1.2 section 2 — documented
+here and reproduced live by `tests\test_posix_permissions.py`):** `abdeploy`'s
+read access to the protected area is granted through the dedicated read-only group
+`abrelease-read`, never world bits. The two staging parents keep their production
+owner/group modes (0750 abdeploy:abdeploy) and receive TRAVERSE-ONLY named-group
+ACL entries (`setfacl -m g:abrelease-read:--x` on `staging/` and
+`staging/disk-analyzer/`) — execute only, no read bit — so `abresults` members can
+walk the path to a known child but can never LIST or enumerate either staging
+directory or read unrelated staged content. `requests/` is created setgid (2750,
+abdeploy:abrelease-read) so the kernel assigns EVERY uploaded file the directory's
+group regardless of the creating process's primary group (a non-setgid directory
+never does this — the design never relies on that), and it additionally carries a
+default ACL (`d:g::r--`) so uploaded requests are group-readable umask-proof as
+defence in depth. No world bits are granted anywhere; unrelated identities have no
+access. POSIX ACL support requires the Debian `acl` package (`setfacl`/`getfacl`;
+kernel support is built into Debian kernels). The production permission-requirement
+levels are never weakened by this design.
+
 **Capacity (confirmed 2026-12-18):** 25 GB total / 24 GB available, with
 staging, website and deployment backups all sharing the SAME filesystem. Every
 new path in this plan lives on that filesystem. The design keeps the protected

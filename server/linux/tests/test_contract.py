@@ -503,7 +503,18 @@ def test_concurrency():
             check("CC6c publication group rejects blank name", False)
         except store.ResultStoreError:
             check("CC6c publication group rejects blank name", True)
-        store.configure_publication_permissions(0o640, "1003")
+        # CC6d: the publication policy must be enforceable by ANY unprivileged
+        # account, so the group is the EXECUTING account's own permitted group:
+        # on POSIX that is the process's primary GID (os.getgid()) - an
+        # unprivileged process may always chown a file it owns to a group it
+        # belongs to, including its own primary group. This suite previously
+        # hardcoded a foreign GID ("1003"), which made os.chown fail with EPERM
+        # on unprivileged Linux hosts where that GID is not the executing
+        # account's group (Step 69B.1.2 portability fix). Off-POSIX the
+        # configured policy fails closed by design regardless of the group
+        # value, so a fixed placeholder keeps the branch symmetric.
+        permitted_group = os.getgid() if os.name == "posix" else 1003
+        store.configure_publication_permissions(0o640, permitted_group)
         store_e = os.path.join(tmp, "cc6")
         os.makedirs(store_e)
         try:
@@ -534,6 +545,131 @@ def test_concurrency():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ---------------------------------------------------------------------------
+# PB group: publication policy portability and fail-closed normalization
+# (Step 69B.1.2 section 1)
+# ---------------------------------------------------------------------------
+
+def test_publication_portability():
+    section("PB: publication portability and fail-closed normalization")
+    tmp = tempfile.mkdtemp(prefix="abda-pb-")
+    try:
+        # PB1: an unresolvable publication group is never guessed - resolution
+        # fails closed with the documented ResultStoreError (KeyError on POSIX,
+        # ImportError where the grp module does not exist: both normalize).
+        try:
+            store._resolve_group_gid("no-such-group-abda")
+            check("PB1 unresolvable publication group fails closed", False)
+        except store.ResultStoreError:
+            check("PB1 unresolvable publication group fails closed", True)
+
+        # PB2: a write under a policy naming an unresolvable group fails closed
+        # with ResultStoreError; nothing is published and no temp litter remains.
+        store_f = os.path.join(tmp, "pb2")
+        os.makedirs(store_f)
+        store.configure_publication_permissions(0o640, "no-such-group-abda")
+        try:
+            store.write_initial_result(store_f, make_request(request_id="1" * 32))
+            check("PB2 write with an unresolvable group fails closed", False)
+        except store.ResultStoreError:
+            check("PB2 write with an unresolvable group fails closed", True)
+        finally:
+            store.configure_publication_permissions(None, None)
+        litter = [n for n in os.listdir(store_f)
+                  if n.startswith(".ab-tmp-")
+                  or (n.startswith("result-") and n.endswith(".json"))]
+        check("PB2b a refused publication leaves no result or temp entries",
+              not litter, "litter=%s" % litter)
+
+        # PB3: UNAUTHORIZED group assignment (unprivileged POSIX only) fails
+        # closed with the normalized ResultStoreError - the raw EPERM from
+        # os.chown is never suppressed or ignored. Requires a group the
+        # executing account is NOT a member of; as root (or on a host where the
+        # account belongs to every group) the check is reported as SKIP instead
+        # of being faked as a pass.
+        if os.name == "posix" and os.geteuid() != 0:
+            import grp
+            member_gids = set(os.getgroups()) | {os.getgid()}
+            foreign_group = None
+            for g in grp.getgrall():
+                if g.gr_gid not in member_gids:
+                    foreign_group = g.gr_name
+                    break
+            if foreign_group is not None:
+                store_g = os.path.join(tmp, "pb3")
+                os.makedirs(store_g)
+                store.configure_publication_permissions(0o640, foreign_group)
+                try:
+                    store.write_initial_result(store_g, make_request(request_id="2" * 32))
+                    check("PB3 unauthorized group assignment fails closed", False)
+                except store.ResultStoreError:
+                    check("PB3 unauthorized group assignment fails closed "
+                          "(OSError normalized, never suppressed)", True)
+                finally:
+                    store.configure_publication_permissions(None, None)
+                litter = [n for n in os.listdir(store_g)
+                          if n.startswith(".ab-tmp-")
+                          or (n.startswith("result-") and n.endswith(".json"))]
+                check("PB3b a refused unauthorized-group write leaves no litter",
+                      not litter, "litter=%s" % litter)
+            else:
+                print("  SKIP PB3: the executing account belongs to every group "
+                      "on this host; unauthorized assignment cannot be demonstrated")
+        else:
+            print("  SKIP PB3: requires an unprivileged POSIX account "
+                  "(os.name == 'posix' and os.geteuid() != 0)")
+
+        # PB4: a chmod permission failure during publication is normalized into
+        # ResultStoreError and leaves no published file behind (fail closed; the
+        # failure is surfaced to the caller, never swallowed).
+        store_h = os.path.join(tmp, "pb4")
+        os.makedirs(store_h)
+        store.configure_publication_permissions(0o640, None)
+        real_chmod = os.chmod
+
+        def exploding_chmod(path, mode):
+            raise PermissionError(1, "simulated publication chmod failure")
+
+        try:
+            os.chmod = exploding_chmod
+            try:
+                store.write_initial_result(store_h, make_request(request_id="3" * 32))
+                check("PB4 publication chmod failure surfaces as ResultStoreError", False)
+            except store.ResultStoreError:
+                check("PB4 publication chmod failure surfaces as ResultStoreError", True)
+        finally:
+            os.chmod = real_chmod
+            store.configure_publication_permissions(None, None)
+        litter = [n for n in os.listdir(store_h)
+                  if n.startswith(".ab-tmp-")
+                  or (n.startswith("result-") and n.endswith(".json"))]
+        check("PB4b a refused chmod publication leaves no result or temp entries",
+              not litter, "litter=%s" % litter)
+
+        # PB5: on POSIX an AUTHORIZED publication (the executing account's own
+        # permitted group) genuinely enforces the exact mode and group - the
+        # production permission requirement is never weakened by the portability
+        # fix. Off-POSIX the refusal itself is the correct behaviour (CC6d).
+        if os.name == "posix":
+            store_k = os.path.join(tmp, "pb5")
+            os.makedirs(store_k)
+            store.configure_publication_permissions(0o640, os.getgid())
+            try:
+                store.write_initial_result(store_k, make_request(request_id="4" * 32))
+                st = os.stat(os.path.join(
+                    store_k, contract.expected_result_filename("4" * 32)))
+                check("PB5 authorized publication enforces mode 0640 and the permitted group",
+                      (st.st_mode & 0o777) == 0o640 and st.st_gid == os.getgid(),
+                      "mode=%04o gid=%d" % (st.st_mode & 0o777, st.st_gid))
+            finally:
+                store.configure_publication_permissions(None, None)
+        else:
+            print("  SKIP PB5: POSIX-only enforcement (off-POSIX refusal is CC6d)")
+    finally:
+        store.configure_publication_permissions(None, None)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     tests = [
         test_request_contract,
@@ -542,6 +678,7 @@ def main():
         test_intake,
         test_legacy_compat,
         test_concurrency,
+        test_publication_portability,
     ]
     for t in tests:
         try:

@@ -83,12 +83,45 @@ the private key is held outside the repository and outside the web server.
   as a dependency with its interface contract (INSTALLATION-PLAN.md §12 — not
   implemented, deliberately not fabricated). Harness 166 → 174 tests (JR11–JR15,
   MG9, SR19–SR20). No production connection; nothing installed or enabled.
-- **Release automation — STEP 69B.2+ (PROPOSED, not started)** — server-side
-  installation of the protected-results infrastructure (human-executed, per
-  server\linux\INSTALLATION-PLAN.md), backward-compatible ZIP trust mechanism
-  (optional authenticated zip fields in the existing signed manifest) and website
-  release-metadata updates. Automate ZIP publication; improve release-finalization
-  automation. Requires explicit user authorization.
+- **Release automation — STEP 69B.2+ (PROPOSED roadmap, not started)** — recorded
+  2026-12-18 as design only; each phase requires a new explicit user authorization
+  before it starts. Production website facts (owner assessment 2026-12-18): the
+  site is static HTML maintained under the webadmin account — web root
+  /var/www/abservers.com/, product page /var/www/abservers.com/tools/disk-
+  analyzer/index.html, public URL https://abservers.com/tools/disk-analyzer/; the
+  product page carries nine WebP screenshots; the homepage features AB Disk Analyzer
+  alongside other tools (MiniRack is deferred — it must NOT be restored to the
+  homepage without owner approval). Planned phases:
+  - **STEP 69B.2** — authenticated ZIP validation + deployment rehearsal. Server-
+    side installation of the protected-results infrastructure (human-executed, per
+    server\linux\INSTALLATION-PLAN.md); backward-compatible ZIP trust mechanism
+    (optional authenticated zipSha256/zipSize fields in the existing signed
+    manifest — SERVER-INTEGRATION-CONTRACT.md §3); integration-gate enablement;
+    automated deployment rehearsal correlated end-to-end. Automate ZIP publication.
+  - **STEP 69B.3** — website content management + release automation. A proposed
+    version-controlled website source directory in this repository (single source of
+    truth for the product page and homepage metadata, generated at build time from
+    release metadata). Every future release includes a website review step.
+    Auto-generated release content: version, release date, EXE download URL, ZIP
+    download URL, file sizes, SHA-256 hashes, What's New, release notes, release
+    history, homepage metadata and SEO metadata — rendered from the SIGNED manifest
+    (SERVER-INTEGRATION-CONTRACT.md §4) with a field whitelist and text-escaping.
+    Previous-version downloads are preserved (never deleted/replaced). Screenshot
+    review whenever visible application features change — NEVER fabricated; owner-
+    provided only, or an approved automated capture using a controlled demonstration
+    dataset. Local preview of every change before any publication.
+  - **STEP 69B.4** — unified production publication, backups and rollback. One
+    human-authorized publication sequence covering app artifacts + website content;
+    website content included in the deployment rehearsal, backup set, post-
+    publication verification and rollback story. Unrelated website content is
+    protected (byte-identical preservation; no unrelated edits). No unrestricted
+    production website access for Claude — publication is always an explicit human
+    authorization per phase.
+  - **STEP 69C** — end-to-end release integration testing. Controlled rehearsal of
+    the full chain (version → build → sign → stage → validate → publish → website →
+    production verification) against test infrastructure, with the protected-results
+    contracts exercised end to end.
+  - **STEP 70** — official v1.2.1 production publication.
 - **Testing** (deferred) — complete production in-place upgrade 1.2.0 → 1.2.1 when ready;
   settings preservation; automatic restart; rollback behavior via controlled testing.
 

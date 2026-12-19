@@ -82,7 +82,12 @@ param(
     [switch]$Rehearse,
 
     # List the supported -Action values and exit.
-    [switch]$ListActions
+    [switch]$ListActions,
+
+    # Explicit correlation-record lookup (STEP 69B.1.2 section 3): the exact
+    # 32-hex request ID whose durable correlation record is to be displayed by
+    # -Action correlation-lookup. Empty = list every durable record (read-only).
+    [string]$RequestId = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -125,6 +130,11 @@ $script:SftpPath = if ($SftpPath) { $SftpPath } else { 'sftp' }
 $script:JournalPath = Join-Path $script:Workspace 'staging-operation.json'
 $script:JournalHistory = Join-Path $script:Workspace 'staging-operations.jsonl'
 $script:ServerResultStatesTerminal = @('PASS', 'FAIL', 'UNKNOWN')
+# STEP 69B.1.2 section 3: durable per-request correlation records written by
+# Stage-Release.ps1 at {workspace}\correlation\<requestId>.json. They are NEVER
+# deleted by any tool in this repository, so validation and rehearsal identities
+# remain independently retrievable long after the single-file journal was replaced.
+$script:CorrelationDir = Join-Path $script:Workspace 'correlation'
 
 # Bounded polling normalization: polling is only active when an explicit positive
 # interval is given; the total wait is always bounded (default 300 s).
@@ -899,6 +909,170 @@ function Get-JournalCorrelationIdentity {
     }
 }
 
+function Get-CorrelationRecords {
+    <#
+        STEP 69B.1.2 section 3: read-only enumeration of the durable
+        per-request correlation records ({workspace}\correlation\<requestId>.json).
+        Every child file is parsed fail-closed: a malformed record is reported as
+        Malformed and can NEVER establish anything. Child names that do not match
+        the strict '<32-hex-lowercase>.json' contract are reported as unexpected
+        and are never processed. Records are never deleted by any tool here.
+    #>
+    $records = @()
+    $unexpected = @()
+    if (-not (Test-Path -LiteralPath $script:CorrelationDir -PathType Container)) {
+        return [pscustomobject]@{ Records = $records; Unexpected = $unexpected; DirExists = $false }
+    }
+    foreach ($f in @(Get-ChildItem -LiteralPath $script:CorrelationDir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        if ($f.Name -cnotmatch '^[0-9a-f]{32}\.json$') { $unexpected += $f.Name; continue }
+        try {
+            $text = [System.IO.File]::ReadAllText($f.FullName)
+            $obj = $text | ConvertFrom-Json
+            if ($null -eq $obj) { throw 'empty JSON' }
+            $rid = [string]$obj.requestId
+            if (-not (Test-ServerRequestId -RequestId $rid)) { throw 'requestId property does not match the 32-hex contract' }
+            if ($rid -cne $f.Name.Substring(0, 32)) { throw 'requestId property does not match the file name' }
+            $records += [pscustomobject]@{ File = $f.FullName; RequestId = $rid; Record = $obj; Malformed = $false }
+        }
+        catch {
+            $records += [pscustomobject]@{ File = $f.FullName; RequestId = ''; Record = $null; Malformed = $true; Error = $_.Exception.Message }
+        }
+    }
+    return [pscustomobject]@{ Records = $records; Unexpected = $unexpected; DirExists = $true }
+}
+
+function Resolve-CorrelationIdentity {
+    <#
+        STEP 69B.1.2 section 3: resolve the correlation identity for ONE server
+        operation ('validate' | 'rehearsal') from the durable correlation records,
+        independently of the single-file journal. Fail-closed rules:
+          * no record for this operation            -> Identity $null (source 'none');
+          * the latest record(s) tie on updatedUtc -> AMBIGUOUS: Identity $null,
+            nothing is established (source 'ambiguous');
+          * the latest record lacks a complete, well-formed identity -> $null
+            (source 'invalid');
+          * exactly one latest record                -> its identity (source
+            'durable-record'). Operations never cross-authorize: only records
+            whose operation matches EXACTLY (case-sensitively) are considered.
+        A resolved identity is used ONLY to check that retrieved server results
+        echo it; it is never itself authoritative server success.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Operation)
+    $result = [pscustomobject]@{ Identity = $null; Source = 'none'; Detail = ''; Candidates = 0 }
+    $enum = Get-CorrelationRecords
+    if (-not $enum.DirExists) { return $result }
+    if (@($enum.Unexpected).Count -gt 0) {
+        $result.Detail = ('{0} unexpected child name(s) in {1} (ignored, never processed)' -f @($enum.Unexpected).Count, $script:CorrelationDir)
+        Write-Warn $result.Detail
+    }
+    $malformed = @($enum.Records | Where-Object { $_.Malformed })
+    if ($malformed.Count -gt 0) {
+        Write-Warn ('{0} MALFORMED correlation record file(s) - ignored for correlation, never silently trusted: {1}' -f $malformed.Count, (($malformed | ForEach-Object { Split-Path -Leaf $_.File }) -join ', '))
+    }
+    $matching = @($enum.Records | Where-Object {
+        (-not $_.Malformed) -and
+        ([string]$_.Record.operation -ceq $Operation) -and
+        (Test-ServerRequestId -RequestId ([string]$_.Record.requestId))
+    })
+    $result.Candidates = $matching.Count
+    if ($matching.Count -eq 0) { return $result }
+    # Latest record by updatedUtc ('yyyy-MM-ddTHH:mm:ssZ' stamps compare
+    # lexicographically). Ties at the latest stamp are AMBIGUOUS - never resolved
+    # by guessing.
+    $maxUtc = ''
+    foreach ($m in $matching) { $u = [string]$m.Record.updatedUtc; if ($u -gt $maxUtc) { $maxUtc = $u } }
+    $latest = @($matching | Where-Object { [string]$_.Record.updatedUtc -ceq $maxUtc })
+    if ($latest.Count -gt 1) {
+        $result.Source = 'ambiguous'
+        $result.Detail = ("{0} durable records for operation '{1}' share the latest updatedUtc ({2}); the identity is AMBIGUOUS - nothing is established" -f $latest.Count, $Operation, $maxUtc)
+        return $result
+    }
+    $identity = Get-JournalCorrelationIdentity $latest[0].Record
+    if ($null -eq $identity) {
+        $result.Source = 'invalid'
+        $result.Detail = ('the latest durable record for operation ''{0}'' does not carry a complete, well-formed identity; nothing is established' -f $Operation)
+        return $result
+    }
+    $result.Identity = $identity
+    $result.Source = 'durable-record'
+    $result.Detail = ("requestId={0} version={1} updated={2}" -f $identity.requestId, $identity.version, $maxUtc)
+    return $result
+}
+
+function Show-CorrelationLookup {
+    <#
+        STEP 69B.1.2 section 3: explicit correlation-record lookup (menu 22 /
+        -Action correlation-lookup, optionally with -RequestId <32-hex>). Read-only:
+        nothing is written, moved or deleted. A requested record that does not
+        exist is reported NOT FOUND and exits 1 (absence is never success); an
+        invalid or foreign request ID fails closed the same way.
+    #>
+    Write-Heading 'Correlation record lookup (read-only)'
+    $explicit = -not [string]::IsNullOrWhiteSpace($RequestId)
+    if ($explicit -and -not (Test-ServerRequestId -RequestId $RequestId.Trim())) {
+        Write-Bad ("-RequestId '{0}' is not a valid 32-hex lowercase request ID - refusing to guess a record." -f $RequestId)
+        Write-History 'correlation-lookup' 'Failed' 'invalid request ID supplied'
+        return 1
+    }
+    $enum = Get-CorrelationRecords
+    if (-not $enum.DirExists) {
+        Write-Row 'NOT FOUND' 'correlation records' 'no durable correlation records exist yet (Stage-Release.ps1 writes them at INTENT)'
+        if ($explicit) {
+            Write-Warn ("No correlation record exists for requestId {0} - absence is never success." -f $RequestId.Trim())
+            Write-History 'correlation-lookup' 'Failed' ("no record for requestId {0}" -f $RequestId.Trim())
+            return 1
+        }
+        Write-History 'correlation-lookup' 'None' 'no correlation records directory'
+        return 0
+    }
+    if (@($enum.Unexpected).Count -gt 0) {
+        Write-Warn ('{0} unexpected child name(s) in the correlation directory (ignored, never processed): {1}' -f @($enum.Unexpected).Count, (($enum.Unexpected | Select-Object -First 10) -join ', '))
+    }
+    $malformed = @($enum.Records | Where-Object { $_.Malformed })
+    if ($malformed.Count -gt 0) {
+        Write-Bad ('{0} MALFORMED correlation record file(s) - treated as untrusted, never as evidence: {1}' -f $malformed.Count, (($malformed | ForEach-Object { Split-Path -Leaf $_.File }) -join ', '))
+        foreach ($m in $malformed) { Write-Info ("  malformed: {0} ({1})" -f (Split-Path -Leaf $m.File), $m.Error) }
+    }
+    if ($explicit) {
+        $id = $RequestId.Trim()
+        $hit = @($enum.Records | Where-Object { -not $_.Malformed -and $_.RequestId -ceq $id })
+        if ($hit.Count -eq 0) {
+            Write-Row 'NOT FOUND' ("requestId {0}" -f $id) 'no durable correlation record exists for this request ID - absence is never success'
+            Write-History 'correlation-lookup' 'Failed' ("no record for requestId {0}" -f $id)
+            return 1
+        }
+        if ($hit.Count -gt 1) {
+            Write-Bad ("{0} records claim requestId {1} - ambiguous; nothing is established." -f $hit.Count, $id)
+            Write-History 'correlation-lookup' 'Failed' ("ambiguous duplicate records for requestId {0}" -f $id)
+            return 1
+        }
+        $rec = $hit[0].Record
+        Write-Ok ("Correlation record {0}.json" -f $id)
+        Write-Info ("  operation    : {0}" -f [string]$rec.operation)
+        Write-Info ("  application  : {0}" -f [string]$rec.application)
+        Write-Info ("  version      : {0}" -f [string]$rec.version)
+        Write-Info ("  state        : {0} (LOCAL FACT ONLY - never authoritative server success)" -f [string]$rec.state)
+        Write-Info ("  includeZip   : {0}" -f [string]$rec.includeZip)
+        Write-Info ("  updatedUtc   : {0}" -f [string]$rec.updatedUtc)
+        Write-Info ("  exeSha256    : {0}" -f [string]$rec.identity.exeSha256)
+        Write-Info ("  manifestSha256: {0}" -f [string]$rec.identity.manifestSha256)
+        Write-Info ("  signatureSha256: {0}" -f [string]$rec.identity.signatureSha256)
+        Write-Info ("  zipSha256    : {0}" -f $(if ($null -eq $rec.identity.zipSha256) { '(none)' } else { [string]$rec.identity.zipSha256 }))
+        Write-History 'correlation-lookup' 'Verified' ("record found for requestId {0} (local fact; not server success)" -f $id)
+        return 0
+    }
+    # Listing mode: every well-formed durable record, oldest first.
+    $valid = @($enum.Records | Where-Object { -not $_.Malformed } | Sort-Object { [string]$_.Record.updatedUtc })
+    Write-Row $(if ($valid.Count -eq 0) { 'NOT FOUND' } else { 'PASS' }) 'correlation records' ("{0} well-formed record(s); {1} malformed" -f $valid.Count, $malformed.Count)
+    foreach ($v in $valid) {
+        $r = $v.Record
+        Write-Info ("  {0}  operation={1,-9} version={2,-8} state={3,-14} updated={4}" -f $v.RequestId, [string]$r.operation, [string]$r.version, [string]$r.state, [string]$r.updatedUtc)
+    }
+    Write-Info 'Records are LOCAL FACTS only; use the server status actions (17/18) for independently confirmed outcomes.'
+    Write-History 'correlation-lookup' 'None' ("listed {0} record(s) (read-only)" -f $valid.Count)
+    return 0
+}
+
 function Get-LegacyRequestRecords([string]$Kind) {
     <# Read-only scan of LEGACY validation-request records of one kind. Legacy
        records carry 12-character truncated IDs and no signature identity: they
@@ -1009,13 +1183,34 @@ function Invoke-ServerOperationStatus([string]$Operation) {
         return 0
     }
 
-    # Local evidence for correlation. The journal identity is used ONLY when the
-    # journal describes THIS operation; legacy 12-char request records are shown
-    # as informational context and can never establish automated success.
-    $journal = Read-ManageJournal
+    # Local evidence for correlation. STEP 69B.1.2 section 3: the PRIMARY source
+    # is the durable per-request correlation records ({workspace}\correlation\),
+    # which survive independently of the single-file journal - starting a rehearsal
+    # replaces the active validate journal but can NEVER destroy the validation
+    # identity, and vice versa. The active journal remains a COMPATIBILITY fallback
+    # for workspaces created before correlation records existed. Legacy 12-char
+    # request records are shown as informational context and can never establish
+    # automated success. A local record is NEVER authoritative server success: only
+    # a retrieved protected server result that echoes the exact identity can
+    # establish an outcome (enforced below, unchanged).
     $identity = $null
-    if ($null -ne $journal -and -not $journal.Malformed -and [string]$journal.operation -eq $Operation) {
-        $identity = Get-JournalCorrelationIdentity $journal
+    $resolved = Resolve-CorrelationIdentity -Operation $Operation
+    if ($null -ne $resolved.Identity) {
+        $identity = $resolved.Identity
+        Write-Info ("Correlation identity resolved from DURABLE RECORDS ({0} candidate record(s) for operation '{1}'; latest: {2})" -f $resolved.Candidates, $Operation, $resolved.Detail)
+    }
+    elseif ($resolved.Source -eq 'ambiguous' -or $resolved.Source -eq 'invalid') {
+        Write-Bad ("Correlation identity for operation '{0}' could NOT be established ({1}): {2}. Retrieved results will be treated as UNVERIFIED." -f $Operation, $resolved.Source, $resolved.Detail)
+    }
+    else {
+        # Compatibility fallback: no durable record for this operation (workspace
+        # predates 69B.1.2) - fall back to the active journal when it describes
+        # THIS operation.
+        $journal = Read-ManageJournal
+        if ($null -ne $journal -and -not $journal.Malformed -and [string]$journal.operation -eq $Operation) {
+            $identity = Get-JournalCorrelationIdentity $journal
+            if ($null -ne $identity) { Write-Info 'Correlation identity resolved from the ACTIVE JOURNAL (compatibility fallback - no durable correlation record exists for this operation).' }
+        }
     }
     $legacyKind = if ($Operation -eq 'validate') { 'server-validation' } else { 'rehearsal-request' }
     # NOTE: no @() wrapper - Get-LegacyRequestRecords uses the comma-output idiom
@@ -1026,7 +1221,7 @@ function Invoke-ServerOperationStatus([string]$Operation) {
         foreach ($lr in $legacyRecords) { Write-Info ("  legacy {0}  requestId={1}  version={2}  requested={3}" -f $legacyKind, $lr.RequestId, $lr.Version, $lr.RequestedUtc) }
     }
     if ($null -eq $identity) {
-        Write-Warn 'No fully correlated local identity is available for this operation (no matching journal). Retrieved results will be treated as UNVERIFIED context - they can never establish automated success.'
+        Write-Warn 'No fully correlated local identity is available for this operation (no durable correlation record and no matching journal). Retrieved results will be treated as UNVERIFIED context - they can never establish automated success.'
     }
 
     $failCount = 0
@@ -1529,6 +1724,46 @@ function Invoke-SetServerIntegrationGate {
 # ---------------------------------------------------------------------------
 # Guided 20-stage workflow (§9) with safe resume.
 # ---------------------------------------------------------------------------
+function Test-StagingCrashWindow {
+    <#
+        STEP 69B.1.2 section 4: detect the exact interruption window in which
+        Stage-Release.ps1 successfully finished a staging upload and recorded the
+        journal COMPLETED, but Manage-Release.ps1 terminated BEFORE saving the
+        guided workflow's 'stage' completion. The completed journal is compared
+        against the CURRENT candidate, operation, version and ZIP preference:
+          'confirmed'    - the journal positively describes a COMPLETED validate
+                           transfer of the CURRENT candidate (every identity hash
+                           matches; ZIP preference matches). The upload must NOT
+                           repeat; the workflow resumes at the validation gate.
+          'insufficient' - the journal describes a COMPLETED validate operation for
+                           the CURRENT version but its identity or ZIP preference
+                           CONTRADICTS current reality. Nothing may be inferred:
+                           the workflow pauses for human reconciliation.
+          'unrelated'    - the journal does not describe this candidate's validate
+                           operation (different version, rehearsal operation,
+                           malformed, or not COMPLETED); normal staging rules apply.
+        A confirmed window prevents a DUPLICATE UPLOAD only - transfer completion is
+        never server validation, and the workflow still pauses at the
+        server-validation stage for independent server evidence (exit code 3).
+    #>
+    param($Journal, [string]$Target)
+    if ($null -eq $Journal -or $Journal.Malformed) { return 'unrelated' }
+    if ([string]$Journal.state -cne 'COMPLETED') { return 'unrelated' }
+    if ([string]$Journal.operation -cne 'validate') { return 'unrelated' }
+    if ([string]$Journal.version -cne $Target) { return 'unrelated' }
+    $identity = Get-JournalCorrelationIdentity $Journal
+    if ($null -eq $identity) { return 'insufficient' }
+    $cand = Get-CandidateInfo $Target
+    if (-not $cand -or -not $cand.Exists) { return 'insufficient' }
+    $currentZip = if ($IncludeZip) { 'true' } else { 'false' }
+    if ([string]$identity.includeZip -cne $currentZip) { return 'insufficient' }
+    if ([string]$identity.exeSha256 -cne [string]$cand.ExeSha) { return 'insufficient' }
+    if ([string]$identity.manifestSha256 -cne [string]$cand.ManifestSha) { return 'insufficient' }
+    if ([string]$identity.signatureSha256 -cne [string]$cand.SignatureSha) { return 'insufficient' }
+    if ($currentZip -eq 'true' -and [string]$identity.zipSha256 -cne [string]$cand.ZipSha) { return 'insufficient' }
+    return 'confirmed'
+}
+
 function Get-WorkflowStages {
     return @(
         [pscustomobject]@{ Key = 'repo-version-validate';   Label = 'Repository + version validation';                Kind = 'auto' }
@@ -1788,10 +2023,42 @@ function Invoke-GuidedWorkflow {
                 }
                 'staging-authorize' { Read-Required 'Type AUTHORIZE-STAGE to proceed to staging: ' 'AUTHORIZE-STAGE'; $ok = $true }
                 'stage' {
-                    $ok = ((Invoke-StageAction) -eq 0)
+                    # STEP 69B.1.2 section 4: crash-window detection runs BEFORE
+                    # offering or performing another staging upload. When the previous
+                    # run's journal is COMPLETED for THIS candidate, the transfer fact
+                    # is accepted without repeating the upload; the workflow still pauses
+                    # at the server-validation stage because transfer completion is
+                    # never server validation. Contradictory evidence pauses the
+                    # workflow for human reconciliation instead of guessing.
+                    $journal = Read-ManageJournal
+                    $window = Test-StagingCrashWindow -Journal $journal -Target $target
+                    if ($window -eq 'confirmed') {
+                        Write-Warn ("Crash-window detection: the staging journal is COMPLETED for requestId={0} (operation=validate, version={1}) and its identity matches the CURRENT candidate exactly - the previous transfer already happened. The upload will NOT repeat." -f [string]$journal.requestId, $target)
+                        if ((Get-ServerIntegrationState -WorkspaceOverride $script:Workspace).Enabled) {
+                            Write-Info 'Server integration is ENABLED - gathering read-only evidence for context (observations never establish success):'
+                            Show-ReconcileEvidence (Get-ReconcileEvidence -Journal $journal -StagedChildren $null)
+                        }
+                        Write-Info 'The workflow resumes at the server-validation gate, which still PENDINGs for independent server evidence (exit code 3).'
+                        $ok = $true
+                        try {
+                            $newState.zipSha256 = $(if ($IncludeZip) { [string](Get-CandidateInfo $target).ZipSha } else { '' })
+                            $newState.includeZip = if ($IncludeZip) { 'true' } else { 'false' }
+                        } catch { }
+                    }
+                    elseif ($window -eq 'insufficient') {
+                        Write-Bad 'Crash-window detection: the COMPLETED staging journal for this version CONTRADICTS the current candidate (identity or ZIP preference mismatch). The evidence is insufficient to establish the previous transfer - nothing is inferred and no upload repeats automatically.'
+                        Write-Info 'Inspect the remote state read-only (-Action operations), then reconcile deliberately. If a re-transfer IS intended, run staging explicitly (menu 08 / -Action stage); the guided workflow will then detect the fresh COMPLETED journal and resume at the validation gate without uploading twice.'
+                        $pendingPause = $true
+                        $ok = $false
+                    }
+                    else {
+                        $ok = ((Invoke-StageAction) -eq 0)
+                    }
                     if ($ok) {
                         try {
-                            $newState.zipSha256 = [string](Get-CandidateInfo $target).ZipSha
+                            if ($window -ne 'confirmed') {
+                                $newState.zipSha256 = [string](Get-CandidateInfo $target).ZipSha
+                            }
                             # STEP 69A.2 §1: the ZIP policy in effect is part of the
                             # staging decision; record it so a resume with a different
                             # -IncludeZip preference invalidates staging onward.
@@ -1887,6 +2154,7 @@ $script:MenuActions = [ordered]@{
     '19' = @{ Name = 'reconcile';             Label = 'Reconcile interrupted staging (HUMAN)';         Fn = { Invoke-ReconcileInterruptedStaging } }
     '20' = @{ Name = 'operations';            Label = 'Show outstanding operations (read-only)';       Fn = { Show-OutstandingOperations } }
     '21' = @{ Name = 'enable-server-integration'; Label = 'Enable/disable server integration gate (HUMAN)'; Fn = { Invoke-SetServerIntegrationGate } }
+    '22' = @{ Name = 'correlation-lookup'; Label = 'Correlation record lookup (read-only)'; Fn = { Show-CorrelationLookup } }
 }
 
 function Show-Menu {
@@ -1946,7 +2214,7 @@ while ($true) {
     if ($choice -eq '00' -or $choice -eq 'q' -or $choice -eq 'quit') { break }
     if ($script:MenuActions.Contains($choice)) {
         Invoke-Action $script:MenuActions[$choice].Name | Out-Null
-    } elseif ($choice -match '^\d+$' -and $choice.Length -le 2 -and [int]$choice -ge 1 -and [int]$choice -le 21) {
+    } elseif ($choice -match '^\d+$' -and $choice.Length -le 2 -and [int]$choice -ge 1 -and [int]$choice -le 22) {
         $k = $choice.PadLeft(2, '0')
         if ($script:MenuActions.Contains($k)) { Invoke-Action $script:MenuActions[$k].Name | Out-Null }
         else { Write-Bad 'Invalid selection.' }

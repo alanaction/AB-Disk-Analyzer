@@ -1,6 +1,57 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
-## Protected results permissions, rehearsal correlation and recovery corrections (STEP 69B.1.1) — 2026-12-18 (CURRENT)
+## Linux test portability, final recovery corrections and website roadmap (STEP 69B.1.2) — 2026-12-18 (CURRENT)
+
+Release-automation tooling + server\linux\ library/tests + documentation only: application
+version remains 1.2.1 (no increment), NO application source file was modified, work on
+development only. No production connection, upload, trigger, signing or publication
+occurred; no production account or permission change was made; nothing installed or
+enabled; server-integration gate stays DISABLED (its default); no website change was made.
+
+- **Claude-executed release-automation self-test (2026-12-18, final official run):**
+  `powershell -NoProfile -ExecutionPolicy Bypass -File tools\Test-ReleaseAutomation.ps1` →
+  **178 tests | PASS 178 | FAIL 0 | UNKNOWN 0 | SKIPPED 0** (disposable fixture repos
+  under an isolated temp directory). Suite expanded 174 → 178 with SR21–SR22 (durable
+  per-requestId correlation records: every staging run writes its own independent,
+  never-deleted record under {workspace}\correlation\ so a later operation can no longer
+  destroy an earlier operation's identity; absence is never success, malformed records are
+  never trusted) and WF21–WF22 (interrupted-staging crash-window recovery: a COMPLETED
+  journal whose identity matches the current candidate resumes at server-validation
+  WITHOUT repeating the upload; contradictory journal evidence pauses at the stage gate —
+  nothing is inferred, no upload repeats automatically). All 174 pre-existing tests
+  retained. One test-FIXTURE correction was made during development (not a weakening):
+  the first full run scored 176/178 because WF21/WF22 seeded a 13-stage workflow state
+  that claimed the 'sign' stage completed without carrying the signing-receipt evidence
+  the STEP 69A.2 evidence map requires, so the fail-closed gate correctly truncated the
+  state at 'sign' and masked the crash-window path under test. Both fixtures now create
+  a synthetic SIGNING-RECEIPT.txt and seed its hash (mirroring the passing WF20 pattern);
+  no assertion was weakened and the evidence-map enforcement is untouched. Re-run: 178/178.
+- **Claude-executed application suite (2026-12-18):**
+  `dotnet run --project tests/ABDiskAnalyzer.Tests -c Release` →
+  **Passed: 62 — Failed: 0 — Skipped: 0**. No application source was modified by this task.
+- **Build (2026-12-18):** `dotnet build ABDiskAnalyzer.slnx -c Release` —
+  **0 warnings, 0 errors.**
+- **Claude-executed server contract tests (2026-12-18, Windows, Python 3.13.14):**
+  `py -I server/linux/tests/test_contract.py` → **73 checks passed — 0 failures**
+  (expanded from 68 with the PB publication-portability group; PB3/PB5 correctly report
+  SKIP on this non-POSIX host — they require an unprivileged POSIX account / POSIX
+  enforcement and are exercised on Linux, never fabricated as passes here).
+- **POSIX permission battery (server/linux/tests/test_posix_permissions.py) — NOT RUN
+  on this host (no WSL/Linux available; exits 2 by design).** The battery was reworked
+  for realistic production portability: protected-area read access is demonstrated
+  through POSIX ACLs (setfacl/getfacl) on the documented abrelease-read design
+  (traverse-only ACL entries on the staging parents, setgid requests directory, default
+  ACL on uploads), numeric identities via setpriv only, no permanent OS accounts created;
+  unavailable tooling reports NOT RUN. Exact commands for the future Linux run are in the
+  harness docstring. Recorded as NOT RUN, never as a pass.
+- **Scope confirmation:** no production signing material touched, no production SFTP/
+  HTTPS connection, no production account/permission change, no live trigger created,
+  nothing installed, enabled or published; no website change was made — the website
+  automation roadmap (phases 69B.2/69B.3/69B.4/69C/70) is recorded as DESIGN ONLY in
+  ROADMAP.md, RELEASE-AUTOMATION.md §4a and RELEASE-MANAGER-GUIDE.md §7; Step 69B.2 is
+  NOT started and requires a new explicit authorization.
+
+## Protected results permissions, rehearsal correlation and recovery corrections (STEP 69B.1.1) — 2026-12-18
 
 Release-automation tooling + server\linux\ library/tests + documentation only: application
 version remains 1.2.1 (no increment), NO application source file was modified, work on

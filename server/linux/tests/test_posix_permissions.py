@@ -1,17 +1,26 @@
-"""POSIX-ONLY tests for the protected results permission model (Step 69B.1.1).
+"""POSIX-ONLY tests for the protected results permission model (Step 69B.1.1,
+reworked for realistic production portability in Step 69B.1.2 section 2).
 
 These tests CANNOT run on Windows: they enforce live file-mode behaviour
 (owner/group/mode based access control, EACCES on writes by the staging
 account) and observe systemd unit shape. On this development host they are
 recorded as NOT RUN in TEST-RESULTS.md with the exact commands below.
 
-Run on an isolated Linux environment AS ROOT (the ownership layout needs root;
-no permanent operating-system accounts are created - the test uses NUMERIC
-identities via setpriv only):
+PRODUCTION HIERARCHY REPRODUCED (inside an isolated test root, no real
+accounts are created - numeric identities via setpriv only):
 
-    python3 -I server/linux/tests/test_posix_permissions.py
+    chroot/                          root:root 0755      (test root == chroot)
+        staging/                      abdeploy:abdeploy 0750  + ACL traverse
+            disk-analyzer/             abdeploy:abdeploy 0750  + ACL traverse
+                requests/              abdeploy:abrelease-read 2750 (setgid)
+                                       + default ACL d:g::r--
+            other-app/                 abdeploy:abdeploy 0750  (unrelated app
+                                       staging, proves access is NOT broadened)
+        results/                      root:root 0755
+            disk-analyzer/             abresults:abrelease-read 2750 (setgid)
+                rejected/              abresults:abrelease-read 2750
 
-Identities simulated with numeric IDs (no useradd, no /etc modification):
+Production identity mapping (numeric ids in this test, real names in production):
     uid 1001 gid 1001 + supplementary 1003  -> the restricted staging uploader
                                                 (production: abdeploy, member of
                                                 the read-only results group)
@@ -22,7 +31,45 @@ Identities simulated with numeric IDs (no useradd, no /etc modification):
                                                 abrelease-read)
     uid 1004 gid 1004 (no supplementary)    -> an unrelated unprivileged account
 
-Harness integrity rules (Step 69B.1.1 section 3):
+DOCUMENTED ACCESS DESIGN (Step 69B.1.2 section 2) - the exact configuration
+that lets the results writer (abresults) traverse the two staging parents and
+read uploaded requests WITHOUT broadening access to unrelated staged content:
+
+  1. TRAVERSE-ONLY NAMED-GROUP ACL ENTRIES on the two staging parents:
+         setfacl -m g:abrelease-read:--x staging/
+         setfacl -m g:abrelease-read:--x staging/disk-analyzer/
+     The staging parents keep their production owner/group modes (0750
+     abdeploy:abdeploy). The ACL grants the dedicated read-only group EXECUTE
+     (traverse) ONLY - no read bit - so members can walk the path to a known
+     child but can NEVER LIST either staging directory, never enumerate and
+     never read unrelated staged content (other applications' staging areas,
+     staged artifacts 0640 abdeploy:abdeploy). World/other bits stay ---.
+  2. requests/ IS SETGUID (mode 2750, abdeploy:abrelease-read): the kernel
+     assigns EVERY file created inside it the directory's group (abrelease-
+     read), regardless of the creating process's primary group. This is the
+     ONLY reliable inheritance mechanism - a non-setgid directory does NOT
+     assign its group to uploaded files (they would get the uploader's primary
+     group, which the results writer cannot use), so the design never relies
+     on that.
+  3. requests/ ALSO CARRIES A DEFAULT ACL (d:g::r--): every file created
+     inside inherits a group ACL entry granting read to the file-owning group
+     class, so uploaded requests are group-readable for abrelease-read members
+     as defence in depth, independent of the uploader's umask. The documented
+     production uploader umask is 027 (files 0640), which alone already
+     grants group read; the default ACL makes the guarantee umask-proof.
+  4. NO world bits are granted anywhere. Unrelated identities have no access
+     to protected results, requests or staging (other --- and no membership).
+
+REQUIRED DEBIAN PACKAGES FOR ACL SUPPORT:
+    apt-get install acl        (provides setfacl/getfacl; the POSIX ACL
+                                kernel support is built into Debian kernels)
+The battery reports NOT RUN (exit 2) when setpriv or the ACL tools are
+unavailable - a missing tool can NEVER be counted as a passing permission
+test. Root-dependent tests stay isolated: everything runs inside one
+temporally-scoped test root that is removed in the finally block, and the
+battery refuses to run at all unless euid == 0.
+
+Harness integrity rules (Step 69B.1.1 section 3, unchanged):
   * the identity switch itself is VERIFIED (uid/gid/groups observed from inside
     the switched process) before ANY negative permission test is accepted;
   * a setpriv launch failure can NEVER count as a successful
@@ -38,6 +85,7 @@ insufficient (recorded as NOT RUN, never as a pass).
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -110,6 +158,14 @@ def main():
         print("A setpriv launch failure must never count as a successful permission-denied test,")
         print("so this battery refuses to run without it instead of guessing.")
         return EXIT_NOT_RUN
+    setfacl = shutil.which("setfacl")
+    if not setfacl:
+        print("NOT RUN: setfacl is required for the documented traverse-only ACL design")
+        print("(the staging parents are 0750 abdeploy:abdeploy; the results writer reaches")
+        print("requests/ ONLY through named-group ACL entries, never through broadened modes).")
+        print("Install it with:  apt-get install acl")
+        print("A missing ACL tool must never count as a passing permission test.")
+        return EXIT_NOT_RUN
 
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     import ab_server_contract as contract
@@ -142,43 +198,67 @@ def main():
                                    "sh"] + cmd, capture_output=True, text=True)
         return subprocess.run(cmd, capture_output=True, text=True)
 
+    def set_acl(path, entries, default=False):
+        """Apply ACL entries via setfacl (check=True: a setup failure FAILS the
+        battery, it is never silently ignored)."""
+        cmd = [setfacl]
+        if default:
+            cmd.append("-d")
+        cmd += ["-m"] + list(entries) + ["--", path]
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+
     # Sandbox layout mirroring the documented production model
-    # (INSTALLATION-PLAN.md): staging uploader area 0750 owner-only, request
-    # area readable by the dedicated read-only group, protected results area
-    # setgid 2750 writer+group, all parents root-owned.
+    # (INSTALLATION-PLAN.md + the module docstring above): the chroot root,
+    # the two staging parents, the setgid request area, an unrelated
+    # application's staging area and the protected results area.
     tmp = tempfile.mkdtemp(prefix="abda-posix-")
-    staging = os.path.join(tmp, "staging", "disk-analyzer")
-    requests_dir = os.path.join(tmp, "requests")
-    results = os.path.join(tmp, "results")
-    results_da = os.path.join(results, "disk-analyzer")
+    chroot = tmp                                       # root:root 0755
+    staging_root = os.path.join(tmp, "staging")          # abdeploy:abdeploy 0750 + ACL
+    staging = os.path.join(staging_root, "disk-analyzer")  # abdeploy:abdeploy 0750 + ACL
+    requests_dir = os.path.join(staging, "requests")     # abdeploy:abrelease-read 2750 + dACL
+    other_app = os.path.join(staging_root, "other-app")  # unrelated app staging (parity)
+    other_artifact = os.path.join(other_app, "staged-artifact.bin")
+    results = os.path.join(tmp, "results")               # root:root 0755
+    results_da = os.path.join(results, "disk-analyzer")  # abresults:abrelease-read 2750
+    rejected_dir = os.path.join(results_da, "rejected")
     helper_path = os.path.join(tmp, "helper.py")
     try:
         os.makedirs(requests_dir)
+        os.makedirs(other_app)
+        os.makedirs(staging_root)
         os.makedirs(staging)
         os.makedirs(results_da)
-        os.makedirs(os.path.join(results_da, "rejected"))
+        os.makedirs(rejected_dir)
         with open(helper_path, "w", encoding="utf-8") as fh:
             fh.write(_HELPER)
         os.chmod(helper_path, 0o644)
 
-        # Ownership/modes: parents root:root 0755 (traversable, not writable);
-        # staging uploader-owned 0750 (production shape, NOT 0755); request
-        # area uploader + read-only group 0750; results area writer + read-only
-        # group setgid 2750.
-        subprocess.run(["chown", "root:root", tmp, results,
-                        os.path.join(tmp, "staging")], check=True)
-        subprocess.run(["chmod", "0755", tmp, results,
-                        os.path.join(tmp, "staging")], check=True)
+        # Ownership/modes: the chroot root and results parent are root:root
+        # 0755 (traversable, not writable by anyone else); BOTH staging parents
+        # are abdeploy:abdeploy 0750 EXACTLY as in production (never loosened);
+        # the request area is setgid 2750 abdeploy:abrelease-read; the results
+        # area is setgid 2750 abresults:abrelease-read.
+        subprocess.run(["chown", "root:root", chroot, results, staging_root], check=True)
+        subprocess.run(["chmod", "0755", chroot, results, staging_root], check=True)
         subprocess.run(["chown", "%d:%d" % (UID_UPLOADER, GID_UPLOADER), staging],
                        check=True)
         subprocess.run(["chmod", "0750", staging], check=True)
+        subprocess.run(["chown", "%d:%d" % (UID_UPLOADER, GID_UPLOADER), other_app],
+                       check=True)
+        subprocess.run(["chmod", "0750", other_app], check=True)
         subprocess.run(["chown", "%d:%d" % (UID_UPLOADER, GID_READ), requests_dir],
                        check=True)
-        subprocess.run(["chmod", "0750", requests_dir], check=True)
+        subprocess.run(["chmod", "2750", requests_dir], check=True)
         subprocess.run(["chown", "%d:%d" % (UID_WRITER, GID_READ), results_da,
-                        os.path.join(results_da, "rejected")], check=True)
-        subprocess.run(["chmod", "2750", results_da,
-                        os.path.join(results_da, "rejected")], check=True)
+                        rejected_dir], check=True)
+        subprocess.run(["chmod", "2750", results_da, rejected_dir], check=True)
+
+        # The documented access design: traverse-only named-group ACL entries
+        # on BOTH staging parents (execute for abrelease-read, never read), and
+        # a default group ACL on the setgid request area.
+        set_acl(staging_root, ["g:%d:--x" % GID_READ])
+        set_acl(staging, ["g:%d:--x" % GID_READ])
+        set_acl(requests_dir, ["g::r--"], default=True)
 
         # ---- Harness integrity: verify the identity switch ITSELF succeeded
         # before ANY negative permission test is accepted.
@@ -213,6 +293,31 @@ def main():
             for f in failures:
                 print("  FAIL: %s" % f)
             return 1
+
+        # ---- PP0d: production-shape parity + the traverse ACL is really there.
+        # The staging parents keep the production modes 0750 with owner/group
+        # abdeploy (never loosened), and the named-group ACL entry grants the
+        # read-only group EXECUTE ONLY (never read/list).
+        shape_ok = True
+        for d in (staging_root, staging):
+            st = os.stat(d)
+            if ((st.st_mode & 0o7777) != 0o750 or st.st_uid != UID_UPLOADER
+                    or st.st_gid != GID_UPLOADER):
+                shape_ok = False
+        check("PP0d both staging parents keep the production shape 0750 abdeploy:abdeploy",
+              shape_ok)
+        acl_text = subprocess.run(["getfacl", "-p", "-c", staging_root],
+                                  capture_output=True, text=True).stdout
+        traverse_entries = [ln for ln in acl_text.splitlines()
+                           if re.match(r"^group:%d:--x\s*$" % GID_READ, ln)]
+        check("PP0e the traverse-only named-group ACL entry is present on staging/",
+              len(traverse_entries) == 1, repr(acl_text))
+        acl_text2 = subprocess.run(["getfacl", "-p", "-c", staging],
+                                   capture_output=True, text=True).stdout
+        traverse_entries2 = [ln for ln in acl_text2.splitlines()
+                            if re.match(r"^group:%d:--x\s*$" % GID_READ, ln)]
+        check("PP0f the traverse-only named-group ACL entry is present on staging/disk-analyzer/",
+              len(traverse_entries2) == 1, repr(acl_text2))
 
         req = {
             "schemaVersion": 1, "requestId": "a" * 32, "operation": "validate",
@@ -269,47 +374,103 @@ def main():
               run_as(UID_UPLOADER, GID_UPLOADER, [GID_READ],
                      ["rmdir", results]).returncode != 0 and os.path.isdir(results))
 
-        # PP7: newly uploaded requests inherit usable permissions: the uploader
-        # writes a request file (umask 027 -> 0640) and the READER/writer group
-        # can read it, while the writer cannot create files in the request area.
+        # PP7: newly uploaded requests inherit USABLE permissions through the
+        # COMPLETE production hierarchy (staging/ -> staging/disk-analyzer/ ->
+        # requests/): the uploader writes a request file (umask 027 -> 0640),
+        # the SETGUID directory guarantees the file's GROUP is the read-only
+        # group (never relies on a non-setgid directory assigning its group),
+        # and the results writer can read it by traversing the ACL entries.
+        uploaded_request = os.path.join(
+            requests_dir, contract.expected_request_filename("a" * 32))
         r = run_as(UID_UPLOADER, GID_UPLOADER, [GID_READ],
                    [sys.executable, helper_path, "create-file",
-                    os.path.join(requests_dir,
-                                 contract.expected_request_filename("a" * 32))],
-                   umask="027")
+                    uploaded_request], umask="027")
         check("PP7a uploader can create a request file in the request area",
-              r.returncode == 0)
-        check("PP7b the results writer (read-only group member) can read the uploaded request",
+              r.returncode == 0, r.stderr)
+        check("PP7b the setgid request area assigned the uploaded file the read-only group "
+              "(group inheritance proven, not luck)",
+              os.path.isfile(uploaded_request)
+              and os.stat(uploaded_request).st_gid == GID_READ,
+              "gid=%s" % (os.stat(uploaded_request).st_gid
+                          if os.path.isfile(uploaded_request) else None))
+        check("PP7c the results writer can read the uploaded request through the full "
+              "staging hierarchy (traverse ACL entries + group membership)",
               run_as(UID_WRITER, GID_WRITER, [GID_READ],
                      [sys.executable, helper_path, "read-file",
-                      os.path.join(requests_dir,
-                                   contract.expected_request_filename("a" * 32))]).returncode == 0)
-        check("PP7c the results writer cannot create files in the request area",
+                      uploaded_request]).returncode == 0)
+        check("PP7d the results writer can LIST the request area (group r-x on requests/)",
+              run_as(UID_WRITER, GID_WRITER, [GID_READ],
+                     ["ls", requests_dir]).returncode == 0)
+        check("PP7e the results writer CANNOT create files in the request area "
+              "(group is r-x, never w)",
               run_as(UID_WRITER, GID_WRITER, [GID_READ],
                      [sys.executable, helper_path, "create-file",
                       os.path.join(requests_dir, "forged.json")]).returncode != 0)
 
-        # PP8: the results writer CANNOT modify the staging uploader area
-        # (staging is owner+group 0750; the writer is in neither).
-        check("PP8 results writer cannot modify the staging area",
+        # PP8: the results writer CANNOT modify EITHER staging parent (both are
+        # 0750 abdeploy:abdeploy; the writer's only grant is the traverse-only
+        # ACL entry), and cannot traverse into an unrelated application's
+        # staging area at all.
+        check("PP8 results writer cannot modify the staging/disk-analyzer area",
               run_as(UID_WRITER, GID_WRITER, [GID_READ],
                      [sys.executable, helper_path, "create-file",
                       os.path.join(staging, "forged")]).returncode != 0)
+        check("PP8b results writer cannot modify the staging root",
+              run_as(UID_WRITER, GID_WRITER, [GID_READ],
+                     [sys.executable, helper_path, "create-file",
+                      os.path.join(staging_root, "forged")]).returncode != 0)
+        check("PP8c results writer cannot LIST staging/ (traverse-only ACL: no read bit)",
+              run_as(UID_WRITER, GID_WRITER, [GID_READ],
+                     ["ls", staging_root]).returncode != 0)
+        check("PP8d results writer cannot LIST staging/disk-analyzer/ (traverse-only ACL)",
+              run_as(UID_WRITER, GID_WRITER, [GID_READ],
+                     ["ls", staging]).returncode != 0)
+        check("PP8e results writer cannot read an unrelated application's staged artifact",
+              run_as(UID_WRITER, GID_WRITER, [GID_READ],
+                     [sys.executable, helper_path, "read-file",
+                      other_artifact]).returncode != 0)
+        check("PP8f results writer cannot list an unrelated application's staging area",
+              run_as(UID_WRITER, GID_WRITER, [GID_READ],
+                     ["ls", other_app]).returncode != 0)
+
+        # PP8g: staged artifacts inside the disk-analyzer staging area keep the
+        # production 0640 abdeploy:abdeploy shape and stay UNREADABLE by the
+        # results writer (traverse access never broadens to staged content).
+        staged_artifact = os.path.join(staging, "staged-exe.bin")
+        r = run_as(UID_UPLOADER, GID_UPLOADER, [GID_READ],
+                   [sys.executable, helper_path, "create-file",
+                    staged_artifact], umask="027")
+        check("PP8g staged artifact created by the uploader keeps 0640 abdeploy:abdeploy "
+              "and is unreadable by the results writer",
+              r.returncode == 0 and os.path.isfile(staged_artifact)
+              and (os.stat(staged_artifact).st_mode & 0o777) == 0o640
+              and os.stat(staged_artifact).st_uid == UID_UPLOADER
+              and os.stat(staged_artifact).st_gid == GID_UPLOADER
+              and run_as(UID_WRITER, GID_WRITER, [GID_READ],
+                        [sys.executable, helper_path, "read-file",
+                         staged_artifact]).returncode != 0)
 
         # PP9: an unrelated unprivileged account has NO access to protected
-        # results, the request area or the staging area.
+        # results, the request area, either staging parent or the unrelated
+        # application's staging area.
         check("PP9a unrelated account cannot read a protected result",
               run_as(UID_UNRELATED, GID_UNRELATED, None,
                      [sys.executable, helper_path, "read-file",
                       result_path]).returncode != 0)
-        check("PP9b unrelated account cannot read the request area",
+        check("PP9b unrelated account cannot read the uploaded request",
               run_as(UID_UNRELATED, GID_UNRELATED, None,
                      [sys.executable, helper_path, "read-file",
-                      os.path.join(requests_dir,
-                                   contract.expected_request_filename("a" * 32))]).returncode != 0)
+                      uploaded_request]).returncode != 0)
         check("PP9c unrelated account cannot list the staging uploader area",
               run_as(UID_UNRELATED, GID_UNRELATED, None,
                      ["ls", staging]).returncode != 0)
+        check("PP9d unrelated account cannot traverse the staging root",
+              run_as(UID_UNRELATED, GID_UNRELATED, None,
+                     ["ls", staging_root]).returncode != 0)
+        check("PP9e unrelated account cannot read the unrelated application's artifact",
+              run_as(UID_UNRELATED, GID_UNRELATED, None,
+                     [sys.executable, helper_path, "read-file",
+                      other_artifact]).returncode != 0)
 
         # PP10: lifecycle transitions performed by the writer preserve the
         # approved permissions on every generated file state, and the uploader

@@ -20,7 +20,7 @@ fail closed, and never store credentials.
 | `Get-ReleaseStatus.ps1` | read-only status report (PASS/FAIL/WARNING/PENDING/NOT APPLICABLE/UNKNOWN); never reports unknown as success; exit 1 iff any FAIL row | yes, on request |
 | `Manage-Release.ps1` | CENTRAL ENTRY POINT (STEP 69A): interactive menu (01–21) + individually invocable `-Action <name>`; colour-coded console; guided 20-stage release workflow with safe resume that FAILS CLOSED (external-confirmation stages pause with exit code 3 and are never recorded as success; dependency-aware state invalidation revalidates every recorded identity before resume); approval gates (typed SIGN/STAGE/DRYRUN/PUBLISHED) refuse non-interactive sessions; structured release-history.jsonl in the deployment workspace. STEP 69B.1 additions: server validation/rehearsal status retrieval from the PROTECTED results area (actions 17/18; disabled by default — with the gate off no remote connection is made), human-confirmed reconciliation of interrupted staging (action 19), read-only outstanding-operations view (action 20) and the interactive enable/disable gate (action 21). See RELEASE-MANAGER-GUIDE.md | yes, on request |
 | `Test-ProductionRelease.ps1` | read-only HTTPS production verification: size-capped manifest fetch, RSA-PSS signature verified BEFORE any field is trusted, tamper/redirect fail-closed, canonical portable-ZIP download URL contract (HTTPS, approved hostname, exact path/filename, no ports/query/fragment/userinfo, no redirects), bounded ZIP decompression with embedded-exe size+SHA cross-check against the authenticated standalone executable, isolated temp directory, never executes downloads, `-TrustedHosts` seam for tests | yes, on request |
-| `Test-ReleaseAutomation.ps1` | §16 self-test harness: 174 tests (V1–V10, C1–C5, P1–P6, SG1–SG7, EV1–EV7, S1–S36, MG1–MG9, WF1–WF20, RS1–RS9, TP1–TP20, Z1–Z5, PR1–PR3, G1–G2, SR1–SR20, JR1–JR15) using fixture repos, disposable in-memory signing keys and a MOCKED sftp stub; production baseline probed read-only over HTTPS or via an offline file:/// mock baseline | yes, on request |
+| `Test-ReleaseAutomation.ps1` | §16 self-test harness: 178 tests (V1–V10, C1–C5, P1–P6, SG1–SG7, EV1–EV7, S1–S36, MG1–MG9, WF1–WF22, RS1–RS9, TP1–TP20, Z1–Z5, PR1–PR3, G1–G2, SR1–SR22, JR1–JR15) using fixture repos, disposable in-memory signing keys and a MOCKED sftp stub; production baseline probed read-only over HTTPS or via an offline file:/// mock baseline | yes, on request |
 | `Test-UpdateManifest.ps1` | verifies a manifest+signature pair against a trust key (one implementation of the crypto contract) | yes |
 | `Test-EndToEndUpdate.ps1` | isolated end-to-end update suite with disposable keys (99.0.0 → 99.0.1) | yes, on request |
 | `Push-ClaudeChanges.ps1` | Stop-hook: pushes ONLY `development` when unpushed commits exist, after verifying remote URL + PRIVATE visibility (fail closed) | via Claude Code Stop hook |
@@ -160,9 +160,36 @@ above. Refusals are reported honestly, never worked around.
 | "Show outstanding operations" | `Manage-Release.ps1 -Action operations` (read-only) |
 | "Enable server integration" | `Manage-Release.ps1 -Action enable-server-integration` (HUMAN; typed ENABLE; ONLY after the server infrastructure in server\linux\INSTALLATION-PLAN.md is installed) |
 
+## 4a. Website automation roadmap (PROPOSED — design only; the website is NOT
+## modified in any phase before its own authorization)
+
+Recorded 2026-12-18. Production website facts (owner assessment 2026-12-18): the site
+is static HTML maintained under the webadmin account — web root
+/var/www/abservers.com/, product page /var/www/abservers.com/tools/disk-analyzer/
+index.html, public URL https://abservers.com/tools/disk-analyzer/; the product page
+carries nine WebP screenshots; the homepage features AB Disk Analyzer (MiniRack is
+deferred — it must NOT be restored to the homepage without owner approval).
+
+Planned phases (each requires a new explicit user authorization before it starts):
+
+| Phase | Scope |
+|-------|-------|
+| 69B.2 | Authenticated ZIP validation + deployment rehearsal: protected-results infrastructure installed (human-executed, server\linux\INSTALLATION-PLAN.md), backward-compatible ZIP trust fields in the signed manifest (SERVER-INTEGRATION-CONTRACT.md §3), gate enablement, correlated end-to-end rehearsal |
+| 69B.3 | Website content management + release automation: a PROPOSED version-controlled website source directory in this repository; every future release includes a website review step; auto-generated release content (version, release date, EXE URL, ZIP URL, sizes, SHA-256 hashes, What's New, release notes, release history, homepage metadata, SEO) rendered from the SIGNED manifest per SERVER-INTEGRATION-CONTRACT.md §4 (field whitelist, text-escaping, no HTML/JS injection) |
+| 69B.4 | Unified production publication, backups and rollback: one human-authorized publication sequence; website content included in rehearsal, backup, post-publication verification and rollback; unrelated website content protected byte-identically |
+| 69C | End-to-end release integration testing against test infrastructure |
+| 70 | Official v1.2.1 production publication |
+
+Standing rules for every future phase: previous-version downloads are preserved (never
+deleted or replaced); screenshots are reviewed whenever visible application features
+change and are NEVER fabricated (owner-provided only, or an approved automated capture
+using a controlled demonstration dataset); every change is previewed locally before any
+publication; Claude gets no unrestricted production website access; production
+publication is always an explicit human authorization.
+
 ## 5. Self-test harness (§16)
 
-`Test-ReleaseAutomation.ps1` runs 174 tests, all against FIXTURES — never production:
+`Test-ReleaseAutomation.ps1` runs 178 tests, all against FIXTURES — never production:
 
 - **V1–V10** versioning: V1 auto-patch floor retains the pending version; V2 explicit
   target applied consistently (csproj/manifest/pending); V3 downgrade refused; V4 MAJOR
@@ -273,6 +300,16 @@ above. Refusals are reported honestly, never worked around.
   WF18 an IncludeZip preference drift invalidates staging onward; WF19 a fully forged
   state file cannot establish success; WF20 the staging gate refuses a non-interactive
   session.
+- **WF21–WF22** interrupted-staging crash-window recovery (STEP 69B.1.2): WF21 a
+  COMPLETED staging journal whose workflow state died before recording the 'stage'
+  completion is detected by the NEXT guided invocation BEFORE any upload — the stage
+  gate prints the crash-window detection ("The upload will NOT repeat"), the upload is
+  never repeated (stub log absent, remote file set and journal byte-unchanged), the
+  workflow resumes at the server-validation gate (exit 3, one de-duplicated PENDING
+  request, completedStages advanced to include 'stage'); WF22 the same window with
+  CONTRADICTORY journal identity evidence (tampered exeSha256) pauses at the 'stage'
+  gate for human reconciliation — nothing is inferred, no upload repeats, no workflow
+  completion is recorded.
 - **RS1–RS9** signing-receipt fail-closed battery (STEP 69A.2): RS1 a valid synthetic
   receipt passes the approval summary cross-check (all four hashes vs disk) and records
   Pending; RS2–RS8 the parser REJECTS (null → "not signed / evidence invalid") a receipt
@@ -369,6 +406,17 @@ above. Refusals are reported honestly, never worked around.
   DEPLOY-DRYRUN (never DEPLOY); SR20 `-IncludeZip` propagates end-to-end — both
   correlated requests carry `includeZip=true` and the real ZIP SHA-256, and the remote
   finals include the ZIP.
+- **SR21–SR22** durable per-requestId correlation records (STEP 69B.1.2): SR21 every
+  staging run writes its own durable correlation record ({workspace}\correlation\
+  <requestId>.json, written unconditionally at INTENT and on every journal transition,
+  never deleted) — a rehearsal run can no longer destroy the validation identity;
+  validation-status and rehearsal-status resolve their OWN operation's record only
+  (operations never cross-authorize), explicit -RequestId lookup works, foreign/
+  malformed ids are failures, and a local record is NEVER treated as authoritative
+  server success (the PASS line requires the independently seeded protected result to
+  match the exact nine-field identity). SR22 malformed records (filename/property
+  requestId mismatch) and foreign children are never evidence; the valid record still
+  resolves.
 
 The harness never uses production credentials. Where a test needs a production baseline it
 uses either the read-only live HTTPS probe (V-group baseline tests) or a fully offline

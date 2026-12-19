@@ -118,10 +118,26 @@ def _apply_publication_permissions(tmp_path: str) -> None:
             "a publication permission policy is configured but platform %r cannot "
             "enforce POSIX ownership/mode publication; refusing to publish with "
             "unapproved permissions" % (os.name,))
+    # Every permission/ownership failure is NORMALIZED into the documented
+    # ResultStoreError (never suppressed, never ignored): an unprivileged
+    # account chowning to a group it is not a member of gets EPERM, and an
+    # unresolvable/foreign group name never resolves silently. The caller
+    # (_atomic_write_json) removes the unpublished temp file, so the store
+    # fails closed with no partial publication.
     if _PUB_FILE_MODE is not None:
-        os.chmod(tmp_path, _PUB_FILE_MODE)  # chmod sets the mode exactly (umask-proof)
+        try:
+            os.chmod(tmp_path, _PUB_FILE_MODE)  # chmod sets the mode exactly (umask-proof)
+        except OSError as exc:
+            raise ResultStoreError(
+                "publication file mode %04o could not be applied: %s"
+                % (_PUB_FILE_MODE, exc)) from exc
     if _PUB_GROUP is not None:
-        os.chown(tmp_path, -1, _resolve_group_gid(_PUB_GROUP))
+        try:
+            os.chown(tmp_path, -1, _resolve_group_gid(_PUB_GROUP))
+        except OSError as exc:
+            raise ResultStoreError(
+                "publication group %r could not be applied to a published file: %s"
+                % (_PUB_GROUP, exc)) from exc
 
 
 # ---------------------------------------------------------------------------

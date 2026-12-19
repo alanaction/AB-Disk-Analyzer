@@ -299,6 +299,25 @@ PROPOSED contract:
    the same fail-closed validation applies at render time.
 5. Nothing in this contract authorizes any website change in Step 69B.1. The website is
    NOT modified by this phase.
+6. ROADMAP (recorded 2026-12-18, design only — see ROADMAP.md and
+   RELEASE-AUTOMATION.md §4a): this contract is realized in STEP 69B.3 (website
+   content management + release automation), which follows STEP 69B.2
+   (authenticated ZIP validation + deployment rehearsal) and precedes STEP
+   69B.4 (unified production publication, backups and rollback — website content
+   included in rehearsal/backup/verification/rollback), STEP 69C (end-to-end
+   release integration testing) and STEP 70 (official v1.2.1 publication). A
+   PROPOSED version-controlled website source directory in this repository becomes
+   the single source of truth for the product page and homepage metadata; generated
+   content covers version, release date, EXE URL, ZIP URL, sizes, SHA-256 hashes,
+   What's New, release notes, release history, homepage metadata and SEO, rendered
+   under the whitelist/escaping rules above. Every future release includes a website
+   review step once 69B.3 lands. Standing rules: previous-version downloads are
+   preserved; screenshots are NEVER fabricated (owner-provided or an approved
+   automated capture with a controlled demonstration dataset); local preview before
+   publication; unrelated website content is protected; no unrestricted production
+   website access for automation; production publication always requires explicit
+   human authorization. No website change is made in any phase before its own
+   authorization.
 
 ## 5. Implementation status
 

@@ -1,6 +1,55 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**Linux test portability, final recovery corrections and website automation roadmap —
+STEP 69B.1.2 (2026-12-18, COMPLETE).** Release tooling + server\linux\ library/tests +
+documentation only: application version stays 1.2.1 (no increment), NO application source
+modified, development branch only; NO production connection/account/permission change,
+nothing installed/enabled/published, integration gate stays DISABLED, NO website change
+was made. Completed: (1) Linux test portability — the server result store normalizes
+EVERY permission/ownership failure into the documented ResultStoreError and fails closed
+(chmod/chown failures surface, the unpublished temp file is removed, no partial
+publication; ab_result_store.py) with new PB1–PB5 contract checks (Python suite 68 → 73
+checks; PB3/PB5 report SKIP on non-POSIX hosts, never fabricated as passes), and the
+POSIX permission battery was reworked for realistic production portability — protected-
+area read access is demonstrated through POSIX ACLs (setfacl/getfacl) on the documented
+abrelease-read design (traverse-only ACL entries on the staging parents, setgid requests
+directory, default ACL on uploads — a non-setgid directory never assigns its group to
+uploads, and the design never relies on that), numeric identities via setpriv only, no
+permanent OS accounts, NOT RUN (exit 2) without the tooling. The documented access design
+is recorded in server/linux/INSTALLATION-PLAN.md; production permission requirements are
+never weakened. (2) Durable per-request correlation records — every staging operation
+writes an independent, never-deleted record under {workspace}\correlation\<requestId>.json
+keyed by its EXACT 32-hex request ID (written at INTENT, updated on every transition),
+so a later operation can no longer destroy an earlier operation's correlation identity;
+Manage-Release gains a read-only correlation-lookup action (menu 22 / -Action
+correlation-lookup) — absence is never success, malformed records are never trusted, and
+local records (even at COMPLETED) never establish server-side success (tests SR21–SR22).
+(3) Final recovery corrections — interrupted-staging crash-window detection: a COMPLETED
+staging journal whose identity matches the current candidate exactly resumes the guided
+workflow at server-validation WITHOUT repeating the upload; contradictory journal evidence
+pauses at the 'stage' gate for human reconciliation — nothing is inferred, no upload
+repeats automatically (tests WF21–WF22). One test-FIXTURE correction during development
+(not a weakening): WF21/WF22 originally seeded a 13-stage state without the signing-
+receipt evidence the STEP 69A.2 evidence map requires for the claimed 'sign' stage, so
+the fail-closed gate correctly truncated the state and masked the path under test; both
+fixtures now create a synthetic SIGNING-RECEIPT.txt and seed its hash — no assertion
+weakened, evidence-map enforcement untouched. (4) Website automation roadmap RECORDED as
+DESIGN ONLY (ROADMAP.md, RELEASE-AUTOMATION.md §4a, RELEASE-MANAGER-GUIDE.md §7,
+SERVER-INTEGRATION-CONTRACT.md §4 rule 6): phases 69B.2 (authenticated ZIP validation +
+deployment rehearsal), 69B.3 (version-controlled website source + auto-generated release
+content from the SIGNED manifest), 69B.4 (unified production publication with website
+content in rehearsal/backup/verification/rollback), 69C (end-to-end release integration
+testing), 70 (official v1.2.1 publication) — each phase requires its own explicit user
+authorization before it starts. Standing rules recorded: every future release includes a
+website review step; previous-version downloads preserved; screenshots NEVER fabricated
+(owner-provided or an approved automated capture with a controlled demonstration dataset);
+local preview before publication; unrelated website content protected; no unrestricted
+production website access for Claude. Harness expanded 174 → 178 tests (SR21–SR22,
+WF21–WF22): 178/178 PASS official run. App suite 62/0/0; build 0 warnings/0 errors;
+Python contract 73/0 (PB3/PB5 SKIP on Windows); POSIX battery NOT RUN (commands
+recorded). No production action: nothing prepared, signed, staged, validated, deployed,
+tagged, merged or published; production remains 1.2.0; Step 69B.2 NOT started.
 **Protected results permissions, rehearsal correlation and recovery corrections —
 STEP 69B.1.1 (2026-12-18, COMPLETE).** An independent review of ae3c0af (STEP 69B.1)
 found seven defects; all were corrected on development only — application version stays
@@ -654,6 +703,17 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
   manual single-file build crashes at startup)
 
 ## Next action
+**Linux test portability, final recovery corrections and website automation roadmap —
+STEP 69B.1.2 (2026-12-18) is COMPLETE:** publication permission failures normalized
+fail-closed in the server result store (PB1–PB5); the POSIX battery reworked for
+production portability via POSIX ACLs/setpriv (NOT RUN on this host — commands recorded);
+durable never-deleted per-requestId correlation records + read-only correlation-lookup
+action (SR21–SR22); interrupted-staging crash-window recovery detection (WF21–WF22);
+website automation roadmap recorded as DESIGN ONLY. Harness 178/178 PASS; app suite
+62/0/0; build 0/0; Python contract 73/0. Pending version remains 1.2.1; production
+remains 1.2.0; nothing prepared, signed, staged, validated, deployed, tagged, merged or
+published. Next human action when ready: owner review of this step; then, if approved,
+Step 69B.2 must be explicitly authorized before it begins (it is NOT started here).
 **Protected results permissions, rehearsal correlation and recovery corrections —
 STEP 69B.1.1 (2026-12-18) is COMPLETE:** all seven independently reviewed defects
 were corrected in tools\ + server\linux\ + documentation only (publication permission
