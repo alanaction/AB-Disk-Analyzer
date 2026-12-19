@@ -118,6 +118,28 @@ the private key is held outside the repository and outside the web server.
   §15). No production connection; nothing installed, enabled or published; the
   integration gate stays DISABLED; application version remains 1.2.1. Server-side
   installation on the test container and production remains human-executed and pending.
+- **Release automation — STEP 69B.2.1 (DONE 2026-12-19, development and isolated
+  testing only)** — critical verification-integration corrections after an independent
+  Linux implementation review found the request-only-PASS defect (a structurally valid
+  request with NO artifacts produced an authoritative PASS): the protected processor now
+  enforces the full PENDING → RUNNING → actual-operation → authoritative-evidence
+  lifecycle (every missing dependency fails closed); trusted artifact validation is
+  implemented (server/linux/ab_trusted_validation.py — detached signature verified over
+  the exact manifest bytes BEFORE any field is trusted, RSA-3072/PSS-SHA256, bounded
+  reads, staged files never executed or imported); the processor invokes the REAL
+  deployment-rehearsal engine; failure-path rollback is exception-safe with bounded
+  streaming copies and bounded retry for transient OS-level file locks; the systemd unit
+  template supplies every required argument; the Windows external-stage authorization
+  gates require exact correlation and reject historical request-only PASS records
+  (server contract schemaVersion 1 → 2); a test-only installer was GENERATED, NOT
+  EXECUTED (tools/Install-IsolatedTestHost.ps1). New end-to-end behavioral suite
+  (test_end_to_end_69b21.py, 149 checks) exercises the real processor entry point with
+  real disposable fixture bytes. Automation harness stays 184/184; app suite 61/1
+  (T08 elevated-session environmental); Python contract 74/0, processor 72/0, zip-verify
+  47/0, rehearsal 142/0, E2E 149/0/1-skipped; POSIX battery NOT RUN on Windows. No
+  production connection; nothing installed, enabled or published; application version
+  remains 1.2.1; Step 69B.2 is NOT described as complete until the operation-level
+  integration exists on installed infrastructure (still human-executed and pending).
 - **Release automation — STEP 69B.3+ (PROPOSED roadmap, not started)** — recorded
   2026-12-18 as design only; each phase requires a new explicit user authorization
   before it starts. Production website facts (owner assessment 2026-12-18): the

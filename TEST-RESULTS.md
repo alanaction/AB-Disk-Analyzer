@@ -1,6 +1,81 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
-## STEP 69B.2 complete — authenticated ZIP validation, protected results processing, deployment rehearsal — 2026-12-19 (CURRENT)
+## STEP 69B.2.1 complete — critical verification-integration corrections — 2026-12-19 (CURRENT)
+
+Application version remains 1.2.1 (no increment), work on development only. No production
+connection, upload, trigger, signing or publication occurred; no production account or
+permission change was made; nothing installed, enabled or published; server-integration gate
+stays DISABLED (its default). No Linux server (production or test container) was accessed
+during this step; the test-only installer (tools/Install-IsolatedTestHost.ps1) was GENERATED
+but NOT EXECUTED.
+
+- **The original defect (STEP 69B.2, found by independent review):** a behavioral test
+  created a temp request directory holding ONLY a structurally valid request JSON (no EXE,
+  no ZIP, no latest.json, no .sig, no baseline) and the actual protected processor exited 0
+  and published a protected PASS result for BOTH validation and rehearsal. A request-only
+  result must never be authoritative.
+- **Behavioral evidence the defect is fixed (end-to-end suite, real processor entry point,
+  real disposable fixture bytes, isolated temp dirs):** `server/linux/tests/
+  test_end_to_end_69b21.py` → **149 checks passed / 0 failed / 1 skipped** (the skip is
+  E06 posix-publication-mode, Linux-only by design). The suite proves, against the REAL
+  processor, that: a valid request with no artifacts CANNOT pass; a valid rehearsal request
+  with no artifacts CANNOT pass; missing executable/ZIP/manifest/signature CANNOT pass; an
+  invalid signature CANNOT pass; a modified artifact CANNOT pass; a request-hash mismatch
+  CANNOT pass; a missing validation worker CANNOT pass; a missing rehearsal worker CANNOT
+  pass; forged staging evidence CANNOT pass; a historical request-only PASS cannot authorize
+  progression; a previous candidate's PASS cannot authorize another release; an actual valid
+  disposable signed release CAN pass; an actual successful rehearsal CAN pass; a failed
+  rehearsal invokes rollback; a failed rollback CANNOT pass; an interrupted operation CANNOT
+  pass; duplicate operations do not repeat work; the service command line supplies the
+  required arguments; and protected results are readable by the authorized reader. The
+  actual verification and rehearsal engines are NOT mocked away in the success paths.
+- **Windows-side verification of Step 69B.2.1 (2026-12-19, this host):**
+  - `dotnet build ABDiskAnalyzer.slnx -c Release` → **0 warnings, 0 errors**.
+  - Application test suite (`dotnet run --project tests/ABDiskAnalyzer.Tests -c Release`)
+    → **61 passed / 1 failed / 0 skipped**. The single failure is **T08** ("Access-denied
+    directory is reported, scan continues — ErrorCount >= 1"), the documented
+    environment-sensitive elevated-session case: this session runs elevated (IsAdmin=True),
+    so no access-denied directory is ever encountered. It is NOT a regression — no WPF or
+    application source was changed in this step (changes are tools\ + server\linux\ only).
+  - Release-automation self-test (`tools\Test-ReleaseAutomation.ps1`) → **184 tests |
+    PASS 184 | FAIL 0 | UNKNOWN 0 | SKIPPED 0** (exit 0).
+  - Server contract suite (`py -3 -I tests/test_contract.py`) → **74 / 0**.
+  - Protected results processor suite (`py -3 -I tests/test_disk_results_process.py`) →
+    **72 / 0**.
+  - Portable-ZIP verification suite (`py -3 -I tests/test_zip_verify.py`) → **47 / 0**.
+  - Deployment rehearsal suite (`py -3 -I tests/test_deployment_rehearsal.py`) → **142 / 0**.
+  - End-to-end 69B.2.1 behavioral suite (`py -3 -I tests/test_end_to_end_69b21.py`) →
+    **149 / 0 / 1 skipped** (deterministic across three consecutive runs).
+  - POSIX permission battery: NOT RUN on this Windows host (exit 2 by design); remains
+    owner-run Linux-only (server/linux/LINUX-TESTING.md).
+- **Corrections made in this step (all fail-closed):** request-only PASS eliminated
+  (processor lifecycle PENDING → RUNNING → actual operation → authoritative evidence →
+  PASS/FAIL/UNKNOWN, every missing dependency fails closed); trusted artifact validation
+  (server/linux/ab_trusted_validation.py — signature verified over exact manifest bytes
+  before any field is trusted; RSA-3072/PSS-SHA256 via `cryptography` or system openssl,
+  fail closed if neither is available; bounded reads enforced DURING the read; symlinks
+  refused; staged files never executed or imported); the processor now invokes the REAL
+  deployment-rehearsal engine (a syntactically correct request is insufficient); failure-path
+  rollback is exception-safe with bounded streaming copies (256 MB MemoryMax compatible) and
+  bounded retry for transient OS-level locks — this also fixes a real robustness defect the
+  E2E suite exposed: a freshly written EXE can be transiently locked by Windows Defender
+  (`PermissionError: WinError 32`), which previously abandoned the failure-restore path
+  ~27 % of runs (repro: 11/40); after the bounded-retry fix the repro is 40/40 rollback-OK
+  and the E2E suite is deterministic. A lock that PERSISTS beyond the retry budget still
+  yields an explicit failure note, so "a failed rollback never produces PASS" is unchanged.
+  Systemd unit templates now supply every required argument (--requests-dir/--store-dir),
+  the trusted interpreter path, isolated mode, all trusted modules, publication group and
+  file mode. Windows Get-ExternalStageEvidence requires exact correlation (workflow identity,
+  pending version, candidate hashes, request ID, expected operation, ZIP inclusion policy,
+  authenticated baseline identity); historical request-only PASS records are rejected; server
+  contract schemaVersion 1 → 2 (the client rejects schema-1 server results by shape).
+- **Remaining Linux-only testing:** the POSIX permission battery (PP13a/PP13b transition
+  from BLOCKED to PASS once the processor is installed on a test server); E06 posix-
+  publication-mode (skipped on Windows); the owner-executed run of all suites on the isolated
+  Debian container (commands in server/linux/LINUX-TESTING.md). Nothing here claims Linux
+  compatibility beyond what has actually been executed.
+
+## STEP 69B.2 complete — authenticated ZIP validation, protected results processing, deployment rehearsal — 2026-12-19
 
 Application version remains 1.2.1 (no increment), work on development only. No production
 connection, upload, trigger, signing or publication occurred; no production account or

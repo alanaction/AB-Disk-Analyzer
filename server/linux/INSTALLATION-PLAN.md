@@ -323,18 +323,26 @@ deliberately NOT invented here:
 
 ## 12. Future integration dependency: `/opt/abservers/scripts/ab-disk-results-process.py`
 
-**STATUS UPDATE (Step 69B.2, 2026-12-19): the processor is now IMPLEMENTED IN
-THIS REPOSITORY** as `server/linux/ab_disk_results_process.py` (66/0 checks in
-`server/linux/tests/test_disk_results_process.py`), honouring the interface in
-§12.1 below. It is **NOT INSTALLED on any server** — the production path
-`/opt/abservers/scripts/ab-disk-results-process.py` still does not exist, the
-results-writer `.path`/`.service` pair remains uninstalled, and the Windows
-integration gate stays DISABLED (the default). Installation remains a future,
-human-executed action (§9). The §12.2 collection list is still open: the
+**STATUS UPDATE (Step 69B.2.1, 2026-12-19): the processor is IMPLEMENTED IN
+THIS REPOSITORY** as `server/linux/ab_disk_results_process.py` (72/0 checks in
+`server/linux/tests/test_disk_results_process.py`; 149-check end-to-end
+behavioral suite `server/linux/tests/test_end_to_end_69b21.py` exercises the REAL
+processor entry point), honouring the interface in §12.1 below. STEP 69B.2.1
+ELIMINATED the request-only-PASS defect found by independent review: the processor
+now enforces the full lifecycle request → structure → PENDING → RUNNING → actual
+operation → authoritative-evidence verification → PASS/FAIL/UNKNOWN, and a
+correctly formatted request with NO artifacts can never produce a PASS (every
+missing dependency fails closed). It is **NOT INSTALLED on any server** — the
+production path `/opt/abservers/scripts/ab-disk-results-process.py` still does not
+exist, the results-writer `.path`/`.service` pair remains uninstalled, and the
+Windows integration gate stays DISABLED (the default). Installation remains a
+future, human-executed action (§9; the generated installer is §15 and
+tools/Install-IsolatedTestHost.ps1). The §12.2 collection list is still open: the
 processor consumes correlated REQUEST files through the repository libraries and
 never assumes how the legacy production scripts report outcomes; M-3/M-4 must
 still be collected before any production-facing integration. Nothing in Step
-69B.1, 69B.1.1 or 69B.2 installs, enables, deploys or simulates it on a server.
+69B.1, 69B.1.1, 69B.2 or 69B.2.1 installs, enables, deploys or simulates it on a
+server.
 
 ### 12.1 Precise integration interface the processor must satisfy
 
@@ -482,7 +490,9 @@ protected; no unrestricted production website access for Claude; production
 publication always requires explicit human authorization; previous-version
 downloads preserved.
 
-## 14. Trusted validation evidence architecture (Step 69B.2 section 7)
+## 14. Trusted validation evidence architecture (Step 69B.2 section 7;
+## STEP 69B.2.1: the trusted artifact-validation component is now IMPLEMENTED
+## IN THIS REPOSITORY as server/linux/ab_trusted_validation.py)
 
 This section records the DESIGN of the trusted-evidence chain that turns an
 owner-triggered validation into an authoritative, non-forgeable result the
@@ -491,6 +501,27 @@ human-executed installation; nothing here is installed or connected by this
 task. The architecture deliberately introduces NO new trust mechanism: every
 forge-resistance property below is enforced by permissions and code that
 already exist in this repository and are covered by committed tests.
+
+**STEP 69B.2.1 addition — trusted artifact validation (IMPLEMENTED in code).**
+`server/linux/ab_trusted_validation.py` is the TRUSTED component that runs under
+the restricted processor identity and independently establishes the identity of the
+staged release candidate BEFORE any manifest field is trusted: (1) the detached
+signature is verified (RSA-3072/PSS-SHA256) over the EXACT bytes of latest.json
+using the approved public trust anchor — no manifest field is parsed as
+authoritative before this succeeds; (2) the manifest is then authenticated
+field-by-field against the request identity and the ACTUAL staged bytes (EXE
+digest/size, ZIP digest/size); (3) the portable ZIP is verified with the
+established ab_zip_verify module. Design rules: established cryptographic
+implementations only (`cryptography` when importable, else the system `openssl`
+CLI; if NEITHER is available every signature-dependent check FAILS CLOSED — the
+module never produces a PASS without a crypto backend and never hand-rolls RSA);
+bounded reads enforced DURING the read (never after); symlinks refused (O_NOFOLLOW
++ lstat); the exact bytes verified are the exact bytes the processor hands to the
+remainder of the operation; staged application files are NEVER executed and no
+staged module is ever imported (the ZIP is opened as data only). This is the
+component that makes the request-only-PASS path impossible: an independently
+verified signature + byte-identity check stands between a staging-supplied request
+and any authoritative result.
 
 ### 14.1 Identities and the evidence chain
 
@@ -556,13 +587,26 @@ already exist in this repository and are covered by committed tests.
 The trust boundary above is not asserted by documentation alone: the POSIX
 battery (PP3–PP6b, PP7a–PP7h, PP8a–PP8g, PP9a–PP9e, PP12) enforces the
 permission topology live on Debian with real identities; the processor suite
-(66 checks) covers forged results, identity conflicts, quarantine and
-fail-closed guards at library level; the client-side SR/JR/WF suites enforce
-absence-is-never-success on Windows. PP13a/PP13b remain BLOCKED until the
-unit is actually installed — accurately, never as a pass.
+(72 checks) covers forged results, identity conflicts, quarantine and
+fail-closed guards at library level; the end-to-end behavioral suite
+(server/linux/tests/test_end_to_end_69b21.py, 149 checks) exercises the REAL
+processor entry point with real disposable fixture bytes and proves the
+request-only/mismatched/forged/historical-PASS cases all fail closed; the
+client-side SR/JR/WF suites enforce absence-is-never-success on Windows.
+PP13a/PP13b remain BLOCKED until the unit is actually installed — accurately,
+never as a pass.
 
 ## 15. Test-only installation procedure (Step 69B.2 section 11 — GENERATED,
 ## NOT EXECUTED; human-operator runbook for the DISPOSABLE test environment only)
+
+**Executable installer (STEP 69B.2.1):** this procedure is also available as a
+generated script, `tools/Install-IsolatedTestHost.ps1`, with `--plan` (default),
+`--apply`, `--verify`, `--rollback` and `--cleanup` modes. It was GENERATED but
+NOT EXECUTED: no connection to either Linux server has been made. Like this
+runbook it enforces the scope guard below (it refuses production Web-Server and
+10.0.0.148 and requires positive identification of the isolated test host), uses
+disposable test trust material exclusively, and never deletes an account or file
+it did not create or explicitly manage.
 
 **Scope guard:** this procedure targets the owner's DISPOSABLE test container
 ABServers-Release-Test (10.0.0.149) ONLY. **Production Web-Server 10.0.0.148

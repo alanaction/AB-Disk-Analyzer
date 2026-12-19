@@ -87,10 +87,13 @@ path of the protected results area's sibling staging request directory). File na
 are unique per request; the client uploads under a unique temp name and renames
 no-clobber, then verifies by downloading the committed file back and hashing it.
 
-Schema (schemaVersion 1):
+Schema (schemaVersion 2 — STEP 69B.2.1 bumped the server request/result contract from
+1 to 2 so that historical request-only PASS records created under the incomplete Step
+69B.2 processor contract can never authorize progression; local tracking records and
+the gate file keep their own schemaVersion 1):
 
     {
-      "schemaVersion": 1,
+      "schemaVersion": 2,
       "requestId": "<32 lowercase hex characters>",
       "operation": "validate | rehearsal",
       "application": "AB Disk Analyzer",
@@ -143,10 +146,10 @@ read approved results but cannot create/replace/modify/rename/delete them or the
 parent directories (see the matrix in server\linux\INSTALLATION-PLAN.md §3 and §4
 below).
 
-Schema (schemaVersion 1):
+Schema (schemaVersion 2 — STEP 69B.2.1 bump; see §2.2):
 
     {
-      "schemaVersion": 1,
+      "schemaVersion": 2,
       "requestId": "<32 lowercase hex>",
       "operation": "validate | rehearsal",
       "application": "AB Disk Analyzer",
@@ -235,6 +238,18 @@ server\linux\INSTALLATION-PLAN.md §§2-3, 7-8.
    separate requests/ subdirectory. Removing it leaves the legacy behaviour untouched.
 4. No server-side change is required for the Windows tools to keep working with the
    current production server while the gate is disabled.
+5. **Server contract schemaVersion 1 → 2 (STEP 69B.2.1):** the server request/result
+   contract schema was bumped so that the client and the trusted processor both reject
+   any request or result whose `schemaVersion` is not exactly 2. This is the deliberate
+   contract-version change that makes historical request-only PASS records (created under
+   the incomplete Step 69B.2 processor contract, where a structurally valid request with
+   NO artifacts produced an authoritative PASS) impossible to use for progression: a
+   schema-1 result is rejected by shape before any field is trusted, and a schema-1
+   request is refused by intake. The bump is confined to the server contract; the local
+   tracking record, the staging-operation journal and the integration gate file keep
+   their own local `schemaVersion: 1` (they are not the server contract and are never
+   authoritative on their own). Both sides fail closed: an unexpected schemaVersion is a
+   violation, never a fallback.
 
 ### 2.6 Client-side enablement (IMPLEMENTED)
 
@@ -351,10 +366,14 @@ PROPOSED contract:
 | Result store concurrency (serialized mutations, conflicting-identity refusal) | IMPLEMENTED in server\linux\ab_result_store.py (inter-process store lock; CC1-CC6e) |
 | Published result file permissions (abresults:abrelease-read 0640, umask-proof) | IMPLEMENTED in ab_result_store.py publication policy; the production deployment of the group/area is PROPOSED - NOT INSTALLED |
 | Protected results area + restricted writer identity (section 2.3/2.4) | PROPOSED - NOT INSTALLED (server\linux\INSTALLATION-PLAN.md) |
-| `/opt/abservers/scripts/ab-disk-results-process.py` | IMPLEMENTED IN REPOSITORY as server\linux\ab_disk_results_process.py (Step 69B.2 section 6; 66/0 checks) — **NOT INSTALLED on any server**; deployment remains a future human-executed action (INSTALLATION-PLAN.md §9/§12) |
+| `/opt/abservers/scripts/ab-disk-results-process.py` | IMPLEMENTED IN REPOSITORY as server\linux\ab_disk_results_process.py (Step 69B.2; 72/0 checks) — **NOT INSTALLED on any server**. STEP 69B.2.1 ELIMINATED the request-only-PASS defect: the processor now enforces the full lifecycle request → structure → PENDING → RUNNING → actual operation → authoritative-evidence verification → PASS/FAIL/UNKNOWN; a correctly formatted request with no artifacts/artifact-evidence can never produce a PASS, and every missing dependency (validation engine, artifact, evidence source) fails closed. Deployment remains a future human-executed action (INSTALLATION-PLAN.md §9/§12) |
+| Trusted artifact validation | IMPLEMENTED IN REPOSITORY as server\linux\ab_trusted_validation.py (Step 69B.2.1) — independent verification: detached signature over the EXACT manifest bytes BEFORE any field is trusted (RSA-3072/PSS-SHA256; `cryptography` backend when importable, else system openssl CLI, else FAIL CLOSED — no hand-rolled RSA), approved application identity, expected version, canonical EXE URL/filename, actual EXE byte size + SHA-256, authenticated ZIP metadata, actual ZIP byte size + SHA-256, portable-ZIP structure via ab_zip_verify, embedded-EXE byte identity, request identity bound to the verified bytes; bounded reads enforced DURING the read, symlinks refused, staged files never executed or imported — not deployed |
+| Server contract schemaVersion 1 → 2 | IMPLEMENTED on both sides (STEP 69B.2.1): server\linux\ab_server_contract.py SCHEMA_VERSION=2; Windows client $ReleaseConfig.ServerContractSchemaVersion=2; schema-1 server results/requests are rejected by shape (fail closed), which is what makes historical request-only PASS records unable to authorize progression. Local formats (tracking record, journal, gate) keep schemaVersion 1 |
+| End-to-end behavioral regression suite | IMPLEMENTED IN REPOSITORY as server\linux\tests\test_end_to_end_69b21.py (Step 69B.2.1; 149 checks) — exercises the REAL processor entry point with real disposable fixture bytes; proves request-only/missing/invalid/modified/forged/historical-PASS cases all fail closed while an actual valid disposable signed release passes; the verification and rehearsal engines are NOT mocked away in the success paths |
 | Server request intake / result store (Python) | Library + tests exist and are regression-tested (server\linux\), nothing deployed |
 | Server-side portable-ZIP verification | IMPLEMENTED IN REPOSITORY as server\linux\ab_zip_verify.py (Step 69B.2 section 5; 47/0 checks) — not deployed |
-| Deployment rehearsal engine | IMPLEMENTED IN REPOSITORY as server\linux\ab_deployment_rehearsal.py (Step 69B.2 section 8; 142/0 checks) — not deployed |
+| Deployment rehearsal engine | IMPLEMENTED IN REPOSITORY as server\linux\ab_deployment_rehearsal.py (Step 69B.2 section 8; 142/0 checks) — not deployed. STEP 69B.2.1: the protected processor now invokes the REAL engine; failure-path rollback is exception-safe with bounded streaming copies (256 MB MemoryMax compatible) and bounded retry for transient OS-level file locks (Windows WinError 32/33, POSIX EBUSY/EAGAIN) — a persistent lock still yields an explicit failure, so "a failed rollback never produces PASS" is unchanged |
+| Test-only isolated installation | GENERATED, NOT EXECUTED (tools\Install-IsolatedTestHost.ps1, Step 69B.2.1): --plan default, --apply/--verify/--rollback/--cleanup; refuses production Web-Server and 10.0.0.148; ABServers-Release-Test / 10.0.0.149 only; disposable test trust material only. No connection to either Linux server has been made |
 | ZIP trust fields in latest.json (section 3) | IMPLEMENTED IN REPOSITORY TOOLING (optional fields; HV1/HV2 prove historical-client tolerance against the actual released v1.2.0 updater); production manifest emission still requires explicit approval |
 | Website metadata contract (section 4) | PROPOSED - Step 69B+ |
 | Production publication | HUMAN ACTION ONLY, always |

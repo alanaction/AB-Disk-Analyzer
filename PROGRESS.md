@@ -1,6 +1,73 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**Critical verification-integration corrections — STEP 69B.2.1 (2026-12-19, COMPLETE:
+development and isolated testing only).** Application version stays 1.2.1 (no increment),
+NO application source modified, development branch only; NO production connection/account/
+permission change, nothing installed/enabled/published, no permanent accounts created,
+integration gate stays DISABLED, no website change, Step 69B.3 NOT started. An independent
+Linux implementation review found a CRITICAL defect in STEP 69B.2: a behavioral test created
+a temp request directory holding ONLY a structurally valid request JSON (no EXE, no ZIP, no
+latest.json, no .sig, no baseline) and the actual processor exited 0 and published a
+protected PASS result for BOTH validation and rehearsal. That request-only-PASS path is now
+ELIMINATED. Delivered: (1) request-only PASS eliminated — the protected processor
+(server/linux/ab_disk_results_process.py) now enforces the full lifecycle request →
+structure → PENDING → RUNNING → actual operation → authoritative-evidence verification →
+PASS/FAIL/UNKNOWN; a correctly formatted request with no artifacts/artifact-evidence can
+never produce a PASS, and every missing dependency fails closed. (2) TRUSTED artifact
+validation implemented (server/linux/ab_trusted_validation.py) — independent server-side
+verification: detached signature over exact manifest bytes BEFORE any field is trusted
+(RSA-3072/PSS-SHA256; `cryptography` backend when importable, else system openssl CLI,
+else FAIL CLOSED — no hand-rolled RSA math), approved application identity, expected
+release version, canonical executable URL/filename, actual EXE byte size + SHA-256,
+complete authenticated ZIP metadata, actual ZIP byte size + SHA-256, portable-ZIP structure
+via the established ab_zip_verify module, embedded-EXE byte identity, request identity bound
+to the verified bytes; bounded reads enforced DURING the read, symlinks refused, staged files
+never executed or imported. (3) Trusted evidence handoff architecture documented
+(INSTALLATION-PLAN.md) — dedicated restricted verification-worker identity, narrowly scoped
+read access, protected private workspace + protected evidence handoff, restricted results
+writer, read-only retrieval; uploader cannot forge evidence/write authoritative results/
+replace trusted scripts; every operation bound to its exact requestId; results never reused
+across candidates; interrupted verification never PASSes; conflicting/replayed operations fail
+closed; validator failure never converted to PASS; validation and rehearsal remain separate.
+(4) Actual deployment rehearsal integrated — the protected processor invokes the REAL
+ab_deployment_rehearsal engine; rehearsal PASS requires every mandatory check (request
+correlation, authenticated baseline + candidate verification, EXE/ZIP integrity, downgrade +
+same-version replacement protection, versioned destination-collision checks, simulated
+publication of versioned EXE/ZIP + signed manifest/signature, post-simulation verification,
+rollback exercise, exact restored-state inventory); a syntactically correct request is
+insufficient and a non-executed engine never PASSes. (5) Failure-path rollback made
+exception-safe with bounded streaming copies (MemoryMax 256 MB compatible) and bounded retry
+for transient OS-level file locks (Windows WinError 32/33, POSIX EBUSY/EAGAIN) — a persistent
+lock still yields an explicit failure, so the "failed rollback never PASSes" guarantee is
+unchanged; failure evidence of the original fault is always preserved. (6) Systemd unit
+templates corrected — ab-disk-results-writer.service now supplies the required trusted
+Python interpreter, isolated mode, all required trusted modules and every required argument
+(--requests-dir / --store-dir), approved publication group + file mode, service identities,
+narrow permissions; existing security restrictions preserved. (7) Windows authorization gates
+corrected — Manage-Release.ps1 Get-ExternalStageEvidence requires exact correlation against
+the current guided-workflow identity, pending version, candidate hashes, request ID, expected
+operation, ZIP inclusion policy and authenticated baseline identity; historical request-only
+PASS records are rejected; server contract schemaVersion 1 → 2 (server schema-1 results are
+rejected by shape; local formats keep schemaVersion 1). (8) Test-only installer GENERATED
+NOT EXECUTED (tools/Install-IsolatedTestHost.ps1: --plan default, --apply/--verify/--rollback/
+--cleanup; refuses production Web-Server and 10.0.0.148; ABServers-Release-Test / 10.0.0.149
+only; disposable test trust material only). (9) End-to-end behavioral regression suite
+(server/linux/tests/test_end_to_end_69b21.py, 149 checks) exercises the REAL processor entry
+point with real disposable fixture bytes — valid request with no artifacts CANNOT pass,
+missing/invalid/modified artifacts CANNOT pass, request-hash mismatch CANNOT pass, forged
+staging evidence CANNOT pass, historical request-only PASS cannot authorize progression,
+previous-candidate PASS cannot authorize another release, an actual valid disposable signed
+release CAN pass, an actual successful rehearsal CAN pass, failed rehearsal invokes rollback,
+failed rollback cannot pass, interrupted operation cannot pass, duplicates do not repeat work,
+service command line supplies required arguments, authorized reader can read protected
+results. Verification (this Windows host): build 0 warnings/0 errors; app suite 61/1 (the
+single failure is the documented T08 environment-sensitive elevated-session case — IsAdmin=True
+confirmed; not a regression, no WPF source changed); release-automation harness 184/184 PASS
+(EXIT=0); Python contract 74/0, results-processor 72/0, zip-verify 47/0, deployment-rehearsal
+142/0, E2E-69B.2.1 149/0/1-skipped (E06 POSIX-publication-mode is Linux-only); POSIX
+permission battery NOT RUN on Windows (exit 2 by design, remains owner-run Linux-only).
+STOP for owner review after Step 69B.2.1; do NOT start Step 69B.3 (it is NOT started here).
 **Authenticated portable-ZIP validation, protected results processing and deployment
 rehearsal engine — STEP 69B.2 (2026-12-19, COMPLETE: development and isolated testing
 only).** Application version stays 1.2.1 (no increment), NO application source modified,
@@ -811,6 +878,30 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
   manual single-file build crashes at startup)
 
 ## Next action
+**Critical verification-integration corrections — STEP 69B.2.1 (2026-12-19) is COMPLETE
+(development and isolated testing only):** the STEP 69B.2 request-only-PASS defect is
+eliminated; the protected processor now enforces the full PENDING → RUNNING → actual-operation
+→ authoritative-evidence lifecycle, trusted artifact validation is implemented in
+server/linux/ab_trusted_validation.py (signature verified over exact manifest bytes before
+any field is trusted; bounded reads; staged files never executed), the actual deployment
+rehearsal engine is invoked by the processor, failure-path rollback is exception-safe with
+bounded streaming copies and bounded retry for transient OS locks, systemd templates supply
+every required argument, the Windows external-stage authorization gates require exact
+correlation (server contract schemaVersion 1 → 2), and the test-only installer is GENERATED
+NOT EXECUTED (tools/Install-IsolatedTestHost.ps1). The end-to-end behavioral suite
+(test_end_to_end_69b21.py, 149 checks) exercises the real processor entry point with real
+disposable fixture bytes and proves request-only/mismatched/forged/historical-PASS cases all
+fail closed while an actual valid disposable signed release passes. Verification: build 0/0;
+app suite 61/1 (T08 elevated-session environmental, not a regression); harness 184/184
+EXIT=0; Python contract 74/0, processor 72/0, zip-verify 47/0, rehearsal 142/0, E2E
+149/0/1-skipped; POSIX battery NOT RUN on Windows (owner-run Linux-only). Pending version
+remains 1.2.1; production remains 1.2.0; nothing prepared, signed, staged, validated,
+deployed, tagged, merged or published; the integration gate stays DISABLED; no server access
+occurred. Next human action when ready: owner review of this step; then, if approved, the
+human-executed isolated test-container installation per INSTALLATION-PLAN.md §15 (production
+Web-Server 10.0.0.148 must never be targeted), followed by gate enablement and an explicit
+authorization for Step 69B.3. STOP after Step 69B.2.1 and await owner review; do not start
+Step 69B.3 (it is NOT started here).
 **Authenticated ZIP validation, protected results processing and deployment rehearsal —
 STEP 69B.2 (2026-12-19) is COMPLETE (development and isolated testing only):**
 backward-compatible authenticated portable-ZIP trust (HV1/HV2 proven against the actual

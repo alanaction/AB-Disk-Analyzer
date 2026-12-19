@@ -949,13 +949,22 @@ def test_confinement():
         for dirpath, dirnames, filenames in os.walk(root):
             for name in filenames:
                 found.append(os.path.relpath(os.path.join(dirpath, name), root))
+        # The rehearsal now also produces a publication/ subtree (simulated
+        # publication of the versioned EXE + portable ZIP). Accept either the
+        # backup-seeded layout or the empty-baseline layout, each including the
+        # publication files.
+        pub_zip_name = "ABDiskAnalyzer-%s-win-x64.zip" % cand["version"]
         check("confinement.root-only-writes",
               sorted(found) == sorted(["state.json",
                                        os.path.join("target", EXE_NAME),
-                                       os.path.join("backup", EXE_NAME)])
+                                       os.path.join("backup", EXE_NAME),
+                                       os.path.join("publication", EXE_NAME),
+                                       os.path.join("publication", pub_zip_name)])
               or sorted(found) == sorted([
                   "state.json",
-                  os.path.join("target", EXE_NAME)]),
+                  os.path.join("target", EXE_NAME),
+                  os.path.join("publication", EXE_NAME),
+                  os.path.join("publication", pub_zip_name)]),
               "unexpected layout under root: %r" % sorted(found))
     finally:
         shutil.rmtree(parent, ignore_errors=True)

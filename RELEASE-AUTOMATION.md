@@ -24,19 +24,27 @@ fail closed, and never store credentials.
 | `Test-UpdateManifest.ps1` | verifies a manifest+signature pair against a trust key (one implementation of the crypto contract) | yes |
 | `Test-EndToEndUpdate.ps1` | isolated end-to-end update suite with disposable keys (99.0.0 → 99.0.1) | yes, on request |
 | `Push-ClaudeChanges.ps1` | Stop-hook: pushes ONLY `development` when unpushed commits exist, after verifying remote URL + PRIVATE visibility (fail closed) | via Claude Code Stop hook |
+| `Install-IsolatedTestHost.ps1` | **GENERATED, NOT EXECUTED (Step 69B.2.1).** Test-only installer for the DISPOSABLE release-test host: `--plan` (default) / `--apply` / `--verify` / `--rollback` / `--cleanup`. Refuses production Web-Server and 10.0.0.148; requires positive identification of the isolated test host (ABServers-Release-Test / 10.0.0.149); disposable test trust material exclusively; never deletes an account or file it did not create or explicitly manage. No connection to either Linux server has been made | NEVER without explicit human action |
 
-**Linux server components (server\linux\, Step 69B.1):** a version-controlled home for
-the server-side pieces of the protected-results architecture, kept separate from the
-application source. Contains the shared request/result contract library
-(ab_server_contract.py), request-intake classification (ab_request_intake.py), the
-authoritative result store (ab_result_store.py), TEMPLATE systemd units (NOT installed),
-the reviewed installation proposal (INSTALLATION-PLAN.md, including the flagged missing
-production information M-1..M-5) and behavioural tests (test_contract.py — runs on any
-platform; test_posix_permissions.py — POSIX only, recorded NOT RUN on Windows with the
-exact commands). Nothing in server\linux\ installs or deploys anything; it never imports
-or executes anything supplied through staging. The production scripts in
-/opt/abservers/scripts/ are NOT in this repository — their contents were not available
-and are deliberately not invented (INSTALLATION-PLAN.md M-3).
+**Linux server components (server\linux\, Steps 69B.1/69B.2/69B.2.1):** a
+version-controlled home for the server-side pieces of the protected-results
+architecture, kept separate from the application source. Contains the shared
+request/result contract library (ab_server_contract.py — schemaVersion 2 since
+Step 69B.2.1), request-intake classification (ab_request_intake.py), the
+authoritative result store (ab_result_store.py), portable-ZIP verification
+(ab_zip_verify.py), trusted artifact validation (ab_trusted_validation.py, Step
+69B.2.1), the protected results processor (ab_disk_results_process.py), the
+deployment rehearsal engine (ab_deployment_rehearsal.py), TEMPLATE systemd units
+(NOT installed), the reviewed installation proposal (INSTALLATION-PLAN.md,
+including the flagged missing production information M-1..M-5) and behavioural
+tests (test_contract.py — runs on any platform; test_posix_permissions.py —
+POSIX only, recorded NOT RUN on Windows with the exact commands;
+test_zip_verify.py / test_disk_results_process.py / test_deployment_rehearsal.py /
+test_end_to_end_69b21.py — Step 69B.2/69B.2.1 behavioural suites). Nothing in
+server\linux\ installs or deploys anything; it never imports or executes anything
+supplied through staging. The production scripts in /opt/abservers/scripts/ are
+NOT in this repository — their contents were not available and are deliberately
+not invented (INSTALLATION-PLAN.md M-3).
 
 ## 2. The pipeline
 

@@ -387,6 +387,24 @@ def transition_result(store_dir: str, request_id: str, new_state: str,
                 # A PASS verdict requires every recorded check to have passed.
                 if not checks or any(c.get("status") != contract.STATE_PASS for c in checks):
                     raise ResultStoreError("refusing PASS: checks are missing or not all PASS")
+                # STEP 69B.2.1: a PASS must additionally carry EVERY check name
+                # the contract mandates for this operation. The mandatory set is
+                # recomputed from the RECORDED identity (never from caller
+                # claims): a request-only record can never accumulate the
+                # artifact/rehearsal names it never earned, and an unknown
+                # operation has no mandatory set at all - it can never PASS.
+                mandatory = contract.mandatory_checks(existing.get("operation"),
+                                                     existing.get("includeZip"))
+                if not mandatory:
+                    raise ResultStoreError(
+                        "refusing PASS: no mandatory check set exists for the "
+                        "recorded operation")
+                recorded_names = {c.get("name") for c in checks}
+                missing = [name for name in mandatory if name not in recorded_names]
+                if missing:
+                    raise ResultStoreError(
+                        "refusing PASS: mandatory checks missing: %s"
+                        % ", ".join(missing[:12]))
             if new_state == contract.STATE_FAIL and not error_code:
                 raise ResultStoreError("refusing FAIL without an errorCode")
         if checks is not None:
@@ -476,6 +494,18 @@ def verdict_for(store_dir: str, request_id: str, request: Optional[dict] = None)
             return {"verdict": contract.STATE_UNKNOWN,
                     "reason": "result PASS failed correlation: %s" % "; ".join(failures[:5]),
                     "result": obj}
+    # STEP 69B.2.1 defense in depth: a PASS payload is authoritative only when
+    # it carries EVERY check name the contract mandates for its operation. The
+    # writer also refuses to record such a verdict, but the reader must never
+    # trust a file claiming PASS without the earned evidence either.
+    mandatory = contract.mandatory_checks(obj.get("operation"), obj.get("includeZip"))
+    recorded_names = {c.get("name") for c in obj.get("checks", []) if isinstance(c, dict)}
+    missing = [name for name in mandatory if name not in recorded_names]
+    if not mandatory or missing:
+        return {"verdict": contract.STATE_UNKNOWN,
+                "reason": "PASS payload lacks earned mandatory checks: %s"
+                          % (", ".join(missing[:12]) if missing else "no mandatory set"),
+                "result": obj}
     return {"verdict": contract.STATE_PASS, "reason": "PASS verified against requested identity",
             "result": obj}
 

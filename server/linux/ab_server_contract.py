@@ -34,7 +34,14 @@ from typing import Any, Dict, List, Optional, Tuple
 # Contract constants (single source of truth; mirrored in ReleaseConfiguration.ps1)
 # ---------------------------------------------------------------------------
 
-SCHEMA_VERSION = 1
+# STEP 69B.2.1: schema 2. The Step 69B.2 processor could establish a request-only
+# PASS without verifying any artifact bytes; schema 2 makes every historical
+# schema-1 request AND result structurally invalid on BOTH sides, so a
+# request-only PASS record created under the incomplete contract can never be
+# confused with, or reused to authorize, a schema-2 operation. Under schema 2 a
+# PASS result may only be written after the operation was ACTUALLY performed and
+# its authoritative evidence verified (see ab_trusted_validation.py).
+SCHEMA_VERSION = 2
 APPLICATION = "AB Disk Analyzer"
 
 OPERATION_VALIDATE = "validate"
@@ -92,6 +99,69 @@ RESULT_FIELDS = (
 )
 
 CHECK_FIELDS = ("name", "status", "detail")
+
+# ---------------------------------------------------------------------------
+# Mandatory check names (STEP 69B.2.1 sections 1/4/7)
+#
+# A result may establish PASS ONLY when it carries, for its operation, EVERY
+# check named here with status PASS. The Windows authorization gate
+# (tools\Manage-Release.ps1 Get-ExternalStageEvidence) requires the same names:
+# a structurally valid request alone can NEVER satisfy them, because the
+# artifact-evidence checks below are only ever recorded after the actual
+# operation was performed and its authoritative evidence verified. The names
+# are mirrored in tools\ReleaseConfiguration.ps1.
+# ---------------------------------------------------------------------------
+
+# Request-level structural checks (recorded for every accepted request; they
+# establish nothing on their own - the artifact/rehearsal checks below are
+# what a PASS result must additionally carry).
+STRUCTURAL_CHECKS = (
+    "contract-valid",
+    "filename-bound",
+    "identity-coherent",
+    "zip-metadata-consistent",
+    "operation-bound",
+)
+
+# Artifact-trust checks (validate AND rehearsal operations): produced only by
+# ab_trusted_validation after the detached signature was verified over the exact
+# manifest bytes and the artifact identities were established from those bytes.
+ARTIFACT_CHECKS = (
+    "trust-anchor-valid",
+    "signature-verified",
+    "manifest-authenticated",
+    "exe-identity-verified",
+)
+
+# Rehearsal-engine checks: produced only when ab_deployment_rehearsal
+# ACTUALLY executed every stage to completion inside the protected root.
+REHEARSAL_ENGINE_CHECKS = (
+    "baseline-captured",
+    "backup-created",
+    "deployment-simulated",
+    "deployment-verified",
+    "publication-simulated",
+    "post-publication-verified",
+    "rollback-exercised",
+    "restoration-verified",
+)
+
+
+def mandatory_checks(operation: Any, include_zip: Any) -> Tuple[str, ...]:
+    """The exact set of check names a terminal PASS result for this operation
+    must carry (every name present AND PASS). Fail closed on unknown input."""
+    if operation == OPERATION_VALIDATE:
+        names = list(STRUCTURAL_CHECKS) + list(ARTIFACT_CHECKS)
+        if include_zip is True:
+            names.append("zip-verified")
+        return tuple(names)
+    if operation == OPERATION_REHEARSAL:
+        names = list(STRUCTURAL_CHECKS) + list(ARTIFACT_CHECKS)
+        if include_zip is True:
+            names.append("zip-verified")
+        names.extend(REHEARSAL_ENGINE_CHECKS)
+        return tuple(names)
+    return ()  # unknown operation: no check set can ever authorize a PASS
 
 # Credential-like content must never appear in requests or results (the same
 # fail-closed spirit as tools\Update-Changelog.ps1). Patterns are deliberately

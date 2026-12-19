@@ -660,14 +660,14 @@ function Invoke-RequestValidation([string]$Kind = 'server-validation') {
                 zipSha256       = $cand.ZipSha
                 manifestSha256  = $cand.ManifestSha
                 status          = 'PENDING'
-                note            = 'Windows side has no server status endpoint yet; server integration is defined in SERVER-INTEGRATION-CONTRACT.md (Step 69B).'
+                note            = 'LOCAL tracking record only - this is NOT a submitted request. The actual correlated request is uploaded by Stage-Release.ps1 exclusively when the server integration gate is explicitly enabled (disabled by default). See SERVER-INTEGRATION-CONTRACT.md.'
             }
             $p = Join-Path $script:ValidationRequestsDir ("{0}-{1}.json" -f $target, $requestId)
             $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $p -Encoding ASCII
             Write-History 'request-validation' 'Pending' ("requestId {0}" -f $requestId)
         }
     } catch { Write-Warn ("WARNING: could not write validation request record: " + $_.Exception.Message) }
-    Write-Warn 'No Windows-side server status infrastructure exists in this phase. Manual verification steps:'
+    Write-Warn 'This local record does NOT mean a request was submitted. Server integration is DISABLED by default; when explicitly enabled, Stage-Release.ps1 uploads the correlated request and outcomes are read from the protected result store. Manual verification steps:'
     Write-Info ("  1. Confirm the staged finals exist remotely: sftp {0} 'ls -l {1}'" -f $ReleaseConfig.SftpAlias, $ReleaseConfig.RemoteStagingDir)
     Write-Info '  2. Server-side validation (ab-publish pipeline) runs out-of-band; record the outcome in the validation-requests record.'
     Write-Info '  3. Never create a DEPLOY trigger from Windows; production publication is a separate explicit server-side action.'
@@ -1162,19 +1162,37 @@ function Get-ProtectedResultSnapshot {
 
 function Get-ExternalStageEvidence {
     <#
-        STEP 69B.2 section 10: authoritative external-evidence decision for the
-        guided workflow's external-confirmation stages ('server-validation' /
-        'rehearsal-request' / 'rehearsal-confirm'). Fail-closed by design:
+        STEP 69B.2 section 10, HARDENED by STEP 69B.2.1 section 7: authoritative
+        external-evidence decision for the guided workflow's external-confirmation
+        stages ('server-validation' / 'rehearsal-request' / 'rehearsal-confirm').
+        Fail-closed by design:
           * the server integration gate is DISABLED (the default) -> never
             established; NO remote connection is made and the legacy
             out-of-band confirmation behaviour is preserved;
           * the gate is ENABLED -> the protected result store is retrieved
             read-only and a stage may advance ONLY when the store contains a
-            result whose operation matches exactly, whose contract shape is
-            valid, and which fully correlates to the locally resolved identity
-            (durable correlation records preferred, active journal as the
-            compatibility fallback). Absence, PENDING, UNKNOWN, malformed or
-            uncorrelated results NEVER establish a stage advance.
+            result that satisfies EVERY one of the following:
+              - contract shape valid (schemaVersion must equal the CURRENT
+                contract version, so historical request-only PASS records
+                created under the incomplete Step 69B.2 contract are rejected
+                by shape alone);
+              - operation matches exactly (operations never cross-authorize);
+              - full identity correlation against the locally resolved request
+                identity (durable correlation records preferred, active journal
+                as the compatibility fallback);
+              - the identity's version is the CURRENT pending/target version;
+              - the identity's hashes are the CURRENT candidate's hashes
+                (manifest/signature/EXE/ZIP, case-normalized);
+              - the identity's ZIP-inclusion policy is the CURRENT policy;
+              - for rehearsal: the result's baselineVersion is exactly the
+                current authenticated baseline (empty for first-install);
+              - the result carries EVERY mandatory check name for the
+                operation, each recorded PASS (a structurally valid request
+                alone can never accumulate the earned set);
+              - terminal state PASS.
+        Absence, PENDING, RUNNING, UNKNOWN, FAIL, malformed, uncorrelated,
+        wrong-version, wrong-hash, wrong-policy, incomplete-check-set or
+        baseline-mismatched results NEVER establish a stage advance.
         Returns [pscustomobject]@{ Established; GateEnabled; IdentityResolved; Reason; ResultName }.
         This function performs read-only retrieval only and never mutates anything.
     #>
@@ -1185,6 +1203,40 @@ function Get-ExternalStageEvidence {
     if (-not $gate.Enabled) {
         $out.Reason = 'server integration gate is DISABLED (the default) - the external outcome remains PENDING and legacy out-of-band confirmation applies'
         return $out
+    }
+    # STEP 69B.2.1: the CURRENT authoritative local state the evidence must
+    # correlate against. Anything that cannot be established fails closed.
+    $expectedVersion = Get-EffectivePendingVersion
+    if (-not $expectedVersion) {
+        $out.Reason = 'the current pending/target version could not be established; external evidence cannot be correlated (fail closed)'
+        return $out
+    }
+    $currentZipPolicy = if ($IncludeZip) { 'true' } else { 'false' }
+    $cand = Get-CandidateInfo -TargetVersion $expectedVersion
+    if (-not $cand.Exists) {
+        $out.Reason = ("the current candidate workspace for version {0} does not exist; evidence cannot be correlated against current candidate hashes (fail closed)" -f $expectedVersion)
+        return $out
+    }
+    $candExe = ([string]$cand.ExeSha).ToLowerInvariant()
+    $candManifest = ([string]$cand.ManifestSha).ToLowerInvariant()
+    $candSignature = ([string]$cand.SignatureSha).ToLowerInvariant()
+    $candZip = ([string]$cand.ZipSha).ToLowerInvariant()
+    if (-not (Test-ServerSha256Hex $candExe) -or -not (Test-ServerSha256Hex $candManifest) -or -not (Test-ServerSha256Hex $candSignature)) {
+        $out.Reason = ("the current candidate hashes for version {0} could not be established (EXE/manifest/signature); evidence cannot be correlated (fail closed)" -f $expectedVersion)
+        return $out
+    }
+    if ($currentZipPolicy -eq 'true' -and -not (Test-ServerSha256Hex $candZip)) {
+        $out.Reason = 'the current ZIP inclusion policy requires a portable ZIP but the current candidate ZIP hash could not be established (fail closed)'
+        return $out
+    }
+    # Rehearsal evidence additionally correlates against the authenticated
+    # baseline identity version (empty for first-install semantics).
+    $currentBaseline = ''
+    if ($Operation -ceq 'rehearsal') {
+        try {
+            $pendState = Read-PendingReleaseState -StatePath $script:PendingStatePath
+            $currentBaseline = ([string]$pendState.baselineProductionVersion)
+        } catch { $currentBaseline = '' }
     }
     # Local identity resolution: durable per-request correlation records first
     # (they survive independently of the single-file journal), active journal as
@@ -1212,6 +1264,24 @@ function Get-ExternalStageEvidence {
         if ($null -eq $identity) { continue }                                      # no local identity: nothing can correlate
         $corr = @(Get-ServerResultCorrelationFailures -ResultObj $r.Obj -RequestedIdentity $identity)
         if ($corr.Count -gt 0) { continue }                                         # mismatched identity: never authorizes
+        # STEP 69B.2.1 section 7: exact correlation against the CURRENT local
+        # state - pending version, candidate hashes, ZIP policy, baseline and
+        # the complete mandatory check set. Any gap fails closed.
+        if ([string]$identity['version'] -cne $expectedVersion) { continue }          # a previous candidate can never authorize
+        if (([string]$identity['exeSha256']).ToLowerInvariant() -cne $candExe) { continue }
+        if (([string]$identity['manifestSha256']).ToLowerInvariant() -cne $candManifest) { continue }
+        if (([string]$identity['signatureSha256']).ToLowerInvariant() -cne $candSignature) { continue }
+        if ($currentZipPolicy -eq 'true') {
+            if (([string]$identity['zipSha256']).ToLowerInvariant() -cne $candZip) { continue }
+        } elseif (([string]$identity['zipSha256']) -cne '') { continue }
+        if ([string]$identity['includeZip'] -cne $currentZipPolicy) { continue }      # ZIP inclusion policy must be the current one
+        if ($Operation -ceq 'rehearsal') {
+            $bvProp = Get-ServerContractPropertyValue -Obj $r.Obj -Name 'baselineVersion'
+            $bv = if ($null -ne $bvProp -and $null -ne $bvProp.Value) { [string]$bvProp.Value } else { '' }
+            if ($bv -cne $currentBaseline) { continue }                                 # wrong authenticated baseline: never authorizes
+        }
+        $mcFailures = @(Get-ServerResultMandatoryCheckFailures -ResultObj $r.Obj -Operation $Operation -IncludeZip ([bool]$IncludeZip))
+        if ($mcFailures.Count -gt 0) { continue }                                         # incomplete earned check set: never authorizes
         $stateProp = Get-ServerContractPropertyValue -Obj $r.Obj -Name 'result'
         $state = if ($null -ne $stateProp) { [string]$stateProp.Value } else { 'UNKNOWN' }
         if ($state -ceq 'PASS') {
@@ -1219,7 +1289,7 @@ function Get-ExternalStageEvidence {
             $rid = if ($null -ne $ridProp) { [string]$ridProp.Value } else { '?' }
             $out.Established = $true
             $out.ResultName = $r.Name
-            $out.Reason = ('correlated PASS result {0} (requestId={1}) authorizes this stage for the EXACT requested identity' -f $r.Name, $rid)
+            $out.Reason = ('correlated PASS result {0} (requestId={1}) authorizes this stage for the EXACT current identity, candidate hashes, ZIP policy, baseline and complete mandatory check set' -f $r.Name, $rid)
             return $out
         }
     }

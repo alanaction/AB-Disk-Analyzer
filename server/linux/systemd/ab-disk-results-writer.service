@@ -1,23 +1,56 @@
-# TEMPLATE ONLY - NOT INSTALLED BY THIS TASK (Step 69B.1).
+# TEMPLATE ONLY - NOT INSTALLED BY THIS TASK (Step 69B.2.1).
 # Intended for: ab-disk-results-writer.service on abservers.com.
 #
-# This unit models the RESTRICTED server-side identity that will write
-# authoritative result files into the protected area
+# This unit models the RESTRICTED server-side identity that consumes the
+# correlated request files from the staging request area and writes authoritative
+# result files into the protected area
 # /srv/sftp/abdeploy/results/disk-analyzer/ (SFTP-visible
 # /results/disk-analyzer/). It is a design reference for the future
 # human-executed installation described in ../INSTALLATION-PLAN.md.
 #
+# STEP 69B.2.1 CORRECTIONS (this revision):
+#   * ExecStart now supplies EVERY argument the processor requires and fails
+#     closed without: the explicit trusted interpreter (/usr/bin/python3),
+#     isolated mode (-I), the absolute production script path, --requests-dir,
+#     --store-dir, --artifacts-dir, --trust-key, --rehearsal-root,
+#     --publish-file-mode, --publish-group and --require-uid. The previous
+#     template invoked the script with NO arguments, which made the processor
+#     exit 2 (usage) - a unit that can never establish a result.
+#   * The hardening booleans use the "=true" spelling uniformly.
+#   * ReadWritePaths names EXACTLY the two locations the unit may write: the
+#     protected results area and the protected rehearsal root. ProtectSystem=
+#     strict keeps everything else read-only for this unit; the staging request
+#     area and the uploaded artifacts are READ-ONLY inputs (the processor has
+#     no staging write access by design), and the uploader identity (abdeploy)
+#     can never write the protected results area.
+#
 # BEFORE THIS TEMPLATE IS USED, the installation plan must supply:
 #   1. the restricted service account (proposed: 'abresults', no login shell,
 #      no sudo) and its UID (proposed 1002; owner confirmed UID 1002 /
-#      GID 1002 / GID 1003 available on 2026-12-18 - recheck before install),
-#   2. deployment of the processing script that consumes validated requests and
-#      emits results. The processor IS IMPLEMENTED IN THIS REPOSITORY
-#      (server/linux/ab_disk_results_process.py, tested by
-#      tests/test_disk_results_process.py, Step 69B.2) but is NOT INSTALLED on
-#      any server; installation is a future human-executed action described in
-#      INSTALLATION-PLAN.md §9/§12. Nothing here fabricates the deployed file,
-#   3. confirmation of the effective User= of the existing
+#      GID 1002 / GID 1003 available on 2026-12-18 - recheck before install).
+#      The ExecStart --require-uid value MUST equal the confirmed UID or the
+#      processor refuses to run (fail-closed identity gate).
+#   2. deployment of the processing script AND its trusted modules to
+#      /opt/abservers/scripts/: ab_disk_results_process.py, ab_server_contract
+#      .py, ab_request_intake.py, ab_result_store.py, ab_trusted_validation
+#      .py, ab_zip_verify.py and ab_deployment_rehearsal.py (all implemented
+#      and regression-tested in THIS repository, server/linux/, but NOT
+#      installed on any server; installation is a future human-executed action
+#      described in INSTALLATION-PLAN.md §9/§12). Nothing here fabricates the
+#      deployed files. -I isolated mode makes the script's own directory the
+#      only importable module path, so no staged or ambient module can be
+#      imported instead.
+#   3. the protected directories that must exist BEFORE the first run (the
+#      processor refuses to create any of them): the results area
+#      (abresults:abrelease-read 2750), its rejected/ quarantine subdirectory
+#      (abresults:abresults 0700) and the rehearsal root
+#      /srv/sftp/abdeploy/rehearsal/disk-analyzer (abresults:abresults 0700).
+#   4. additive, restrictive-preserving ACL grants so abresults can TRAVERSE the
+#      staging parents (execute-only g:abrelease-read entries; the staging mode
+#      bits 0750/0640 are PRESERVED, never loosened - INSTALLATION-PLAN.md
+#      M-2) and can read the uploaded artifact bytes through the narrowed grant
+#      documented in INSTALLATION-PLAN.md.
+#   5. confirmation of the effective User= of the existing
 #      abservers-validate.service / abservers-rehearse.service units.
 #      PARTIALLY RESOLVED (owner read-only assessment, 2026-12-18):
 #      abservers-validate.service is CONFIRMED as User=abdeploy /
@@ -41,29 +74,46 @@ Documentation=file:/opt/abservers/docs/disk-analyzer/INSTALLATION-PLAN.md
 Type=oneshot
 User=abresults
 Group=abresults
-ExecStart=/opt/abservers/scripts/ab-disk-results-process.py
-NoNewPrivileges=yes
+# Explicit trusted interpreter + isolated mode + absolute script path + every
+# required argument. The processor fails closed (exit 1) on any missing
+# piece of this contract; a request-only staging area can never yield PASS.
+ExecStart=/usr/bin/python3 -I /opt/abservers/scripts/ab-disk-results-process.py --requests-dir /srv/sftp/abdeploy/staging/disk-analyzer/requests --store-dir /srv/sftp/abdeploy/results/disk-analyzer --artifacts-dir /srv/sftp/abdeploy/staging/disk-analyzer --trust-key /opt/abservers/keys/disk-analyzer.xml --rehearsal-root /srv/sftp/abdeploy/rehearsal/disk-analyzer --publish-file-mode 0640 --publish-group abrelease-read --require-uid 1002
+NoNewPrivileges=true
 ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
-PrivateDevices=yes
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
-RestrictSUIDSGID=yes
-LockPersonality=yes
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX
 MemoryMax=256M
 CPUQuota=50%
-UMask=0022
+# Stricter than the 0022 default: every file the writer creates outside the
+# umask-proof publication policy (e.g. the rehearsal workspace) stays private
+# to the writer identity. Published result files are 0640 abresults:
+# abrelease-read regardless of this setting (the store's publication policy is
+# umask-proof by design).
+UMask=0027
 # ProtectSystem=strict makes the WHOLE hierarchy read-only for this unit, so
-# the one writable location is defined explicitly and must stay exactly this
-# path - never broadened (INSTALLATION-PLAN.md §3/§5). The confirmed
-# production validation unit runs the same strict mode with EMPTY
-# ReadWritePaths; this unit writes the protected results area, hence the
-# explicit entry.
-ReadWritePaths=/srv/sftp/abdeploy/results/disk-analyzer
+# the writable locations are defined explicitly and must never be broadened
+# (INSTALLATION-PLAN.md §3/§5):
+#   1. /srv/sftp/abdeploy/results/disk-analyzer  - the protected results area
+#      (the unit's ONLY writable production location; abdeploy reads it through
+#      abrelease-read membership, never through world bits, and can never write
+#      it), and
+#   2. /srv/sftp/abdeploy/rehearsal/disk-analyzer - the protected rehearsal
+#      root where the deployment rehearsal engine builds its simulated
+#      target/backup/publication areas per requestId. It is private to the
+#      writer identity (0700 abresults:abresults) and is never served by SFTP
+#      or the website.
+# The staging request area and the uploaded artifacts are deliberately NOT
+# listed: the processor consumes them READ-ONLY and the staging mode bits stay
+# exactly as production has them.
+ReadWritePaths=/srv/sftp/abdeploy/results/disk-analyzer /srv/sftp/abdeploy/rehearsal/disk-analyzer
 
 [Install]
 WantedBy=multi-user.target

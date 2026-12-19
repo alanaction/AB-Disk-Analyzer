@@ -3576,11 +3576,13 @@ function New-ServerResultDoc {
         [string]$SignatureSha256 = ('c' * 64),
         [string]$ExeSha256 = ('e' * 64),
         [object]$ZipSha256 = $null,
-        [bool]$IncludeZip = $false
+        [bool]$IncludeZip = $false,
+        [string]$BaselineVersion = $Version,
+        [object[]]$Checks = @()
     )
     $completed = if ($State -in @('PASS', 'FAIL', 'UNKNOWN')) { '2026-12-18T00:01:00Z' } else { $null }
     $doc = [ordered]@{
-        schemaVersion   = 1
+        schemaVersion   = $ReleaseConfig.ServerContractSchemaVersion
         requestId       = $RequestId
         operation       = $Operation
         application     = $Application
@@ -3593,12 +3595,22 @@ function New-ServerResultDoc {
         exeSha256       = $ExeSha256
         zipSha256       = $ZipSha256
         includeZip      = $IncludeZip
-        baselineVersion = $Version
-        checks          = @()
+        baselineVersion = $BaselineVersion
+        checks          = $Checks
         errorCode       = $null
         message         = $null
     }
     return ($doc | ConvertTo-Json -Depth 5 -Compress)
+}
+
+function New-ServerEarnedChecks {
+    # STEP 69B.2.1: the COMPLETE mandatory check set for an operation, every name
+    # recorded PASS - the Windows mirror of the Python earned_checks helper. A
+    # structurally valid request alone can never accumulate these names; only a
+    # result that actually earned the evidence carries them.
+    param([string]$Operation = 'validate', [bool]$IncludeZip = $false)
+    $names = @(Get-ServerMandatoryCheckNames -Operation $Operation -IncludeZip $IncludeZip)
+    return @($names | ForEach-Object { [pscustomobject]@{ name = $_; status = 'PASS'; detail = 'earned evidence (test fixture)' } })
 }
 
 function New-ServerJournalDoc {
@@ -4028,11 +4040,14 @@ Invoke-Test 'WF23 enabled gate: a correlated server PASS advances server-validat
     Set-StubEnv 'normal' (Join-Path $fixtureRoot 'wf23-remote') $log
     Set-ServerIntegrationGateFixture $ev.Ws $true
     # Correlation identity via the journal compatibility fallback + a correlated
-    # PASS result for operation 'validate' (fixture defaults all agree).
-    Write-TextNoBom -Path (Join-Path $ev.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'REQUEST_SENT' -Operation 'validate')
+    # PASS result for operation 'validate'. STEP 69B.2.1: the hardened external
+    # gate correlates against the CURRENT pending version, the CURRENT candidate
+    # hashes and the COMPLETE earned mandatory check set, so the fixture identity
+    # carries the real candidate hashes and the result carries the full earned set.
+    Write-TextNoBom -Path (Join-Path $ev.Ws 'staging-operation.json') -Text (New-ServerJournalDoc -State 'REQUEST_SENT' -Operation 'validate' -ExeSha256 $ev.ExeSha -ManifestSha256 $ev.ManifestSha -SignatureSha256 $ev.SignatureSha)
     $results = Get-StubResultsDir
     New-Item -ItemType Directory -Path $results -Force | Out-Null
-    Write-TextNoBom -Path (Join-Path $results ('result-' + $script:SRTestId + '.json')) -Text (New-ServerResultDoc -State 'PASS' -Operation 'validate')
+    Write-TextNoBom -Path (Join-Path $results ('result-' + $script:SRTestId + '.json')) -Text (New-ServerResultDoc -State 'PASS' -Operation 'validate' -ManifestSha256 $ev.ManifestSha -SignatureSha256 $ev.SignatureSha -ExeSha256 $ev.ExeSha -Checks (New-ServerEarnedChecks -Operation 'validate' -IncludeZip $false))
     $fields = @{ baselineVersion = '1.2.0'; sourceCommit = $ev.Head; exeSha256 = $ev.ExeSha; manifestSha256 = $ev.ManifestSha; signatureSha256 = $ev.SignatureSha; zipSha256 = $ev.ZipSha; signingReceiptSha256 = $ev.ReceiptSha; includeZip = 'false' }
     Seed-WorkflowState $ev.Ws (Get-StagePrefix 14) $fields
     $r = Invoke-Tool 'Manage-Release.ps1' (@('-Action', 'guided') + $ev.Args + $ev.SeamArgs + @('-SftpPath', $stub.StubPath))

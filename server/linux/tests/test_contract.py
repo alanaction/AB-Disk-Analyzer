@@ -67,6 +67,20 @@ def make_request(request_id="a" * 32, operation="validate", version="1.2.1",
     return req
 
 
+def earned_checks(req):
+    """The complete mandatory check set for this request, every name PASS.
+
+    STEP 69B.2.1: the result store recomputes the mandatory set from the
+    RECORDED identity and refuses any PASS that does not carry every mandatory
+    name. A request-only record can never accumulate the artifact/rehearsal
+    evidence it never earned - these tests must supply the full earned set
+    wherever they exercise the PASS path.
+    """
+    return [{"name": name, "status": contract.STATE_PASS}
+            for name in contract.mandatory_checks(req["operation"],
+                                                 req["includeZip"])]
+
+
 def write_request(request_dir, name, obj):
     os.makedirs(request_dir, exist_ok=True)
     with open(os.path.join(request_dir, name), "w", encoding="utf-8") as fh:
@@ -189,8 +203,17 @@ def test_result_store():
             check("RS5 FAIL without errorCode refused", False)
         except store.ResultStoreError:
             check("RS5 FAIL without errorCode refused", True)
+        # RS6: STEP 69B.2.1 - a PASS carrying only a partial check set is
+        # refused (the mandatory set is recomputed from the recorded identity);
+        # the full earned set is accepted.
+        try:
+            store.transition_result(store_dir, req["requestId"], contract.STATE_PASS,
+                                    checks=[{"name": "signature", "status": "PASS"}])
+            check("RS6a partial-check-set PASS refused", False)
+        except store.ResultStoreError:
+            check("RS6a partial-check-set PASS refused", True)
         res = store.transition_result(store_dir, req["requestId"], contract.STATE_PASS,
-                                       checks=[{"name": "signature", "status": "PASS"}])
+                                       checks=earned_checks(req))
         check("RS6 terminal PASS recorded", res["result"] == contract.STATE_PASS)
         check("RS7 completedUtc stamped on terminal", res["completedUtc"] is not None)
         try:
@@ -219,7 +242,7 @@ def test_result_store():
         store.write_initial_result(store_dir, wrong_ver)
         store.transition_result(store_dir, "1" * 32, contract.STATE_RUNNING)
         store.transition_result(store_dir, "1" * 32, contract.STATE_PASS,
-                                checks=[{"name": "x", "status": "PASS"}])
+                                checks=earned_checks(wrong_ver))
         req_mismatch = make_request(request_id="1" * 32, version="1.2.1")
         v4 = store.verdict_for(store_dir, "1" * 32, req_mismatch)
         check("RS13 previous-release result cannot authorize a new release",
@@ -229,7 +252,7 @@ def test_result_store():
         store.write_initial_result(store_dir, reh_req)
         store.transition_result(store_dir, "2" * 32, contract.STATE_RUNNING)
         store.transition_result(store_dir, "2" * 32, contract.STATE_PASS,
-                                checks=[{"name": "x", "status": "PASS"}])
+                                checks=earned_checks(reh_req))
         val_req = make_request(request_id="2" * 32, operation="validate")
         v5 = store.verdict_for(store_dir, "2" * 32, val_req)
         check("RS14 rehearsal result cannot satisfy validation requirement",
@@ -426,7 +449,7 @@ def test_concurrency():
         os.makedirs(store_c)
         rid3 = "c" * 32
         store.write_initial_result(store_c, make_request(request_id=rid3))
-        pass_checks = [{"name": "signature", "status": "PASS"}]
+        pass_checks = earned_checks(make_request(request_id=rid3))
 
         def terminal_race(idx):
             # deterministic even/odd split: half race for PASS, half for FAIL

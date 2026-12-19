@@ -6,7 +6,11 @@ Run:  py -I server/linux/tests/test_disk_results_process.py
       (from the repository root; -I isolates sys.path from the cwd)
 
 These tests exercise the FULL trust model of the processor:
-  * a well-formed, correctly named request produces a correlated PASS result,
+  * STEP 69B.2.1 SECTION 1: a well-formed, correctly named request ALONE can
+    NEVER produce a PASS - with no artifacts configured every artifact check
+    fails closed and the terminal verdict is FAIL,
+  * historical schema-1 requests (the incomplete Step 69B.2 contract) are
+    structurally invalid and never produce a result,
   * malformed / oversize / credential-bearing / wrong-case-hash requests never
     produce a result and are quarantined BY COPY,
   * replayed requests are deduplicated (never reprocessed),
@@ -19,9 +23,9 @@ These tests exercise the FULL trust model of the processor:
   * forged / malformed result files in the protected area are reported, never
     trusted, and no path ever synthesizes PASS.
 
-The processor verdicts are REQUEST-LEVEL AUTHENTICATION ONLY: these tests never
-assert cryptographic artifact verification (the processor has no artifact access
-by design).
+The POSITIVE (real disposable signed artifacts earn a PASS) behavioural tests
+live in tests/test_end_to_end_69b21.py, which drives the actual processor
+entry point with real RSA-3072 fixture material.
 """
 
 import hashlib
@@ -114,10 +118,13 @@ def run_proc(env, **kwargs):
 
 
 # ---------------------------------------------------------------------------
-# Happy paths
+# The earned-verdict core: a request alone is never a PASS
 # ---------------------------------------------------------------------------
 
-def test_validate_request_produces_correlated_pass():
+def test_request_only_never_produces_pass():
+    """STEP 69B.2.1 SECTION 1 (the original defect): a correctly formatted
+    request with NO artifacts (no EXE, no ZIP, no manifest, no signature, no
+    trust key) must NEVER produce a PASS. The verdict fails closed."""
     env = Env()
     try:
         req = make_request()
@@ -126,20 +133,35 @@ def test_validate_request_produces_correlated_pass():
         check("validate.accept-count", report["counts"]["accept"] == 1,
               str(report["counts"]))
         verdict = store.verdict_for(env.store, req["requestId"], req)
-        check("validate.verdict-pass", verdict["verdict"] == contract.STATE_PASS,
-              verdict["reason"])
+        check("validate.request-only-is-FAIL",
+              verdict["verdict"] == contract.STATE_FAIL, verdict["reason"])
         result = verdict["result"]
         check("validate.identity-echoed",
               result["operation"] == "validate" and result["version"] == VERSION
               and result["exeSha256"] == EXE_SHA and result["manifestSha256"] == MAN_SHA
               and result["signatureSha256"] == SIG_SHA and result["zipSha256"] is None
               and result["includeZip"] is False)
-        check("validate.checks-all-pass",
-              len(result["checks"]) >= 4
-              and all(c["status"] == contract.STATE_PASS for c in result["checks"]))
+        # The structural (request-level) checks are honest records and pass;
+        # they establish NOTHING on their own.
+        structural_passed = {c["name"] for c in result["checks"]
+                             if c["status"] == contract.STATE_PASS}
+        check("validate.structural-checks-recorded",
+              all(name in structural_passed for name in contract.STRUCTURAL_CHECKS),
+              str(sorted(structural_passed)))
+        # Every artifact check is recorded FAIL: the request-only path ends here.
+        artifact_checks = [c for c in result["checks"]
+                           if c["name"] in contract.ARTIFACT_CHECKS]
+        check("validate.artifact-checks-failed-closed",
+              len(artifact_checks) == len(contract.ARTIFACT_CHECKS)
+              and all(c["status"] == contract.STATE_FAIL for c in artifact_checks),
+              str(artifact_checks))
+        check("validate.fail-error-code-fail-closed",
+              (result["errorCode"] or "") in ("ARTIFACTS-UNCONFIGURED",
+                                              "NO-CRYPTO-BACKEND"),
+              str(result["errorCode"]))
         check("validate.message-scoped",
-              "does NOT verify" in (result["message"] or ""),
-              result["message"])
+              isinstance(result["message"], str) and result["message"] != "",
+              str(result["message"]))
         check("validate.completed-stamp",
               contract.UTC_STAMP_RE.match(result["completedUtc"] or "") is not None)
     finally:
@@ -154,7 +176,9 @@ def test_zip_request_round_trip():
         report = run_proc(env)
         check("zip.accept-count", report["counts"]["accept"] == 1)
         verdict = store.verdict_for(env.store, req["requestId"], req)
-        check("zip.verdict-pass", verdict["verdict"] == contract.STATE_PASS,
+        # A request-only ZIP-bearing request can never PASS either: without the
+        # authenticated ZIP bytes there is no "zip-verified" evidence.
+        check("zip.request-only-is-FAIL", verdict["verdict"] == contract.STATE_FAIL,
               verdict["reason"])
         check("zip.zip-echoed", verdict["result"]["zipSha256"] == ZIP_SHA
               and verdict["result"]["includeZip"] is True)
@@ -173,8 +197,12 @@ def test_operation_separation():
         check("opsep.both-accepted", report["counts"]["accept"] == 2)
         vv = store.verdict_for(env.store, vreq["requestId"], vreq)
         rv = store.verdict_for(env.store, rreq["requestId"], rreq)
-        check("opsep.validation-pass", vv["verdict"] == contract.STATE_PASS)
-        check("opsep.rehearsal-pass", rv["verdict"] == contract.STATE_PASS)
+        # Neither operation can PASS on a request alone (the rehearsal request
+        # additionally requires the ACTUAL rehearsal engine execution).
+        check("opsep.validation-fail-request-only",
+              vv["verdict"] == contract.STATE_FAIL, vv["reason"])
+        check("opsep.rehearsal-fail-request-only",
+              rv["verdict"] == contract.STATE_FAIL, rv["reason"])
         # A validation result can NEVER satisfy a rehearsal requirement and vice
         # versa: correlating the validation result against the rehearsal request
         # fails on the operation field.
@@ -354,14 +382,73 @@ def test_conflicting_identity_refused_and_quarantined():
         check("conflict.detected", second["counts"]["conflict"] == 1,
               str(second["counts"]))
         check("conflict.quarantined", len(second["quarantinedFiles"]) == 1)
-        # The established result is NEVER overwritten.
+        # The established result is NEVER overwritten: it keeps the ORIGINAL
+        # identity (version 1.2.1, never the conflicting 9.9.9).
         verdict = store.verdict_for(env.store, req["requestId"], req)
-        check("conflict.established-intact", verdict["verdict"] == contract.STATE_PASS,
+        check("conflict.established-intact",
+              verdict["verdict"] == contract.STATE_FAIL
+              and verdict["result"] is not None
+              and verdict["result"]["version"] == VERSION,
               verdict["reason"])
-        check("conflict.established-version",
-              verdict["result"]["version"] == VERSION)
     finally:
         env.cleanup()
+
+
+def test_historical_schema1_request_structurally_invalid():
+    """STEP 69B.2.1: schema 2 makes every historical schema-1 request (created
+    under the incomplete Step 69B.2 contract) structurally invalid on BOTH
+    sides. A historical request-only PASS record can therefore never be reused
+    to authorize a schema-2 operation."""
+    env = Env()
+    try:
+        req = make_request()
+        req["schemaVersion"] = 1  # the historical Step 69B.2 contract version
+        env.put_request(contract.expected_request_filename(req["requestId"]), req)
+        report = run_proc(env)
+        check("schema1.malformed", report["counts"]["malformed"] == 1,
+              str(report["counts"]))
+        check("schema1.no-result",
+              not os.path.exists(os.path.join(
+                  env.store, contract.expected_result_filename(req["requestId"]))))
+        check("schema1.quarantined-by-copy", len(report["quarantinedFiles"]) == 1)
+    finally:
+        env.cleanup()
+    # The mirrored case: a schema-1 RESULT file in the protected area is
+    # unexpected content - reported, never trusted, never treated as PASS.
+    env2 = Env()
+    try:
+        rid = "b" * 32
+        forged = {
+            "schemaVersion": 1,
+            "requestId": rid,
+            "operation": "validate",
+            "application": contract.APPLICATION,
+            "version": VERSION,
+            "result": contract.STATE_PASS,
+            "startedUtc": "2020-01-01T00:00:00Z",
+            "completedUtc": "2020-01-01T00:00:01Z",
+            "manifestSha256": MAN_SHA,
+            "signatureSha256": SIG_SHA,
+            "exeSha256": EXE_SHA,
+            "zipSha256": None,
+            "includeZip": False,
+            "baselineVersion": "",
+            "checks": [],
+            "errorCode": None,
+            "message": None,
+        }
+        with open(os.path.join(env2.store, contract.expected_result_filename(rid)),
+                  "wb") as handle:
+            handle.write(json.dumps(forged, ensure_ascii=True).encode("utf-8"))
+        report2 = run_proc(env2)
+        check("schema1.forged-result-reported",
+              any(str(u.get("entry", "")).endswith(rid + ".json")
+                  for u in report2["unexpectedStoreEntries"]),
+              str(report2["unexpectedStoreEntries"]))
+        check("schema1.forged-result-not-pass",
+              store.verdict_for(env2.store, rid)["verdict"] != contract.STATE_PASS)
+    finally:
+        env2.cleanup()
 
 
 def test_same_requestid_different_operation_conflict():
@@ -607,7 +694,10 @@ def test_correlation_via_verdict_for():
         env.put_request(contract.expected_request_filename(req["requestId"]), req)
         run_proc(env)
         good = store.verdict_for(env.store, req["requestId"], req)
-        check("corr.pass", good["verdict"] == contract.STATE_PASS, good["reason"])
+        # The established verdict for the exact requested identity is returned
+        # verbatim - here a request-only FAIL, never a synthesized PASS.
+        check("corr.request-only-established-fail",
+              good["verdict"] == contract.STATE_FAIL, good["reason"])
         # A DIFFERENT requested identity must never be satisfied by this result.
         other = make_request(request_id=req["requestId"], version="9.9.9")
         bad = store.verdict_for(env.store, req["requestId"], other)
@@ -621,7 +711,8 @@ def test_correlation_via_verdict_for():
 
 def main():
     tests = [
-        test_validate_request_produces_correlated_pass,
+        test_request_only_never_produces_pass,
+        test_historical_schema1_request_structurally_invalid,
         test_zip_request_round_trip,
         test_operation_separation,
         test_malformed_json_quarantined_no_result,

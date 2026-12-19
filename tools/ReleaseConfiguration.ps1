@@ -64,7 +64,7 @@ $ReleaseConfig = [ordered]@{
     # application source). NOTHING here connects to the production server; the new
     # integration is DISABLED by default and can only be enabled by an explicit human
     # action (see Get-ServerIntegrationState in tools\Manage-Release.ps1).
-    ServerContractSchemaVersion = 1
+    ServerContractSchemaVersion = 2
     MaxRequestBytes             = 16384      # 16 KiB - correlated request JSON bound
     MaxResultBytes              = 65536      # 64 KiB - server result JSON bound
     MaxResultChecks             = 200
@@ -777,7 +777,9 @@ function Convert-RemoteListingToChildNames {
 # ---------- protected server status contract: Windows PowerShell mirror ---------------------------------
 #
 # Mirrors server\linux\ab_server_contract.py (the server-side authority for the
-# request/result contract, schemaVersion 1). The Windows side applies the SAME
+# request/result contract, schemaVersion 2 - STEP 69B.2.1 bumped the contract so
+# that historical request-only PASS records created under the incomplete
+# Step 69B.2 processor contract can never authorize progression). The Windows side applies the SAME
 # checks to anything it reads back from the server and to the request files it
 # constructs. Everything here FAILS CLOSED: unknown fields, credential-like
 # content, malformed shapes and identity anomalies reject the content. Filesystem
@@ -1081,5 +1083,81 @@ function Get-ServerResultCorrelationFailures {
     $stateProp = Get-ServerContractPropertyValue -Obj $ResultObj -Name 'result'
     $state = if ($null -ne $stateProp) { [string]$stateProp.Value } else { '' }
     if (@('PASS', 'FAIL', 'UNKNOWN') -cnotcontains $state) { $failures += ("result state '{0}' is not terminal" -f $state) }
+    return $failures
+}
+
+function Get-ServerMandatoryCheckNames {
+    <#
+        Mirrors ab_server_contract.mandatory_checks EXACTLY (STEP 69B.2.1):
+        the exact set of check names a terminal PASS result for this operation
+        must carry, every name present AND status PASS. A structurally valid
+        request alone can never satisfy these names - they are recorded only
+        after the actual operation was performed and its authoritative evidence
+        verified. Unknown operations have no mandatory set and can never
+        authorize anything (fail closed, mirroring the Python authority).
+    #>
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Operation,
+        [Parameter(Mandatory = $true)][bool]$IncludeZip)
+    $structural = @('contract-valid', 'filename-bound', 'identity-coherent',
+                    'zip-metadata-consistent', 'operation-bound')
+    $artifact = @('trust-anchor-valid', 'signature-verified',
+                  'manifest-authenticated', 'exe-identity-verified')
+    $rehearsalEngine = @('baseline-captured', 'backup-created',
+                         'deployment-simulated', 'deployment-verified',
+                         'publication-simulated', 'post-publication-verified',
+                         'rollback-exercised', 'restoration-verified')
+    if ($Operation -ceq 'validate') {
+        $names = @($structural) + @($artifact)
+        if ($IncludeZip) { $names += @('zip-verified') }
+        return $names  # flat string list; callers wrap in @()
+    }
+    if ($Operation -ceq 'rehearsal') {
+        $names = @($structural) + @($artifact)
+        if ($IncludeZip) { $names += @('zip-verified') }
+        $names += $rehearsalEngine
+        return $names  # flat string list; callers wrap in @()
+    }
+    return @()  # unknown operation: no check set can ever authorize a PASS
+}
+
+function Get-ServerResultMandatoryCheckFailures {
+    <#
+        STEP 69B.2.1: returns [string[]] of mandatory check names that a PASS
+        result is MISSING or that are not recorded as PASS. The mandatory set is
+        derived from the EXPECTED operation/ZIP policy of the current guided
+        workflow (never from the result's own claims), so a request-only PASS
+        record - or any record carrying an incomplete earned set - is rejected.
+        An unknown expected operation yields the FULL possible union (fail
+        closed): no result can ever satisfy it.
+    #>
+    param($ResultObj,
+          [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Operation,
+          [Parameter(Mandatory = $true)][bool]$IncludeZip)
+    $expected = @(Get-ServerMandatoryCheckNames -Operation $Operation -IncludeZip $IncludeZip)
+    if ($expected.Count -eq 0) {
+        # Unknown operation: fail closed with every possible mandatory name.
+        $expected = @((@(Get-ServerMandatoryCheckNames -Operation 'validate' -IncludeZip $true)) +
+                      @(Get-ServerMandatoryCheckNames -Operation 'rehearsal' -IncludeZip $false))
+        $expected = @($expected | Sort-Object -Unique)
+    }
+    $checksValue = $null
+    $checksProp = Get-ServerContractPropertyValue -Obj $ResultObj -Name 'checks'
+    if ($null -ne $checksProp) { $checksValue = $checksProp.Value }
+    $passNames = @{}
+    if ($checksValue -is [Array]) {
+        foreach ($check in @($checksValue)) {
+            if ($check -isnot [System.Management.Automation.PSCustomObject]) { continue }
+            $np = Get-ServerContractPropertyValue -Obj $check -Name 'name'
+            $sp = Get-ServerContractPropertyValue -Obj $check -Name 'status'
+            if ($null -ne $np -and $null -ne $sp -and ($np.Value -is [string]) -and ($sp.Value -ceq 'PASS')) {
+                $passNames[$np.Value] = $true
+            }
+        }
+    }
+    $failures = @()
+    foreach ($name in $expected) {
+        if (-not $passNames.ContainsKey($name)) { $failures += ("mandatory check '{0}' missing or not PASS" -f $name) }
+    }
     return $failures
 }

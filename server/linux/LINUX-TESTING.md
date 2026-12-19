@@ -1,6 +1,7 @@
 # LINUX-TESTING.md — Linux testing procedure for the server-side Python components
 
-Status: DOCUMENTED PROCEDURE (Step 69B.2, 2026-12-19). This document describes how to
+Status: DOCUMENTED PROCEDURE (Step 69B.2, 2026-12-19; Step 69B.2.1 added the
+end-to-end behavioral suite `test_end_to_end_69b21.py`). This document describes how to
 run the Linux-facing test suites. The owner-executed Debian 13.8 LXC run of
 2026-12-19 (hostname ABServers-Release-Test, IP 10.0.0.149, Python 3.13.5) ran the
 UNMODIFIED COMMITTED harness from 5368566: the Python CONTRACT suite
@@ -17,7 +18,7 @@ file with PP8h/PP8i positive controls and EACCES-only negative assertions, and t
 split into PP13a static validation / PP13b installed-service readiness with BLOCKED
 semantics) are CONFIRMED working on real Linux by that run.
 
-Five suites live in `server/linux/`:
+Six suites live in `server/linux/`:
 
 | Suite | File | Requirements | Exit codes |
 |---|---|---|---|
@@ -26,6 +27,7 @@ Five suites live in `server/linux/`:
 | Portable-ZIP verification (Step 69B.2) | `tests/test_zip_verify.py` | Python 3; stdlib only | 0 pass / 1 failure |
 | Protected results processor (Step 69B.2) | `tests/test_disk_results_process.py` | Python 3; stdlib only | 0 pass / 1 failure |
 | Deployment rehearsal (Step 69B.2) | `tests/test_deployment_rehearsal.py` | Python 3; stdlib only | 0 pass / 1 failure |
+| End-to-end 69B.2.1 behavioral suite (Step 69B.2.1) | `tests/test_end_to_end_69b21.py` | Python 3; stdlib only (E06 posix-publication-mode check is POSIX-only and SKIPs elsewhere) | 0 pass / 1 failure |
 
 Both run under `python3 -I` (isolated mode): no user site-packages, no cwd injection, no
 environment-dependent imports. The production modules (`ab_server_contract.py`,
@@ -99,6 +101,7 @@ sudo -H python3 -I server/linux/tests/test_posix_permissions.py
 python3 -I server/linux/tests/test_zip_verify.py
 python3 -I server/linux/tests/test_disk_results_process.py
 python3 -I server/linux/tests/test_deployment_rehearsal.py
+python3 -I server/linux/tests/test_end_to_end_69b21.py
 ```
 
 (If already root, drop the `sudo -H`.) PowerShell-equivalent on the development workstation
@@ -132,6 +135,16 @@ NOT RUN (exit 2) and that is the accurate, expected result.
   a passing check and never affects the exit code on its own. No dummy processor is
   created and no executable is fabricated to force a result; full systemd verification
   remains a mandatory requirement before installation approval.
+
+- `test_end_to_end_69b21.py` (Step 69B.2.1): exit 0; every check PASS except the one
+  POSIX-only check (E06 posix-publication-mode), which is SKIPPED on non-POSIX hosts and
+  must pass on Linux. This suite exercises the REAL protected-processor entry point with
+  real disposable fixture bytes and proves the STEP 69B.2 request-only-PASS defect is
+  eliminated: a valid request with no artifacts, a missing/invalid/modified artifact, a
+  request-hash mismatch, forged staging evidence, a historical request-only PASS and a
+  previous-candidate PASS all fail closed, while an actual valid disposable signed release
+  and an actual successful rehearsal pass. On Windows it records 149 passed / 0 failed /
+  1 skipped; the Linux run must reproduce the same (with E06 applicable and passing).
 
 Record the REAL output in TEST-RESULTS.md after an actual run. Do not record a Linux pass
 for the battery without executing the complete battery.
