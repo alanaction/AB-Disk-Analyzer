@@ -1,6 +1,41 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**Installer correctness, artifact preservation and rollback integrity — STEP 69B.2.3
+(2026-12-19, COMPLETE: development and isolated testing only).** Application version stays
+1.2.1 (no increment), NO application source modified, development branch only; NO production
+connection/account/permission change, nothing installed/enabled/published, no permanent
+accounts created, integration gate stays DISABLED, no website change, Step 69B.3 NOT
+started. Fixed three defects: (1) CRITICAL — server/linux/tests/test_watcher_functional.py
+staged artifacts by copying from a root-owned 0700 scratch file that abdeploy could never
+traverse; the submitting identity now creates its own artifact through an exclusive writer
+under umask 0027 + noclobber (no world-readable permissions; the scratch area stays
+root-only and private). (2) HIGH — preservation of pre-existing staged artifacts: the
+first backup of an installation baseline is never overwritten by re-installs (baseline-
+pointer sentinel), staging writes use noclobber, and rollback verifies that every replaced
+file still has a verified baseline backup BEFORE any destructive action. (3) CRITICAL —
+rollback restoration ordering: full installation-state attribution tracking (pre-existing
+paths with original owner/group/mode/ACL/content-hash, original unit enabled+active states,
+membership grants); rollback now verifies integrity before destructive actions, restores
+replaced files with their original ownership, removes only installer-created artifacts,
+restores original unit enabled states, revokes only installer-added memberships, is
+idempotent across repeated runs, and writes durable recovery evidence while preserving all
+state on any non-zero outcome; cleanup refuses while recovery evidence exists (resolving a
+failure means repairing the unexpected modification FIRST — deleting the evidence alone is
+not a resolution). Also: backup-entry naming made drive-letter safe (Win32 rejects ':'
+inside file names — see lessons). NEW behavioral rollback harness
+(tools/test_installer_rollback_behavior.py + tools/rollback_harness_stubs.py) exercises
+the ACTUAL installer bootstrap in disposable temporary directories with isolated
+system-command substitutes: scenarios S1–S8 → 106 checks (81 GENUINE + 25 SIMULATED,
+106/106 passed, EXIT=0); the six OUTSTANDING native-Linux validation items are printed by
+the harness and remain owner-executed (never faked here). Verification on this Windows
+host: build 0 warnings/0 errors; app suite 61/1 (T08 environmental — elevated session;
+test NOT weakened); release-automation harness 184/184 PASS; contract 74/0,
+results-processor 72/0, zip-verify 47/0, deployment-rehearsal 142/0, E2E 155/0/1-skipped
+(E06 POSIX-only); behavioral harness 106/106; installer offline plan mode EXIT=0 with
+correct refusal of production Web-Server 10.0.0.148; POSIX permission battery and watcher
+functional test NOT RUN on Windows (exit 2 by design — owner-run Linux-only). STOP for
+owner review after Step 69B.2.3; do NOT start Step 69B.3 (it is NOT started here).
 **Isolated test installer readiness review and hardening — STEP 69B.2.2 (2026-12-19,
 COMPLETE: development and isolated testing only).** Application version stays 1.2.1
 (no increment), NO application source modified, development branch only; NO production
@@ -1148,3 +1183,17 @@ Lesson (2026-12-18): PowerShell 5.1 does NOT concatenate adjacent quoted string 
 in argument mode the way bash does — a bash-style `'"'"'` escape inside a single-quoted
 argument splits into THREE separate arguments and breaks parameter binding. Keep harness
 test names plain (no apostrophes/quote escapes).
+Lesson (2026-12-19): Win32 rejects ':' inside file NAMES. MSYS `cp -a` CAN create a
+colon-named backup entry via its native layer, but Windows Python APIs (os.path.isfile,
+open) can never see such a file (ERROR_INVALID_NAME), so backup entries looked missing
+and rollback failed closed on phantom damage. Backup-entry naming must strip any leading
+Windows drive letter (no-op for POSIX absolute paths, where '/' starts the path).
+Lesson (2026-12-19): do_cleanup intentionally calls do_rollback, re-running the
+fail-closed unexpected-modification verification. Deleting the recovery-evidence file
+alone is therefore NOT a resolution — the underlying unexpected modification must be
+repaired first, and only then may the evidence be cleared. A harness "resolution" step
+that only removes evidence will correctly keep failing.
+Lesson (2026-12-19): heavy suites must not share the host under load — running the
+behavioral rollback harness concurrently with the release-automation battery produced
+one spurious S5B apply-rc0 failure; the suite passes 106/106 when run alone. Final
+recorded counts must come from an un-contended run.

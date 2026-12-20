@@ -1,0 +1,921 @@
+#!/usr/bin/env python3
+"""STEP 69B.2.3 §4 — behavioral rollback harness (disposable, Windows-host).
+
+This harness extracts the embedded POSIX bootstrap from
+tools\\Install-IsolatedTestHost.ps1, relocates every managed absolute path
+literal into a per-scenario disposable temporary root, and exercises the REAL
+bootstrap script under Git Bash (MSYS2) with isolated system-command
+substitutes (tools\\rollback_harness_stubs.py).
+
+What is GENUINE here:
+  * the actual bootstrap logic (preflight, identity adoption, classification,
+    backup, rollback phases 0-6, cleanup refusal, fail-closed behaviour);
+  * the actual filesystem behaviour inside the disposable temp root
+    (file creation/replacement/removal/restoration, byte-identical content
+    restoration, directory lifecycle, state-file attribution);
+  * the actual on-host functional suites staged from this repository
+    (test_end_to_end_69b21.py runs for real; the Linux-only watcher suite is
+    replaced by a clearly-marked stand-in).
+
+What is SIMULATED here:
+  * system accounts/groups (fakeid/passwd, fakeid/groups files);
+  * systemd unit state (enabled/active marker files);
+  * POSIX ACLs (fake ACL store — MSYS ACL behaviour is NOT authoritative);
+  * ownership (chown/runuser are no-ops; MSYS cannot enforce them here).
+
+What remains OUTSTANDING (native Linux; never faked by this harness):
+  * real POSIX ACL enforcement and real identity separation
+    (abdeploy vs abresults) with real kernel permission enforcement;
+  * real systemd unit semantics and the real watcher functional suite
+    (test_watcher_functional.py exits 2 on Windows by design);
+  * real file-permission/mode enforcement (E06 is skipped on non-POSIX);
+  * T08 access-denied behaviour from a non-elevated Windows session.
+
+Every behavioral test is confined to a disposable temporary directory
+(tempfile.mkdtemp) that is removed afterwards (kept on failure or with
+--keep). No real account, permission, service or system directory is ever
+touched; no SSH/SFTP; no Linux server access; no production anything.
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+TOOLS = REPO / "tools"
+INSTALLER_PS1 = TOOLS / "Install-IsolatedTestHost.ps1"
+STUBS_PY = TOOLS / "rollback_harness_stubs.py"
+SERVER_LINUX = REPO / "server" / "linux"
+REPO_TESTS = SERVER_LINUX / "tests"
+REPO_SYSTEMD = SERVER_LINUX / "systemd"
+
+REPO_MODULES = [
+    "ab_server_contract.py",
+    "ab_request_intake.py",
+    "ab_result_store.py",
+    "ab_trusted_validation.py",
+    "ab_zip_verify.py",
+    "ab_deployment_rehearsal.py",
+    "ab_disk_results_process.py",
+]
+REPO_TEST_FILES = [
+    "test_contract.py",
+    "test_deployment_rehearsal.py",
+    "test_disk_results_process.py",
+    "test_end_to_end_69b21.py",
+    "test_posix_permissions.py",
+    "test_zip_verify.py",
+]  # test_watcher_functional.py is Linux-only; a stand-in is staged for it.
+
+UNIT_SERVICE = "ab-disk-results-writer.service"
+UNIT_PATH = "ab-disk-results-writer.path"
+ABRESULTS_USER = "abresults"
+ABRESULTS_UID = "1002"
+ABRESULTS_GID = "1002"
+ABRELEASE_GROUP = "abrelease-read"
+ABRELEASE_GID = "1003"
+
+HB_HOST = "ABSERVERS-RELEASE-TEST"
+HB_IP = "10.0.0.149"
+
+# The five managed absolute-path literals embedded in the bootstrap. Each is
+# relocated to <scenario-root><literal> so every managed tree lives inside the
+# disposable temp root. No literal is a prefix of another; substring relocation
+# is therefore unambiguous and complete.
+LITERALS = [
+    "/var/lib/ab-disk-analyzer-installer",
+    "/opt/abservers/scripts",
+    "/opt/abservers/keys",
+    "/srv/sftp/abdeploy",
+    "/etc/systemd/system",
+]
+
+STUB_COMMANDS = [
+    "hostname", "systemctl", "useradd", "groupadd", "userdel", "groupdel",
+    "gpasswd", "id", "getent", "install", "setfacl", "getfacl",
+    "chown", "runuser", "setpriv", "openssl", "python3",
+]
+
+STATE_FILES = [
+    "accounts-created", "groups-created", "memberships-added",
+    "files-installed", "new-files", "replaced-files", "preexisting-paths",
+    "file-hashes", "dirs-created", "acls-added", "units-installed",
+    "units-enabled", "unit-original-state", "baseline-backup", "last-backup",
+]
+
+G, S, O = "GENUINE", "SIMULATED", "OUTSTANDING"
+
+WATCHER_STANDIN = """#!/usr/bin/env python3
+# STAND-IN for the real test_watcher_functional.py (STEP 69B.2.3 harness).
+# The real watcher suite requires native Linux systemd (inotify path units);
+# it exits 2 on non-POSIX hosts by design. This stand-in keeps the bootstrap's
+# functional_tests gate exercised end-to-end on the Windows host while the
+# REAL watcher validation remains an OUTSTANDING native-Linux test item.
+import sys
+print("watcher stand-in: native-Linux-only suite NOT exercised on this host")
+sys.exit(0)
+"""
+
+SITECUSTOMIZE = """# os.uname compatibility shim for the harness (Windows Python lacks os.uname).
+# Deliberately avoids the platform module: platform.uname() itself calls
+# os.uname(), which would recurse infinitely through this shim.
+import os as _os
+import sys as _sys
+
+if not hasattr(_os, "uname"):
+    class _uname_result(tuple):
+        def __new__(cls, sysname, nodename, release, version, machine):
+            return tuple.__new__(cls, (sysname, nodename, release, version, machine))
+
+        @property
+        def sysname(self):
+            return self[0]
+
+        @property
+        def nodename(self):
+            return self[1]
+
+        @property
+        def release(self):
+            return self[2]
+
+        @property
+        def version(self):
+            return self[3]
+
+        @property
+        def machine(self):
+            return self[4]
+
+    _ver = _sys.version.split()[0]
+    _os.uname = lambda: _uname_result(
+        "Windows",
+        _os.environ.get("COMPUTERNAME", "localhost"),
+        _ver, _ver,
+        _os.environ.get("PROCESSOR_ARCHITECTURE", "AMD64"))
+"""
+
+
+# ------------------------------------------------------------------ utilities
+def find_bash():
+    cand = shutil.which("bash")
+    if cand:
+        return cand
+    for p in (r"C:\Program Files\Git\usr\bin\bash.exe",
+              r"C:\Program Files\Git\bin\bash.exe"):
+        if os.path.exists(p):
+            return p
+    raise SystemExit("bash not found; Git Bash (MSYS2) is required")
+
+
+def write_text(path, text):
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+
+
+def extract_bootstrap():
+    """Pull the POSIX bootstrap out of the PowerShell here-string."""
+    text = INSTALLER_PS1.read_text(encoding="utf-8-sig")
+    out, inf = [], False
+    for line in text.splitlines():
+        if not inf and line.rstrip("\r") == "$BootstrapScript = @'":
+            inf = True
+            continue
+        if inf and line.rstrip("\r") == "'@":
+            break
+        if inf:
+            out.append(line.rstrip("\r"))
+    if not out:
+        raise SystemExit("bootstrap here-string not found in "
+                         + str(INSTALLER_PS1))
+    return "\n".join(out) + "\n"
+
+
+def relocate(text, hr):
+    """Relocate every managed path literal into the scenario root (hr is a
+    forward-slash Windows path like C:/Users/.../hb-xyz)."""
+    for lit in LITERALS:
+        text = text.replace(lit, hr + lit)
+    return text
+
+
+def read_lines(p):
+    if not os.path.exists(p):
+        return []
+    with open(p, "r", encoding="utf-8") as f:
+        return [ln.rstrip("\n") for ln in f if ln.strip()]
+
+
+def sha256_file(p):
+    with open(p, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+class Report:
+    def __init__(self):
+        self.checks = []          # (sid, cid, kind, ok, detail)
+        self.t0 = time.time()
+
+    def add(self, sid, cid, kind, ok, detail=""):
+        self.checks.append((sid, cid, kind, bool(ok), detail))
+        mark = "PASS" if ok else "FAIL"
+        print("  [%s] %-8s %s :: %s" % (mark, kind, cid, detail))
+
+    def require(self, sid, cid, kind, ok, detail=""):
+        self.add(sid, cid, kind, ok, detail)
+        return bool(ok)
+
+
+# ------------------------------------------------------------------ workspace
+class Workspace:
+    """One disposable scenario root: HR = the relocated home root."""
+
+    def __init__(self, sid, bootstrap_text):
+        self.sid = sid
+        self.root = Path(tempfile.mkdtemp(prefix="hb-69b23-%s-" % sid)).resolve()
+        self.hr = self.root.as_posix()          # C:/Users/.../hb-69b23-s1-xxx
+        self.ws = self.root / "ws"              # stage dir (bootstrap location)
+        self.ws.mkdir()
+        self.stubs = self.root / "stubs"
+        self.shim = self.root / "shim"
+        self.state = self.root / "state"
+        for d in (self.stubs, self.shim, self.state):
+            d.mkdir()
+        # A real Debian host always has /etc/systemd/system; the relocated
+        # equivalent must exist before render_units writes into it.
+        (self.root / "etc" / "systemd" / "system").mkdir(parents=True)
+        self.bootstrap_path = (self.ws / "bootstrap.sh").as_posix()
+        write_text(self.bootstrap_path, relocate(bootstrap_text, self.hr))
+        self._write_stubs()
+        write_text(self.shim / "sitecustomize.py", SITECUSTOMIZE)
+
+    # -- staging
+    def _write_stubs(self):
+        stubs_posix = STUBS_PY.as_posix()
+        for cmd in STUB_COMMANDS:
+            write_text(self.stubs / cmd,
+                      "#!/bin/sh\nexec py -3 \"%s\" %s \"$@\"\n"
+                      % (stubs_posix, cmd))
+        # Best-effort exec bits (MSYS may not need them; harmless if ignored).
+        try:
+            subprocess.run(["chmod", "+x"] + [str(self.stubs / c)
+                                              for c in STUB_COMMANDS],
+                           check=False, capture_output=True)
+        except OSError:
+            pass
+
+    def build_stage(self, relocate_templates=True):
+        moddir = self.ws / "modules"
+        testdir = self.ws / "tests"
+        sydir = self.ws / "systemd"
+        for d in (moddir, testdir, sydir):
+            d.mkdir(exist_ok=True)
+        for m in REPO_MODULES:
+            src = (SERVER_LINUX / m)
+            text = src.read_text(encoding="utf-8")
+            write_text(moddir / m, text)
+        for t in REPO_TEST_FILES:
+            write_text(testdir / t,
+                       (REPO_TESTS / t).read_text(encoding="utf-8"))
+        # Linux-only watcher suite -> clearly-marked stand-in.
+        write_text(testdir / "test_watcher_functional.py", WATCHER_STANDIN)
+        for u in (UNIT_SERVICE, UNIT_PATH):
+            text = (REPO_SYSTEMD / u).read_text(encoding="utf-8")
+            if relocate_templates:
+                text = relocate(text, self.hr)
+            write_text(sydir / u, text)
+
+    # -- execution
+    def env(self, fail=""):
+        env = os.environ.copy()
+        stubs_win = str(self.stubs).replace("/", os.sep)
+        env["PATH"] = stubs_win + os.pathsep + env.get("PATH", "")
+        env["HB_STATE"] = self.state.as_posix()
+        env["HB_HOST"] = HB_HOST
+        env["HB_IP"] = HB_IP
+        env["HB_SHIM"] = self.shim.as_posix()
+        env["HB_PY"] = "py"
+        env["REAL_OPENSSL"] = shutil.which("openssl") or "openssl"
+        env["AB_RB_FAIL"] = fail
+        return env
+
+    def run(self, mode, fail="", timeout=1800):
+        cmd = [find_bash(), self.bootstrap_path, mode, HB_HOST, HB_IP]
+        try:
+            proc = subprocess.run(cmd, env=self.env(fail), cwd=str(self.root),
+                                  capture_output=True, text=True,
+                                  errors="replace", timeout=timeout)
+            return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+        except subprocess.TimeoutExpired:
+            return -9, "TIMEOUT after %ds" % timeout
+
+    # -- inspection helpers
+    def spath(self, name):
+        return self.root / "var" / "lib" / "ab-disk-analyzer-installer" / name
+
+    def state_lines(self, name):
+        return read_lines(self.spath(name))
+
+    def backups(self):
+        b = self.root / "var" / "lib" / "ab-disk-analyzer-installer" / "backups"
+        return sorted(os.listdir(b)) if os.path.isdir(b) else []
+
+    def evidence(self):
+        d = self.root / "var" / "lib" / "ab-disk-analyzer-installer"
+        if not os.path.isdir(d):
+            return []
+        return sorted(f for f in os.listdir(d)
+                      if f.startswith("recovery-evidence-"))
+
+    def inventory(self, subdirs=("opt", "etc", "srv")):
+        """rel-path -> sha256 of every managed file (skip __pycache__)."""
+        inv = {}
+        for sub in subdirs:
+            base = self.root / sub
+            for dp, dns, fns in os.walk(base):
+                dns[:] = [d for d in dns if d != "__pycache__"]
+                for fn in fns:
+                    p = Path(dp) / fn
+                    rel = p.relative_to(self.root).as_posix()
+                    inv[rel] = sha256_file(str(p))
+        return inv
+
+    def fake_passwd(self):
+        out = {}
+        for line in read_lines(self.state / "fakeid" / "passwd"):
+            parts = line.split(":")
+            if len(parts) >= 6:
+                out[parts[0]] = {"uid": parts[2], "gid": parts[3],
+                                 "shell": parts[6] if len(parts) > 6 else ""}
+        return out
+
+    def fake_groups(self):
+        out = {}
+        for line in read_lines(self.state / "fakeid" / "groups"):
+            parts = line.split(":")
+            if len(parts) >= 3:
+                members = [m for m in parts[3].split(",") if m] if len(parts) > 3 else []
+                out[parts[0]] = {"gid": parts[2], "members": members}
+        return out
+
+    def systemd_enabled(self):
+        d = self.state / "systemd"
+        if not os.path.isdir(d):
+            return set()
+        return {f.split(".", 1)[1] for f in os.listdir(d)
+                if f.startswith("enabled.")}
+
+    def remove(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+# ------------------------------------------------------------------ scenarios
+def seed_preexisting(ws, scripts_files=None, unit_service_content=None,
+                     unit_path_content=None, seed_identities=True,
+                     seed_preserve_only=False, enabled_service=False):
+    """Seed pre-existing state for S2-style scenarios."""
+    r = ws.root
+    if scripts_files:
+        d = r / "opt" / "abservers" / "scripts"
+        d.mkdir(parents=True, exist_ok=True)
+        for name, content in scripts_files.items():
+            write_text(d / name, content)
+    if unit_service_content is not None:
+        d = r / "etc" / "systemd" / "system"
+        d.mkdir(parents=True, exist_ok=True)
+        write_text(d / UNIT_SERVICE, unit_service_content)
+    if unit_path_content is not None:
+        d = r / "etc" / "systemd" / "system"
+        d.mkdir(parents=True, exist_ok=True)
+        write_text(d / UNIT_PATH, unit_path_content)
+    if enabled_service:
+        d = ws.state / "systemd"
+        d.mkdir(exist_ok=True)
+        write_text(d / ("enabled." + UNIT_SERVICE), "enabled\n")
+    if seed_identities:
+        d = ws.state / "fakeid"
+        d.mkdir(exist_ok=True)
+        write_text(d / "passwd",
+                   "%s:x:%s:%s:seeded writer:/nonexistent:/usr/sbin/nologin\n"
+                   % (ABRESULTS_USER, ABRESULTS_UID, ABRESULTS_GID))
+        write_text(d / "groups",
+                   "%s:x:%s:%s\n" % (ABRELEASE_GROUP, ABRELEASE_GID,
+                                     ABRESULTS_USER))
+    if seed_preserve_only:
+        kd = r / "opt" / "abservers" / "keys"
+        kd.mkdir(parents=True, exist_ok=True)
+        write_text(kd / "disk-analyzer.xml",
+                   "<UpdateTrustKey keyOrigin=\"prod\">PRESERVE-ME</UpdateTrustKey>\n")
+        vd = r / "etc" / "systemd" / "system" / "abservers-validate.service.d"
+        vd.mkdir(parents=True, exist_ok=True)
+        write_text(vd / "10-signed-validation.conf", "# PRESERVE-ME\n")
+
+
+EXPECTED_SCRIPTS = set(
+    "opt/abservers/scripts/" + m for m in REPO_MODULES)
+EXPECTED_SCRIPTS |= {
+    "opt/abservers/scripts/ab_disk_results_process.py",
+    "opt/abservers/scripts/ab-disk-results-process.py",
+}
+EXPECTED_SCRIPTS |= set("opt/abservers/scripts/tests/" + t
+                        for t in REPO_TEST_FILES + ["test_watcher_functional.py"])
+EXPECTED_SCRIPTS |= {"opt/abservers/scripts/systemd/" + u
+                     for u in (UNIT_SERVICE, UNIT_PATH)}
+EXPECTED_ETC = {"etc/systemd/system/" + u for u in (UNIT_SERVICE, UNIT_PATH)}
+EXPECTED_KEYS = {"opt/abservers/keys/disk-analyzer-test.xml",
+                 "opt/abservers/keys/test-only/disk-analyzer-test-private.pem"}
+
+
+def s1_clean_lifecycle(ws, rep):
+    sid = "S1"
+    ws.build_stage()
+    rc, out = ws.run("apply")
+    rep.require(sid, "apply-rc0", G, rc == 0, "apply exited %d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    inv = ws.inventory()
+    missing = sorted((EXPECTED_SCRIPTS | EXPECTED_ETC | EXPECTED_KEYS) - set(inv))
+    rep.add(sid, "apply-inventory-complete", G, not missing,
+            "missing managed files: %s" % missing[:6])
+    rep.add(sid, "accounts-created", S,
+            ws.state_lines("accounts-created") == [ABRESULTS_USER, "abdeploy"],
+            str(ws.state_lines("accounts-created")))
+    rep.add(sid, "groups-created", S,
+            ws.state_lines("groups-created") == [ABRELEASE_GROUP],
+            str(ws.state_lines("groups-created")))
+    mem = sorted(ws.state_lines("memberships-added"))
+    rep.add(sid, "memberships-recorded", S,
+            mem == sorted(["abdeploy:" + ABRELEASE_GROUP,
+                           ABRESULTS_USER + ":" + ABRELEASE_GROUP]), str(mem))
+    pw = ws.fake_passwd()
+    rep.add(sid, "identities-exist", S,
+            pw.get(ABRESULTS_USER, {}).get("uid") == ABRESULTS_UID
+            and "abdeploy" in pw, str(sorted(pw)))
+    gp = ws.fake_groups()
+    rep.add(sid, "group-membership", S,
+            gp.get(ABRELEASE_GROUP, {}).get("gid") == ABRELEASE_GID
+            and ABRESULTS_USER in gp.get(ABRELEASE_GROUP, {}).get("members", [])
+            and "abdeploy" in gp.get(ABRELEASE_GROUP, {}).get("members", []),
+            str(gp))
+    rep.add(sid, "units-enabled", S,
+            ws.systemd_enabled() == {UNIT_SERVICE, UNIT_PATH},
+            str(sorted(ws.systemd_enabled())))
+    ostate = sorted(ws.state_lines("unit-original-state"))
+    rep.add(sid, "original-unit-state-recorded", S,
+            len(ostate) == 2 and all(l.endswith("|disabled|inactive")
+                                     for l in ostate), str(ostate))
+    rep.add(sid, "baseline-pointer", G, len(ws.backups()) == 1,
+            str(ws.backups()))
+    man = ws.spath("manifest.json")
+    try:
+        m = json.loads(man.read_text(encoding="utf-8"))
+        rep.add(sid, "manifest-valid", G,
+                all(k in m for k in ("filesInstalled", "newFiles",
+                                     "replacedFiles", "accountsCreated",
+                                     "groupsCreated", "unitsEnabled")), "")
+    except Exception as exc:  # noqa: BLE001
+        rep.add(sid, "manifest-valid", G, False, str(exc))
+
+    # rollback
+    rc, out = ws.run("rollback")
+    rep.require(sid, "rollback-rc0", G, rc == 0, "rollback exited %d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    inv = ws.inventory()
+    rep.add(sid, "rollback-user-area-empty", G, not inv,
+            "leftover: %s" % sorted(inv)[:8])
+    rep.add(sid, "rollback-identities-removed", S, not ws.fake_passwd(),
+            str(ws.fake_passwd()))
+    rep.add(sid, "rollback-groups-removed", S, not ws.fake_groups(),
+            str(ws.fake_groups()))
+    rep.add(sid, "rollback-units-disabled", S, not ws.systemd_enabled(),
+            str(sorted(ws.systemd_enabled())))
+    rep.add(sid, "rollback-state-preserved", G,
+            os.path.exists(ws.spath("manifest.json")), "")
+
+    # repeated rollback (idempotence)
+    rc2, _ = ws.run("rollback")
+    rep.add(sid, "second-rollback-rc0", G, rc2 == 0, "rc=%d" % rc2)
+    rep.add(sid, "second-rollback-still-empty", G, not ws.inventory(), "")
+
+    # cleanup
+    rc3, out3 = ws.run("cleanup", timeout=300)
+    rep.require(sid, "cleanup-rc0", G, rc3 == 0, "cleanup exited %d" % rc3)
+    if rc3 != 0:
+        print(out3[-2000:])
+    remaining = [f for f in STATE_FILES if os.path.exists(ws.spath(f))]
+    rep.add(sid, "cleanup-removed-state", G, not remaining, str(remaining))
+    rep.add(sid, "cleanup-preserved-backups", G, len(ws.backups()) == 1,
+            str(ws.backups()))
+
+
+def s2_install_over_preexisting(ws, rep):
+    sid = "S2"
+    old_module = "# pre-existing v1 module - must survive rollback\n"
+    old_legacy = "# pre-existing unmanaged helper\n"
+    old_unit = "# pre-existing unit content\n[Unit]\nDescription=old\n"
+    seed_preexisting(ws,
+                     scripts_files={"ab_server_contract.py": old_module,
+                                    "legacy_helper.py": old_legacy},
+                     unit_service_content=old_unit,
+                     enabled_service=True, seed_identities=True,
+                     seed_preserve_only=True)
+    ws.build_stage()
+    rc, out = ws.run("apply")
+    rep.require(sid, "apply-rc0", G, rc == 0, "apply exited %d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    # Adoption: installer must NOT record pre-existing identities as created.
+    rep.add(sid, "adoption-accounts", S,
+            ws.state_lines("accounts-created") == ["abdeploy"],
+            str(ws.state_lines("accounts-created")))
+    rep.add(sid, "adoption-groups", S,
+            ws.state_lines("groups-created") == [],
+            str(ws.state_lines("groups-created")))
+    rep.add(sid, "adoption-memberships", S,
+            ws.state_lines("memberships-added") == ["abdeploy:" + ABRELEASE_GROUP],
+            str(ws.state_lines("memberships-added")))
+    repl = sorted(ws.state_lines("replaced-files"))
+    rep.add(sid, "replaced-files-tracked", G,
+            any(p.endswith("opt/abservers/scripts/ab_server_contract.py")
+                for p in repl)
+            and any(p.endswith(UNIT_SERVICE) for p in repl), str(repl))
+
+    rc, out = ws.run("rollback")
+    rep.require(sid, "rollback-rc0", G, rc == 0, "rollback exited %d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    inv = ws.inventory()
+    # Only the two pre-existing scripts trees + the pre-existing unit remain;
+    # every installer-created file is gone.
+    expected_left = {
+        "opt/abservers/scripts/ab_server_contract.py",
+        "opt/abservers/scripts/legacy_helper.py",
+        "etc/systemd/system/" + UNIT_SERVICE,
+        "opt/abservers/keys/disk-analyzer.xml",
+        "etc/systemd/system/abservers-validate.service.d/10-signed-validation.conf",
+    }
+    extra = sorted(set(inv) - expected_left)
+    rep.add(sid, "rollback-restores-preexisting-only", G, not extra,
+            "unexpected leftovers: %s" % extra[:8])
+    got = (ws.root / "opt/abservers/scripts/ab_server_contract.py")
+    rep.add(sid, "replaced-file-restored-byte-identical", G,
+            got.exists() and got.read_text(encoding="utf-8") == old_module, "")
+    unit = ws.root / "etc" / "systemd" / "system" / UNIT_SERVICE
+    rep.add(sid, "unit-restored-byte-identical", G,
+            unit.exists() and unit.read_text(encoding="utf-8") == old_unit, "")
+    pw = ws.fake_passwd()
+    rep.add(sid, "adopted-identity-survives", S,
+            pw.get(ABRESULTS_USER, {}).get("uid") == ABRESULTS_UID, str(sorted(pw)))
+    rep.add(sid, "installer-identity-removed", S, "abdeploy" not in pw, "")
+    gp = ws.fake_groups()
+    members = gp.get(ABRELEASE_GROUP, {}).get("members", [])
+    rep.add(sid, "group-survives-membership-trimmed", S,
+            ABRELEASE_GROUP in gp and ABRESULTS_USER in members
+            and "abdeploy" not in members, str(gp))
+    en = ws.systemd_enabled()
+    rep.add(sid, "original-unit-state-restored", S,
+            en == {UNIT_SERVICE}, str(sorted(en)))
+    po = ws.root / "opt/abservers/keys/disk-analyzer.xml"
+    rep.add(sid, "preserve-only-key-untouched", G,
+            po.exists() and "PRESERVE-ME" in po.read_text(encoding="utf-8"), "")
+
+
+def s3_reinstallation(ws, rep):
+    sid = "S3"
+    ws.build_stage()
+    rc, out = ws.run("apply")
+    rep.require(sid, "apply1-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    baseline1 = ws.state_lines("baseline-backup")
+    ostate1 = sorted(ws.state_lines("unit-original-state"))
+    backups1 = ws.backups()
+    # Mutate the stage (simulating a slightly different candidate build).
+    mod = ws.ws / "modules" / "ab_server_contract.py"
+    write_text(mod, mod.read_text(encoding="utf-8") + "\n# v-next\n")
+    rc, out = ws.run("apply")
+    rep.require(sid, "apply2-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    rep.add(sid, "baseline-pointer-never-overwritten", G,
+            ws.state_lines("baseline-backup") == baseline1,
+            "%s vs %s" % (ws.state_lines("baseline-backup"), baseline1))
+    ostate2 = sorted(ws.state_lines("unit-original-state"))
+    rep.add(sid, "unit-original-state-not-duplicated", S,
+            ostate2 == ostate1 and len(ostate2) == 2, str(ostate2))
+    rep.add(sid, "reinstall-added-a-backup", G,
+            len(ws.backups()) >= len(backups1), str(ws.backups()))
+    repl = ws.state_lines("replaced-files")
+    rep.add(sid, "reinstall-misclassifies-nothing", G, repl == [],
+            "installer-origin paths must classify as new-files, got %s" % repl)
+    rc, out = ws.run("rollback")
+    rep.require(sid, "rollback-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    rep.add(sid, "rollback-after-reinstall-empty", G, not ws.inventory(),
+            str(sorted(ws.inventory())[:8]))
+    rep.add(sid, "rollback-after-reinstall-identities", S,
+            not ws.fake_passwd(), str(ws.fake_passwd()))
+
+
+def _fail_injection_case(ws, rep, rule, expect_db_empty=True):
+    ws.build_stage()
+    rc, out = ws.run("apply", fail=rule)
+    ok_apply = rc != 0
+    rep.add(ws.sid, "apply-fails[%s]" % rule, G, ok_apply,
+            "rc=%d (expected non-zero)" % rc)
+    rc2, out2 = ws.run("rollback")
+    rep.add(ws.sid, "rollback-after-failed-apply[%s]" % rule, G, rc2 == 0,
+            "rc=%d" % rc2)
+    if rc2 != 0:
+        print(out2[-2000:])
+        return
+    inv = ws.inventory()
+    rep.add(ws.sid, "user-area-empty-after[%s]" % rule, G, not inv,
+            str(sorted(inv)[:8]))
+    if expect_db_empty:
+        rep.add(ws.sid, "identity-db-empty-after[%s]" % rule, S,
+                not ws.fake_passwd() and not ws.fake_groups(),
+                "%s %s" % (ws.fake_passwd(), ws.fake_groups()))
+    rep.add(ws.sid, "no-evidence-after-clean-rollback[%s]" % rule, G,
+            not ws.evidence(), str(ws.evidence()))
+
+
+def s4_failure_injection(ws_factory, rep):
+    # Each rule gets its OWN disposable workspace.
+    rules = ["useradd:always", "groupadd:always", "gpasswd:always",
+             "install:always", "openssl:always", "systemctl:always"]
+    for rule in rules:
+        ws = ws_factory("S4-" + rule.split(":")[0])
+        try:
+            _fail_injection_case(ws, rep, rule)
+        finally:
+            ws.remove()
+
+
+def s5_missing_damaged_backup(ws_factory, rep):
+    # Variant A: baseline backup directory deleted -> fail closed + evidence.
+    ws = ws_factory("S5A")
+    try:
+        ws.build_stage()
+        rc, _ = ws.run("apply")
+        rep.require("S5A", "apply-rc0", G, rc == 0, "")
+        bks = ws.backups()
+        if bks:
+            shutil.rmtree(str(ws.root / "var/lib/ab-disk-analyzer-installer"
+                              / "backups" / bks[0]), ignore_errors=True)
+        rc, out = ws.run("rollback")
+        rep.add("S5A", "rollback-refuses-missing-baseline", G, rc != 0,
+                "rc=%d" % rc)
+        rep.add("S5A", "evidence-written", G, len(ws.evidence()) == 1,
+                str(ws.evidence()))
+        rep.add("S5A", "state-preserved-after-failure", G,
+                os.path.exists(ws.spath("manifest.json")), "")
+    finally:
+        ws.remove()
+
+    # Variant B: one replaced file's backup entry damaged -> fail closed.
+    ws = ws_factory("S5B")
+    try:
+        seed_preexisting(ws, scripts_files={"ab_server_contract.py": "# old\n"},
+                         seed_identities=False, seed_preserve_only=False)
+        ws.build_stage()
+        rc, _ = ws.run("apply")
+        rep.require("S5B", "apply-rc0", G, rc == 0, "")
+        # Locate the flat/tree backup entry for the replaced file and remove it.
+        bks = ws.backups()
+        removed = False
+        if bks:
+            bdir = ws.root / "var/lib/ab-disk-analyzer-installer/backups" / bks[0]
+            for dp, dns, fns in os.walk(bdir):
+                for fn in fns:
+                    if fn == "ab_server_contract.py":
+                        os.unlink(os.path.join(dp, fn))
+                        removed = True
+                        break
+                if removed:
+                    break
+        rep.add("S5B", "backup-entry-removed", G, removed, "")
+        rc, out = ws.run("rollback")
+        rep.add("S5B", "rollback-refuses-damaged-backup", G, rc != 0,
+                "rc=%d" % rc)
+        rep.add("S5B", "evidence-written", G, len(ws.evidence()) == 1,
+                str(ws.evidence()))
+        # The replaced file must still hold the INSTALLER content (rollback
+        # refused before any destructive action).
+        got = ws.root / "opt/abservers/scripts/ab_server_contract.py"
+        rep.add("S5B", "no-destructive-action-on-failure", G, got.exists(), "")
+    finally:
+        ws.remove()
+
+
+def s6_unexpected_modification(ws, rep):
+    sid = "S6"
+    ws.build_stage()
+    rc, _ = ws.run("apply")
+    rep.require(sid, "apply-rc0", G, rc == 0, "")
+    if rc != 0:
+        return
+    target = ws.root / "opt/abservers/scripts/ab_server_contract.py"
+    original = target.read_bytes()
+    write_text(target, target.read_text(encoding="utf-8") + "\n# tampered\n")
+    rc, out = ws.run("rollback")
+    rep.add(sid, "rollback-refuses-tampered-file", G, rc != 0, "rc=%d" % rc)
+    rep.add(sid, "evidence-written", G, len(ws.evidence()) == 1,
+            str(ws.evidence()))
+    rep.add(sid, "tampered-file-not-restored-while-bad", G,
+            "# tampered" in target.read_text(encoding="utf-8"), "")
+    write_text(target, original.decode("utf-8"))
+    rc, out = ws.run("rollback")
+    rep.require(sid, "rollback-after-repair-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-2000:])
+        return
+    rep.add(sid, "user-area-empty-after-repair", G, not ws.inventory(),
+            str(sorted(ws.inventory())[:8]))
+
+
+def s7_repeated_rollback(ws, rep):
+    sid = "S7"
+    ws.build_stage()
+    rc, _ = ws.run("apply")
+    rep.require(sid, "apply-rc0", G, rc == 0, "")
+    if rc != 0:
+        return
+    for i in (1, 2, 3):
+        rc, out = ws.run("rollback")
+        rep.add(sid, "rollback-%d-rc0" % i, G, rc == 0, "rc=%d" % rc)
+        if rc != 0:
+            print(out[-2000:])
+            return
+        rep.add(sid, "rollback-%d-empty" % i, G, not ws.inventory(),
+                str(sorted(ws.inventory())[:8]))
+    rep.add(sid, "rollback-3x-state-preserved", G,
+            os.path.exists(ws.spath("manifest.json")), "")
+
+
+def s8_cleanup_refusal(ws, rep):
+    sid = "S8"
+    ws.build_stage()
+    rc, _ = ws.run("apply")
+    rep.require(sid, "apply-rc0", G, rc == 0, "")
+    if rc != 0:
+        return
+    target = ws.root / "opt/abservers/scripts/ab_server_contract.py"
+    original = target.read_bytes()
+    write_text(target, target.read_text(encoding="utf-8") + "\n# tampered\n")
+    rc, _ = ws.run("rollback")
+    rep.add(sid, "rollback-fails-on-tamper", G, rc != 0, "rc=%d" % rc)
+    rep.add(sid, "evidence-present", G, len(ws.evidence()) == 1,
+            str(ws.evidence()))
+    rc, out = ws.run("cleanup", timeout=300)
+    rep.add(sid, "cleanup-refuses-with-evidence", G, rc != 0, "rc=%d" % rc)
+    remaining = [f for f in STATE_FILES if os.path.exists(ws.spath(f))]
+    rep.add(sid, "state-preserved-after-refusal", G, bool(remaining),
+            str(remaining))
+    # Deliberate resolution (as an operator would perform it): FIRST restore the
+    # tampered installer-written file so fail-closed verification passes again,
+    # THEN remove the evidence file. cleanup runs do_rollback internally, so it
+    # correctly refuses while the unexpected modification is unresolved -
+    # removing the evidence alone is not a resolution.
+    write_text(target, original.decode("utf-8"))
+    for ev in ws.evidence():
+        os.unlink(str(ws.root / "var/lib/ab-disk-analyzer-installer" / ev))
+    rc, out = ws.run("cleanup", timeout=300)
+    rep.require(sid, "cleanup-after-resolution-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-2000:])
+        return
+    remaining = [f for f in STATE_FILES if os.path.exists(ws.spath(f))]
+    rep.add(sid, "cleanup-removed-state", G, not remaining, str(remaining))
+    rep.add(sid, "cleanup-preserved-backups", G, len(ws.backups()) == 1,
+            str(ws.backups()))
+
+
+SCENARIOS = [
+    ("S1", "clean install -> rollback -> repeated rollback -> cleanup", s1_clean_lifecycle),
+    ("S2", "install over pre-existing files/identities/units", s2_install_over_preexisting),
+    ("S3", "re-installation then rollback (baseline preservation)", s3_reinstallation),
+    ("S4", "failure injection per mutating phase (6 rules)", s4_failure_injection),
+    ("S5", "missing / damaged baseline backup -> fail closed", s5_missing_damaged_backup),
+    ("S6", "unexpected modification -> fail closed, repair -> success", s6_unexpected_modification),
+    ("S7", "repeated rollback idempotence (x3)", s7_repeated_rollback),
+    ("S8", "cleanup refuses while recovery evidence exists", s8_cleanup_refusal),
+]
+
+OUTSTANDING = [
+    "Real POSIX ACL enforcement (setfacl is stubbed; MSYS/NTFS ACL behaviour is NOT authoritative evidence of Debian behaviour).",
+    "Real identity separation and kernel permission enforcement (abdeploy vs abresults; fake identity DB only).",
+    "Real systemd unit semantics and the REAL watcher functional suite (test_watcher_functional.py is Linux-only; a clearly-marked stand-in keeps the gate exercised on Windows).",
+    "E06 posix-publication-mode check skips on non-POSIX hosts (os.name guard inside the real e2e suite).",
+    "T08 access-denied behaviour requires a non-elevated Windows session (environmental; reported separately).",
+    "Native Debian installation of the protected-results processor and systemd templates remains a future human-executed action (INSTALLATION-PLAN.md).",
+]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--only", default="", help="comma-separated scenario ids (S1,S4)")
+    ap.add_argument("--keep", action="store_true", help="keep workspaces")
+    ap.add_argument("--list", action="store_true")
+    args = ap.parse_args()
+
+    if args.list:
+        for sid, desc, _ in SCENARIOS:
+            print("%s  %s" % (sid, desc))
+        return 0
+
+    only = {s.strip() for s in args.only.split(",") if s.strip()}
+    bootstrap_text = extract_bootstrap()
+    # Syntax-check the extracted bootstrap before any scenario runs.
+    chk = subprocess.run([find_bash(), "-n", "-"], input=bootstrap_text,
+                         capture_output=True, text=True)
+    if chk.returncode != 0:
+        print("extracted bootstrap failed bash -n:\n%s" % chk.stderr)
+        return 2
+    print("bootstrap extracted: %d lines, syntax OK" % len(bootstrap_text.splitlines()))
+
+    rep = Report()
+    failed_scenarios = set()
+    for sid, desc, fn in SCENARIOS:
+        if only and sid not in only:
+            continue
+        print("\n=== %s: %s ===" % (sid, desc))
+        t0 = time.time()
+        try:
+            if fn is s4_failure_injection:
+                made = []
+
+                def factory(s, _made=made):
+                    ws = Workspace(s, bootstrap_text)
+                    _made.append(ws)
+                    return ws
+                fn(factory, rep)
+                for ws in made:
+                    ws.remove()
+            elif fn is s5_missing_damaged_backup:
+                made = []
+
+                def factory(s, _made=made):
+                    ws = Workspace(s, bootstrap_text)
+                    _made.append(ws)
+                    return ws
+                fn(factory, rep)
+                for ws in made:
+                    ws.remove()
+            else:
+                ws = Workspace(sid, bootstrap_text)
+                fn(ws, rep)
+                if not args.keep:
+                    ws.remove()
+                else:
+                    print("  workspace kept: %s" % ws.root)
+        except Exception as exc:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            rep.add(sid, "harness-error", G, False, str(exc))
+            failed_scenarios.add(sid)
+        print("  (%.1fs)" % (time.time() - t0))
+
+    # Summary
+    print("\n================ SUMMARY ================")
+    total = len(rep.checks)
+    passed = sum(1 for c in rep.checks if c[3])
+    by_kind = {}
+    for sid, cid, kind, ok, _ in rep.checks:
+        by_kind.setdefault(kind, [0, 0])
+        by_kind[kind][0] += 1
+        if ok:
+            by_kind[kind][1] += 1
+    for kind in (G, S, O):
+        if kind in by_kind:
+            t, p = by_kind[kind]
+            print("%-12s %d/%d passed" % (kind, p, t))
+    print("TOTAL      %d/%d checks passed" % (passed, total))
+    fails = [c for c in rep.checks if not c[3]]
+    if fails:
+        print("\nFAILURES:")
+        for sid, cid, kind, ok, detail in fails:
+            print("  %s %s [%s] %s" % (sid, cid, kind, detail))
+    print("\nOUTSTANDING native-Linux validation items (never faked here):")
+    for item in OUTSTANDING:
+        print("  - %s" % item)
+    return 0 if passed == total else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

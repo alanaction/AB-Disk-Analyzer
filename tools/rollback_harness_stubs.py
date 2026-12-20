@@ -1,0 +1,655 @@
+#!/usr/bin/env python3
+"""System-command substitutes for the STEP 69B.2.3 behavioral rollback harness.
+
+This module is the SINGLE dispatcher behind every isolated system-command stub
+installed by tools/test_installer_rollback_behavior.py. Each stub on PATH is a
+tiny sh wrapper that execs:  py -3 <this file> <command-name> "$@"
+
+It implements ONLY the commands the installer bootstrap invokes, with state kept
+entirely inside the harness's disposable state directory (HB_STATE):
+
+  hostname        - approved host / approved IP identity (env HB_HOST / HB_IP)
+  systemctl       - stateful enable/disable/start/stop/is-*/show/daemon-reload
+  useradd         - fake account database (HB_STATE/fakeid/passwd)
+  groupadd        - fake group database (HB_STATE/fakeid/groups)
+  userdel         - removes ONLY from the fake database
+  groupdel        - removes ONLY from the fake database
+  gpasswd         - fake supplementary membership (-a / -d)
+  id              - resolves users/groups from the fake database
+  getent          - passwd/group lookups from the fake database
+  install         - directory/file creation ignoring -o/-g (ownership is
+                    simulated; MSYS cannot enforce it for this account)
+  setfacl/getfacl - fake ACL store (HB_STATE/fakeacls/); the real MSYS ACL
+                    implementation does NOT work on this filesystem
+  chown           - no-op success (ownership simulation)
+  runuser/setpriv - passthrough (never used for real work by the bootstrap)
+  openssl         - passthrough to the REAL openssl unless a failure rule fires
+  python3         - routes to the real interpreter (py -3); injects the
+                    os.uname compatibility shim via PYTHONPATH unless -I is
+                    present (isolated mode ignores PYTHONPATH by design)
+
+Failure injection: env AB_RB_FAIL="cmd:always,cmd2:after:N" makes the named
+stub command fail (always, or after the first N successful calls). Counters
+live in HB_STATE/stub-counters/.
+
+IMPORTANT (task boundary): this module simulates system operations only. It is
+NOT authoritative evidence of native Debian/Linux behavior. Real POSIX ACL
+enforcement, real identity separation (abdeploy vs abresults), real systemd
+unit semantics and real file-permission enforcement remain outstanding native
+Linux validation items.
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+
+# ---------------------------------------------------------------- utilities
+def state_dir():
+    return os.environ["HB_STATE"]
+
+
+def _path(*parts):
+    p = os.path.join(state_dir(), *parts)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    return p
+
+
+def _read_lines(p):
+    out = []
+    if os.path.exists(p):
+        with open(p, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.rstrip("\n")
+                if line:
+                    out.append(line)
+    return out
+
+
+def _write_lines(p, lines):
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w", encoding="utf-8", newline="\n") as f:
+        for line in lines:
+            f.write(line + "\n")
+
+
+def check_failure_rule(name):
+    """Fail-closed failure injection: AB_RB_FAIL='cmd:always,cmd:after:N'."""
+    rules = os.environ.get("AB_RB_FAIL", "")
+    if not rules:
+        return
+    for part in rules.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        cmd, _, mode = part.partition(":")
+        if cmd.strip() != name:
+            continue
+        mode = mode.strip()
+        cnt_file = os.path.join(state_dir(), "stub-counters", name)
+        os.makedirs(os.path.dirname(cnt_file), exist_ok=True)
+        n = 0
+        if os.path.exists(cnt_file):
+            try:
+                with open(cnt_file, "r", encoding="utf-8") as f:
+                    n = int((f.read().strip() or "0"))
+            except ValueError:
+                n = 0
+        n += 1
+        with open(cnt_file, "w", encoding="utf-8") as f:
+            f.write(str(n))
+        if mode == "always":
+            sys.stderr.write("stub[%s]: INJECTED FAILURE (always)\n" % name)
+            sys.exit(1)
+        m = re.match(r"^after:(\d+)$", mode)
+        if m and n > int(m.group(1)):
+            sys.stderr.write("stub[%s]: INJECTED FAILURE (after:%s)\n"
+                             % (name, m.group(1)))
+            sys.exit(1)
+
+
+# ------------------------------------------------------- fake identity store
+def passwd_file():
+    return os.path.join(state_dir(), "fakeid", "passwd")
+
+
+def groups_file():
+    return os.path.join(state_dir(), "fakeid", "groups")
+
+
+def load_passwd():
+    rows = []
+    for line in _read_lines(passwd_file()):
+        parts = line.split(":")
+        if len(parts) >= 7:
+            rows.append({"name": parts[0], "uid": parts[2], "gid": parts[3],
+                         "comment": parts[4], "home": parts[5],
+                         "shell": parts[6]})
+    return rows
+
+
+def save_passwd(rows):
+    lines = ["%s:x:%s:%s:%s:%s:%s" % (r["name"], r["uid"], r["gid"],
+                                       r["comment"], r["home"], r["shell"])
+             for r in rows]
+    _write_lines(passwd_file(), lines)
+
+
+def load_groups():
+    rows = []
+    for line in _read_lines(groups_file()):
+        parts = line.split(":")
+        if len(parts) >= 3:
+            members = [m for m in parts[3].split(",") if m] if len(parts) > 3 else []
+            rows.append({"name": parts[0], "gid": parts[2], "members": members})
+    return rows
+
+
+def save_groups(rows):
+    lines = ["%s:x:%s:%s" % (r["name"], r["gid"], ",".join(r["members"]))
+             for r in rows]
+    _write_lines(groups_file(), lines)
+
+
+def find_user(name):
+    for r in load_passwd():
+        if r["name"] == name:
+            return r
+    return None
+
+
+def find_group_by_name(name):
+    for r in load_groups():
+        if r["name"] == name:
+            return r
+    return None
+
+
+def find_group_by_gid(gid):
+    for r in load_groups():
+        if r["gid"] == str(gid):
+            return r
+    return None
+
+
+def user_group_names(name):
+    """Group names the fake user belongs to (primary by GID + supplementary)."""
+    u = find_user(name)
+    if u is None:
+        return []
+    names = []
+    primary = find_group_by_gid(u["gid"])
+    if primary is not None and primary["name"] not in names:
+        names.append(primary["name"])
+    for g in load_groups():
+        if name in g["members"] and g["name"] not in names:
+            names.append(g["name"])
+    return names
+
+
+# ------------------------------------------------------------ system stubs
+def cmd_hostname(args):
+    if any(a in ("-I", "-i", "--all-ip") for a in args):
+        print("%s 10.0.0.2" % os.environ.get("HB_IP", ""))
+    else:
+        print(os.environ.get("HB_HOST", ""))
+
+
+def cmd_systemctl(args):
+    action = None
+    units = []
+    quiet = False
+    prop = None
+    now = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--quiet", "-q"):
+            quiet = True
+        elif a == "--now":
+            now = True
+        elif a in ("--no-pager", "-l", "--full", "--no-page", "--value"):
+            pass
+        elif a == "-p":
+            prop = args[i + 1] if i + 1 < len(args) else None
+            i += 1
+        elif a.startswith("-"):
+            pass
+        else:
+            if action is None:
+                action = a
+            else:
+                units.append(a)
+        i += 1
+
+    sd = os.path.join(state_dir(), "systemd")
+    os.makedirs(sd, exist_ok=True)
+
+    def enabled_path(u):
+        return os.path.join(sd, "enabled." + u)
+
+    def active_path(u):
+        return os.path.join(sd, "active." + u)
+
+    if action in (None, "daemon-reload"):
+        return 0
+    if action == "enable":
+        for u in units:
+            with open(enabled_path(u), "w", encoding="utf-8") as f:
+                f.write("enabled\n")
+        return 0
+    if action == "disable":
+        # plain disable removes enablement only; --now also stops the unit.
+        for u in units:
+            targets = [enabled_path(u)]
+            if now:
+                targets.append(active_path(u))
+            for p in targets:
+                if os.path.exists(p):
+                    os.unlink(p)
+        return 0
+    if action == "start":
+        for u in units:
+            with open(active_path(u), "w", encoding="utf-8") as f:
+                f.write("active\n")
+        return 0
+    if action == "stop":
+        for u in units:
+            p = active_path(u)
+            if os.path.exists(p):
+                os.unlink(p)
+        return 0
+    if action == "is-active":
+        u = units[0] if units else ""
+        active = os.path.exists(active_path(u))
+        if quiet:
+            return 0 if active else 3
+        print("active" if active else "inactive")
+        return 0 if active else 3
+    if action == "is-enabled":
+        u = units[0] if units else ""
+        enabled = os.path.exists(enabled_path(u))
+        print("enabled" if enabled else "disabled")
+        return 0 if enabled else 1
+    if action == "show":
+        u = units[-1] if units else ""
+        table = {"Result": "success", "ExecMainStatus": "0",
+                 "ExecMainCode": "0"}
+        print(table.get(prop or "", ""))
+        return 0
+    if action == "status":
+        print("stub-systemctl status for %s (harness simulation)"
+              % (",".join(units) or "?"))
+        return 0
+    sys.stderr.write("stub[systemctl]: unsupported action: %s\n" % action)
+    return 1
+
+
+def cmd_useradd(args):
+    uid = None
+    gid = None
+    shell = "/usr/sbin/nologin"
+    comment = ""
+    name = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--uid":
+            uid = args[i + 1]
+            i += 1
+        elif a == "--gid":
+            gid = args[i + 1]
+            i += 1
+        elif a == "--shell":
+            shell = args[i + 1]
+            i += 1
+        elif a == "--comment":
+            comment = args[i + 1]
+            i += 1
+        elif a in ("--no-create-home", "--system", "-r"):
+            pass
+        else:
+            name = a
+        i += 1
+    if name is None:
+        sys.stderr.write("stub[useradd]: missing account name\n")
+        return 1
+    rows = load_passwd()
+    if any(r["name"] == name for r in rows):
+        sys.stderr.write("stub[useradd]: account already exists: %s\n" % name)
+        return 1
+    if uid is not None:
+        if any(r["uid"] == str(uid) for r in rows):
+            sys.stderr.write("stub[useradd]: UID in use: %s\n" % uid)
+            return 1
+    else:
+        # shadow-useradd fidelity: pick the LOWEST free UID >= 1000, not
+        # max+1. max+1 would hand abdeploy UID 1003, colliding with the
+        # abrelease-read group GID and making `id -nG abdeploy` report a
+        # primary-group membership that a real host would not produce.
+        used = {int(r["uid"]) for r in rows if r["uid"].isdigit()}
+        candidate = 1000
+        while candidate in used:
+            candidate += 1
+        uid = str(candidate)
+    if gid is None:
+        gid = uid
+    rows.append({"name": name, "uid": str(uid), "gid": str(gid),
+                 "comment": comment, "home": "/nonexistent", "shell": shell})
+    save_passwd(rows)
+    return 0
+
+
+def cmd_groupadd(args):
+    gid = None
+    name = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--gid":
+            gid = args[i + 1]
+            i += 1
+        elif a.startswith("-"):
+            pass
+        else:
+            name = a
+        i += 1
+    if name is None:
+        sys.stderr.write("stub[groupadd]: missing group name\n")
+        return 1
+    rows = load_groups()
+    if any(r["name"] == name for r in rows):
+        sys.stderr.write("stub[groupadd]: group already exists: %s\n" % name)
+        return 1
+    if gid is not None and any(r["gid"] == str(gid) for r in rows):
+        sys.stderr.write("stub[groupadd]: GID in use: %s\n" % gid)
+        return 1
+    if gid is None:
+        used = {int(r["gid"]) for r in rows if r["gid"].isdigit()}
+        gid = str(max(1000, max(used, default=999) + 1))
+    rows.append({"name": name, "gid": str(gid), "members": []})
+    save_groups(rows)
+    return 0
+
+
+def cmd_userdel(args):
+    name = args[-1] if args else None
+    rows = load_passwd()
+    if name is None or not any(r["name"] == name for r in rows):
+        sys.stderr.write("stub[userdel]: no such account: %s\n" % name)
+        return 1
+    save_passwd([r for r in rows if r["name"] != name])
+    grows = load_groups()
+    for g in grows:
+        if name in g["members"]:
+            g["members"].remove(name)
+    save_groups(grows)
+    return 0
+
+
+def cmd_groupdel(args):
+    name = args[-1] if args else None
+    rows = load_groups()
+    if name is None or not any(r["name"] == name for r in rows):
+        sys.stderr.write("stub[groupdel]: no such group: %s\n" % name)
+        return 1
+    save_groups([r for r in rows if r["name"] != name])
+    return 0
+
+
+def cmd_gpasswd(args):
+    add = None
+    remove = None
+    names = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "-a" or a == "--add-user":
+            add = True
+        elif a == "-d" or a == "--delete-user":
+            remove = True
+        elif a.startswith("-"):
+            pass
+        else:
+            names.append(a)
+        i += 1
+    if len(names) < 2:
+        sys.stderr.write("stub[gpasswd]: expected user and group\n")
+        return 1
+    user, group = names[0], names[1]
+    if find_user(user) is None:
+        sys.stderr.write("stub[gpasswd]: no such user: %s\n" % user)
+        return 1
+    grows = load_groups()
+    g = next((r for r in grows if r["name"] == group), None)
+    if g is None:
+        sys.stderr.write("stub[gpasswd]: no such group: %s\n" % group)
+        return 1
+    if add:
+        if user not in g["members"]:
+            g["members"].append(user)
+            save_groups(grows)
+    elif remove:
+        if user in g["members"]:
+            g["members"].remove(user)
+            save_groups(grows)
+        else:
+            sys.stderr.write("stub[gpasswd]: %s not a member of %s\n"
+                             % (user, group))
+            return 1
+    return 0
+
+
+def cmd_id(args):
+    mode = None
+    name = None
+    for a in args:
+        if a in ("-u", "--user", "-g", "--group"):
+            mode = a
+        elif a in ("-nG", "-G", "--groups"):
+            mode = a
+        elif a.startswith("-"):
+            pass
+        else:
+            name = a
+    if name is None:
+        # bare `id` / `id -u` (bootstrap discards the output)
+        print("uid=0(root) gid=0(root) groups=root" if mode in (None, "-u", "--user") else "")
+        return 0
+    u = find_user(name)
+    if u is None:
+        sys.stderr.write("id: no such user: %s\n" % name)
+        return 1
+    if mode == "-u" or mode == "--user":
+        print(u["uid"])
+    elif mode == "-nG" or mode == "-G" or mode == "--groups":
+        print(" ".join(user_group_names(name)))
+    elif mode in ("-g", "--group"):
+        print(u["gid"])
+    else:
+        gname = ""
+        pg = find_group_by_gid(u["gid"])
+        if pg is not None:
+            gname = pg["name"]
+        print("uid=%s(%s) gid=%s(%s) groups=%s"
+              % (u["uid"], u["name"], u["gid"], gname,
+                 " ".join(user_group_names(name))))
+    return 0
+
+
+def cmd_getent(args):
+    if len(args) < 2:
+        return 2
+    db, key = args[0], args[1]
+    if db == "passwd":
+        for r in load_passwd():
+            if r["name"] == key or r["uid"] == key:
+                print("%s:x:%s:%s:%s:%s:%s"
+                      % (r["name"], r["uid"], r["gid"], r["comment"],
+                         r["home"], r["shell"]))
+                return 0
+        return 2
+    if db == "group":
+        for r in load_groups():
+            if r["name"] == key or r["gid"] == key:
+                print("%s:x:%s:%s" % (r["name"], r["gid"],
+                                      ",".join(r["members"])))
+                return 0
+        return 2
+    sys.stderr.write("stub[getent]: unsupported database: %s\n" % db)
+    return 2
+
+
+def cmd_install(args):
+    make_dirs = False
+    srcs = []
+    dest = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "-d":
+            make_dirs = True
+        elif a in ("-m", "-o", "-g", "--mode", "--owner", "--group"):
+            i += 1  # value consumed and intentionally ignored (simulated)
+        elif a.startswith("-"):
+            pass
+        else:
+            srcs.append(a)
+        i += 1
+    if not srcs:
+        return 0
+    if make_dirs:
+        for d in srcs:
+            os.makedirs(d, exist_ok=True)
+        return 0
+    # copy semantics: last operand is the destination (file or dir)
+    dest = srcs[-1]
+    sources = srcs[:-1]
+    if os.path.isdir(dest) and not os.path.islink(dest):
+        for s in sources:
+            if os.path.isdir(s):
+                continue
+            target = os.path.join(dest, os.path.basename(s))
+            shutil.copyfile(s, target)
+        return 0
+    if len(sources) != 1:
+        sys.stderr.write("stub[install]: ambiguous destination: %s\n" % dest)
+        return 1
+    shutil.copyfile(sources[0], dest)
+    return 0
+
+
+def _sanitize(p):
+    return re.sub(r"[^A-Za-z0-9]", "_", p)
+
+
+def _acl_store(path):
+    return os.path.join(state_dir(), "fakeacls", _sanitize(path))
+
+
+def cmd_setfacl(args):
+    entries = []
+    clear = False
+    remove = []
+    paths = []
+    is_default = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "-m":
+            is_default = False
+            if i + 1 < len(args):
+                entries.append((args[i + 1], is_default))
+                i += 1
+        elif a == "-b":
+            clear = True
+        elif a == "-x":
+            if i + 1 < len(args):
+                remove.append(args[i + 1])
+                i += 1
+        elif a == "-d":
+            is_default = True
+        elif a.startswith("-"):
+            pass
+        else:
+            paths.append(a)
+        i += 1
+    # A `-d -m entry` pair: mark the entry default when -d preceded -m.
+    if is_default:
+        entries = [(e, True) for e, _ in entries]
+    for p in paths:
+        store = _acl_store(p)
+        lines = _read_lines(store)
+        if clear:
+            lines = []
+        for e, _default in entries:
+            if e not in lines:
+                lines.append(e)
+        for e in remove:
+            lines = [l for l in lines if l != e]
+        _write_lines(store, lines)
+    return 0
+
+
+def cmd_getfacl(args):
+    paths = [a for a in args if not a.startswith("-")]
+    for p in paths:
+        for line in _read_lines(_acl_store(p)):
+            print(line)
+    return 0
+
+
+def cmd_passthrough(args):
+    """runuser/setpriv/chown: accept and succeed without real privilege change."""
+    return 0
+
+
+def cmd_openssl(args):
+    real = os.environ.get("REAL_OPENSSL") or "openssl"
+    proc = subprocess.call([real] + list(args))
+    return proc
+
+
+def cmd_python3(args):
+    shim = os.environ.get("HB_SHIM")
+    env = dict(os.environ)
+    if shim and "-I" not in args:
+        env["PYTHONPATH"] = shim
+    py = os.environ.get("HB_PY") or "py"
+    proc = subprocess.call([py, "-3"] + list(args), env=env)
+    return proc
+
+
+COMMANDS = {
+    "hostname": cmd_hostname,
+    "systemctl": cmd_systemctl,
+    "useradd": cmd_useradd,
+    "groupadd": cmd_groupadd,
+    "userdel": cmd_userdel,
+    "groupdel": cmd_groupdel,
+    "gpasswd": cmd_gpasswd,
+    "id": cmd_id,
+    "getent": cmd_getent,
+    "install": cmd_install,
+    "setfacl": cmd_setfacl,
+    "getfacl": cmd_getfacl,
+    "chown": cmd_passthrough,
+    "runuser": cmd_passthrough,
+    "setpriv": cmd_passthrough,
+    "openssl": cmd_openssl,
+    "python3": cmd_python3,
+}
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] not in COMMANDS:
+        sys.stderr.write("stub dispatcher: unknown command\n")
+        return 2
+    name = argv[1]
+    check_failure_rule(name)
+    return COMMANDS[name](argv[2:])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

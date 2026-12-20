@@ -1,6 +1,75 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
-## STEP 69B.2.2 complete — isolated test installer readiness review and hardening — 2026-12-19 (CURRENT)
+## STEP 69B.2.3 complete — installer correctness, artifact preservation and rollback integrity — 2026-12-19 (CURRENT)
+
+Application version remains 1.2.1 (no increment), work on development only. No production
+connection, upload, trigger, signing or publication occurred; no production account or
+permission change was made; nothing installed, enabled or published; server-integration gate
+stays DISABLED (its default); no SSH/SFTP connection occurred and no Linux server (production
+or test container) was accessed; the test-only installer (tools/Install-IsolatedTestHost.ps1)
+was executed in OFFLINE PLAN MODE ONLY (EXIT=0; production Web-Server/10.0.0.148 correctly
+refused, EXIT=1) and remains NOT APPLIED. All behavioral testing was confined to disposable
+temporary directories; no Windows account, permission, service or system directory was
+modified. MSYS2/Windows permission and ACL behaviour is NOT treated as authoritative evidence
+of native Debian behaviour.
+
+- **Defect corrections delivered this step (tools/Install-IsolatedTestHost.ps1 bootstrap):**
+  (1) CRITICAL watcher-test scratch staging — server/linux/tests/test_watcher_functional.py
+  previously staged artifacts by copying from a root-owned 0700 scratch file that abdeploy
+  could never traverse; the submitting identity now creates its own artifact through an
+  exclusive writer under umask 0027 + noclobber, no world-readable permissions are produced
+  and the scratch area stays root-only/private. (2) HIGH artifact preservation — the first
+  backup of an installation baseline is never overwritten by re-installs (baseline-pointer
+  sentinel), staging writes use noclobber, and rollback verifies every replaced file still
+  has a verified baseline backup before any destructive action. (3) CRITICAL rollback
+  restoration ordering — full installation-state attribution tracking (pre-existing paths
+  with original owner/group/mode/ACL/content-hash, original unit enabled+active states,
+  membership grants); integrity verified before destructive actions; replaced files restored
+  with their original ownership; only installer-created artifacts removed; original unit
+  enabled states restored; only installer-added memberships revoked; repeated rollbacks are
+  idempotent; any non-zero rollback writes durable recovery evidence and preserves all state;
+  cleanup refuses while recovery evidence exists (repair-first resolution semantics). Backup
+  entry naming additionally made drive-letter safe (Win32 rejects ':' inside file names).
+- **NEW behavioral rollback harness (tools/test_installer_rollback_behavior.py +
+  tools/rollback_harness_stubs.py):** exercises the ACTUAL installer bootstrap extracted
+  from the installer's here-string, in disposable temporary directories, with isolated
+  system-command substitutes. Scenarios S1–S8: clean install/rollback/cleanup; adoption of
+  pre-existing identities; baseline-backup preservation across re-installs; six
+  failure-injection rules; missing/damaged baseline backup fail-closed; unexpected-
+  modification fail-closed with repair-then-succeed; cleanup refusal on unresolved evidence;
+  idempotent repeated rollback. Every check is classified GENUINE / SIMULATED /
+  OUTSTANDING-NATIVE-LINUX.
+- **Windows-side verification of Step 69B.2.3 (2026-12-19, this host):**
+  - `dotnet build ABDiskAnalyzer.slnx -c Release` → **0 warnings, 0 errors**.
+  - Application test suite (`dotnet run --project tests/ABDiskAnalyzer.Tests -c Release`)
+    → **61 passed / 1 failed / 0 skipped**. The single failure is **T08**, the documented
+    environment-sensitive elevated-session case (an elevated token's membership bypasses the
+    deny ACE the test installs); reported as outstanding, test NOT weakened or skipped.
+  - Behavioral rollback harness (`py -3 tools/test_installer_rollback_behavior.py`, run
+    alone) → **GENUINE 81/81, SIMULATED 25/25, TOTAL 106/106, EXIT=0**. (One earlier run
+    executed concurrently with the release-automation battery produced a single S5B apply-rc0
+    failure; the scenario passes in isolation and the suite is 106/106 when run un-contended.)
+  - Release-automation self-test (`tools\Test-ReleaseAutomation.ps1`) → **184 tests |
+    PASS 184 | FAIL 0 | UNKNOWN 0 | SKIPPED 0** (exit 0).
+  - Server contract suite → **74 / 0**; protected results processor suite → **72 / 0**;
+    portable-ZIP verification suite → **47 / 0**; deployment rehearsal suite → **142 / 0**.
+  - End-to-end 69B.2.1 behavioral suite → **155 passed / 0 failed / 1 skipped** (the skip
+    is E06 posix-publication-mode, Linux-only by design).
+  - POSIX permission battery: NOT RUN on this Windows host (exit 2 by design); remains
+    owner-run Linux-only (server/linux/LINUX-TESTING.md).
+  - Watcher functional test: NOT RUN on this Windows host (exit 2 by design — requires
+    Linux, root and the installed isolated test host).
+  - Installer offline plan mode → **EXIT=0** with the correct full plan; production-target
+    refusal (Web-Server / 10.0.0.148) → **EXIT=1** as required.
+- **OUTSTANDING native-Linux validation (printed by the harness, never faked here):** real
+  POSIX ACL enforcement (setfacl stubbed; MSYS/NTFS ACL behaviour is not authoritative);
+  real identity separation and kernel permission enforcement (fake identity DB only); real
+  systemd unit semantics and the REAL watcher functional suite; E06 posix-publication-mode;
+  T08 requires a non-elevated Windows session; native Debian installation of the protected
+  results processor and systemd templates remains a future human-executed action
+  (INSTALLATION-PLAN.md).
+
+## STEP 69B.2.2 complete — isolated test installer readiness review and hardening — 2026-12-19
 
 Application version remains 1.2.1 (no increment), work on development only. No production
 connection, upload, trigger, signing or publication occurred; no production account or

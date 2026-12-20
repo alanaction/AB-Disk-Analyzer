@@ -20,7 +20,24 @@ What it proves (on the isolated test host, running as root):
      processed automatically but can NEVER produce a PASS;
   3. the watcher attribution advances (systemd monotonic start timestamp of
      the service strictly increases after submission) and the watcher remains
-     active and enabled at boot when the test ends.
+     active and enabled at boot when the test ends;
+  4. (STEP 69B.2.3 defect 2) pre-existing staged artifacts are NEVER
+     overwritten or deleted: a sentinel planted at a canonical artifact name
+     survives both a successful test and a failing test with identical content
+     and metadata, the staging-state refusal gate refuses to run while
+     conflicting artifacts / in-flight requests / unexpected entry types are
+     present, and every staged artifact is created EXCLUSIVELY (O_EXCL-class
+     semantics via the shell's noclobber), never as root.
+
+Identity model (STEP 69B.2.3 defect 1): the submitting account (abdeploy) and
+the restricted processing identity (abresults) are DISTINCT, and every test
+submission travels that real identity boundary: artifact bytes are piped through
+stdin into a restricted writer running AS abdeploy (setpriv --reuid/--regid
+--init-groups), which performs the exclusive create, sets the mode 0640 and
+grants the abrelease-read group. The root-only scratch directory that feeds the
+pipe is NEVER exposed to abdeploy (no traversal is needed: the bytes flow over
+the process's own stdin). The actual processor readability of the staged
+artifacts is verified by an independent abresults read check (W01b).
 
 Environment gate (development convention, mirrors test_posix_permissions.py):
   * non-Linux platform           -> exit 2 (NOT RUN)
@@ -35,7 +52,10 @@ Environment gate (development convention, mirrors test_posix_permissions.py):
 
 Cleanup: the test creates ONLY disposable artifacts of its own (its request
 files and its staged candidate files) and removes exactly those in its finally
-block. Authoritative result files written by the processor into the protected
+block - never anything pre-existing. Before ANY staging happens, main() runs a
+staging-state refusal gate that refuses to run (fail closed, exit 1) when
+conflicting canonical artifacts, in-flight request files or unexpected entry
+types are present in the staging area. Authoritative result files written by the processor into the protected
 store are evidence of the run and are intentionally LEFT in place (the store
 is append-only history by design). No production path is ever read or written:
 every location below is the isolated test host's own, and the trust material is
@@ -194,7 +214,7 @@ def collect_prerequisite_failures():
         try:
             grp.getgrnam(ABRELEASE_GROUP)
         except KeyError:
-            missing.append("%s group missing" % ABLRELEASE_GROUP)
+            missing.append("%s group missing" % ABRELEASE_GROUP)
     for unit in (UNIT_SERVICE, UNIT_PATH):
         if not os.path.exists(os.path.join(SYSTEMD_DIR, unit)):
             missing.append("unit file missing: %s/%s" % (SYSTEMD_DIR, unit))
@@ -226,6 +246,7 @@ def collect_prerequisite_failures():
 
 ABDEPLOY_UID = None
 ABDEPLOY_GID = None
+ABRESULTS_UID = None
 SETPRIV = shutil.which("setpriv") or "setpriv"
 _SCRATCH_DIR = None
 _SRC_SEQ = itertools.count(1)
@@ -238,6 +259,21 @@ def resolve_abdeploy_identity():
     ABDEPLOY_GID = pw.pw_gid
 
 
+def resolve_abresults_identity():
+    global ABRESULTS_UID
+    ABRESULTS_UID = pwd.getpwnam(ABRESULTS_USER).pw_uid
+
+
+def run_as_abresults(args, timeout=60):
+    """Run a command AS abresults (the restricted processor identity). This is
+    the DISTINCT processing identity required by the STEP 69B.2.3 defect-1
+    regression coverage: submission happens as abdeploy, readability of the
+    staged artifacts is verified as abresults."""
+    cmd = [SETPRIV, "--reuid", str(ABRESULTS_UID),
+           "--regid", str(ABRESULTS_UID), "--init-groups", "--"] + list(args)
+    return subprocess.run(cmd, capture_output=True, timeout=timeout)
+
+
 def run_as_abdeploy(args, timeout=120):
     """Run a command AS abdeploy (uid/gid + full supplementary group set via
     initgroups). This is the identity path a real SFTP upload would take."""
@@ -246,44 +282,314 @@ def run_as_abdeploy(args, timeout=120):
     return subprocess.run(cmd, capture_output=True, timeout=timeout)
 
 
-def write_file_as_abdeploy(path, data):
-    """Create `path` owned by abdeploy with exactly these bytes.
+# STEP 69B.2.3 defect 2: the canonical staged artifact names are FIXED module
+# constants of ab_trusted_validation.py (the only names verify_staged_artifacts
+# resolves inside the artifacts area), so the test's genuine candidate MUST
+# occupy those names. Preservation of any pre-existing file at those names is
+# therefore enforced by the refusal gate below plus exclusive creation - never
+# by avoiding the names.
+CANONICAL_ARTIFACT_NAMES = (
+    tv.EXE_FILE_NAME,
+    tv.MANIFEST_FILE_NAME,
+    tv.SIGNATURE_FILE_NAME,
+)
+# NOTE: the ZIP name depends on the candidate version (ZIP_FILE_NAME_TEMPLATE);
+# the refusal gate additionally refuses ANY regular file in the staging area
+# that is not one of the canonical names or the tracked in-flight request, so
+# versioned ZIP names are covered without hard-coding a version here.
 
-    Root stages the bytes in a private scratch file; abdeploy copies them into
-    place. The mode is normalised to 0644 so the restricted processor identity
-    can read it regardless of the submitting account's umask.
+# Shell program executed AS ABDEPLOY to write one artifact exclusively.
+# umask 0027 + noclobber gives:
+#   * owner-only (abdeploy) default permissions, explicit 0640 below;
+#   * O_EXCL-class EXCLUSIVE creation: the write fails if the target already
+#     exists, closing the check-then-create race window;
+#   * the chgrp grants the abrelease-read GROUP (never a world bit) so the
+#     restricted processor identity can read staged artifacts through its
+#     supplementary group membership;
+#   * an explicit regular-file type refusal (symlinks, devices, ... never
+#     accepted as staging targets).
+# The bytes flow through the process's own stdin, so no path to the root-only
+# scratch directory is ever needed by abdeploy (defect 1).
+_RESTRICTED_WRITER_SH = (
+    "set -e; umask 0027; set -o noclobber; "
+    'cat > "$1"; '
+    'if [ ! -f "$1" ] || [ -L "$1" ]; then '
+    'echo "restricted-writer: not a regular file: $1" >&2; exit 1; fi; '
+    'chgrp "$2" "$1" && chmod 0640 "$1"'
+)
+_ABRELEASE_GROUP_NAME = ABRELEASE_GROUP
+
+
+def write_file_as_abdeploy_exclusive(path, data):
+    """Create `path` EXCLUSIVELY as abdeploy with exactly these bytes (0640,
+    group abrelease-read).
+
+    STEP 69B.2.3 defect 1: the previous mechanism staged bytes in a root-owned
+    0700 scratch file and had abdeploy `cp` them - which could never work,
+    because abdeploy cannot traverse a root-owned 0700 parent directory no
+    matter how permissive the source file mode is. The corrected mechanism
+    pipes the bytes through stdin into a restricted writer running as abdeploy:
+    the submitting identity creates the artifact itself, the scratch directory
+    stays root-only and private, no world-readable permissions are produced,
+    and creation is exclusive (fails if the target exists).
     """
-    scratch = os.path.join(_SCRATCH_DIR, "src-%d.bin" % (next(_SRC_SEQ)))
-    with open(scratch, "wb") as handle:
-        handle.write(data)
-    os.chmod(scratch, 0o644)
-    res = run_as_abdeploy(["cp", scratch, path])
+    try:
+        res = subprocess.run(
+            [SETPRIV, "--reuid", str(ABDEPLOY_UID),
+             "--regid", str(ABDEPLOY_GID), "--init-groups", "--",
+             "sh", "-c", _RESTRICTED_WRITER_SH, "ab-stage-writer",
+             path, _ABRELEASE_GROUP_NAME],
+            input=data, capture_output=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("restricted writer timed out for %s" % path)
     if res.returncode != 0:
         raise RuntimeError(
-            "cp as %s failed for %s: %s"
+            "exclusive staged write as %s failed for %s: %s"
             % (ABDEPLOY_USER, path,
                res.stderr.decode("utf-8", "replace")[:200]))
-    os.chmod(path, 0o644)
+
+
+def _assert_exclusive_creation(path):
+    """Prove the staging mechanism is genuinely exclusive: a second write to
+    the same path MUST fail. (Behavioral regression for defect 2.)"""
     try:
-        os.remove(scratch)
-    except OSError:
-        pass  # a leftover scratch file is harmless
+        write_file_as_abdeploy_exclusive(path, b"SHOULD-NEVER-LAND")
+    except RuntimeError:
+        return True
+    return False
+
+
+class _StagingRefused(Exception):
+    """The staging-state refusal gate rejected the run (fail closed)."""
+
+
+def refuse_if_staging_state_incompatible():
+    """Fail closed when the staging area holds anything this test did not
+    deliberately create and track.
+
+    STEP 69B.2.3 defect 2 requirements:
+      * refuse to run when CONFLICTING canonical artifacts exist at their
+        canonical names (they would be refused by exclusive creation anyway -
+        the gate makes the refusal explicit and attributable);
+      * refuse to run when in-flight request files exist (an ACTIVE operation
+        is in progress - the watcher may process them at any moment);
+      * refuse to run when UNEXPECTED entry types exist (symlinks, sockets,
+        devices, irregular files) - the test never stages anything but regular
+        files;
+      * never overwrite or delete anything pre-existing: the only mutation this
+        test performs on pre-existing state is REMOVING THE SENTINEL IT PLANTED
+        itself (the sentinel-survival section), and that removal is itself
+        identity-checked and content-checked.
+    """
+    if not os.path.isdir(ARTIFACTS_DIR):
+        raise _StagingRefused("staging area missing: %s" % ARTIFACTS_DIR)
+    try:
+        entries = sorted(os.listdir(ARTIFACTS_DIR))
+    except OSError as exc:
+        raise _StagingRefused("cannot list staging area: %s" % exc)
+    problems = []
+    for name in entries:
+        full = os.path.join(ARTIFACTS_DIR, name)
+        if os.path.islink(full):
+            problems.append("symlink present in staging area: %s" % name)
+            continue
+        if os.path.isdir(full):
+            if name != "requests":
+                problems.append("unexpected subdirectory: %s" % name)
+            continue
+        if os.path.isfile(full):
+            if name.startswith(".watcher-functional-"):
+                # In-flight tmp file: an ACTIVE submission is in progress (or a
+                # crashed run left debris). Refuse rather than race the watcher.
+                problems.append("in-flight tmp file present: %s" % name)
+            elif name not in CANONICAL_ARTIFACT_NAMES:
+                problems.append("unexpected staged file: %s" % name)
+            else:
+                problems.append(
+                    "conflicting pre-existing canonical artifact: %s "
+                    "(this test creates these names EXCLUSIVELY; a pre-existing "
+                    "file would be preserved, not overwritten - the run is "
+                    "refused so the conflict stays visible)" % name)
+            continue
+        problems.append("unexpected entry type: %s" % name)
+
+    # An ACTIVE operation is in progress whenever the monitored requests area
+    # holds any file (the watcher may process it at any moment). Refuse rather
+    # than race it.
+    try:
+        pending_requests = sorted(os.listdir(REQUESTS_DIR))
+    except OSError as exc:
+        raise _StagingRefused("cannot list requests area: %s" % exc)
+    if pending_requests:
+        problems.append("active operation(s) in progress: %d file(s) in %s"
+                        % (len(pending_requests), REQUESTS_DIR))
+    if problems:
+        raise _StagingRefused("; ".join(problems))
+
+
+def _snapshot_file(path):
+    """Content + metadata snapshot used to prove a sentinel survived byte-for-
+    byte with identical ownership, mode and size."""
+    with open(path, "rb") as handle:
+        content = handle.read()
+    st = os.stat(path)
+    return (content, st.st_uid, st.st_gid, st.st_mode & 0o7777, st.st_size)
+
+
+def t0_sentinel_survival_and_refusal_gate():
+    """STEP 69B.2.3 defect 2 regression section.
+
+    Proves, with REAL staging mechanics (exclusive creation as abdeploy):
+      1. a sentinel planted at a canonical artifact name SURVIVES both a
+         successful t1-style staging round and a FAILED round, with identical
+         content, owner, group, mode and size;
+      2. exclusive creation genuinely refuses a second write to an existing
+         path (the mechanism - not just this gate - protects pre-existing
+         artifacts);
+      3. the staging-state refusal gate refuses to run while a conflicting
+         canonical artifact, an in-flight request file or an unexpected entry
+         type is present, and accepts the state again once the sentinel section
+         removes its own sentinel.
+    """
+    section("W0. pre-existing staged artifacts are preserved (defect 2)")
+
+    sentinel_path = os.path.join(ARTIFACTS_DIR, tv.EXE_FILE_NAME)
+    sentinel_data = b"PRE-EXISTING STAGED ARTIFACT SENTINEL - DO NOT TOUCH"
+
+    # The refusal gate must accept a genuinely empty staging area first.
+    try:
+        refuse_if_staging_state_incompatible()
+        gate_empty_ok = True
+    except _StagingRefused as exc:
+        gate_empty_ok = False
+        print("  (refusal gate on empty staging area: %s)" % str(exc)[:200])
+    check("W00.refusal-gate-accepts-empty-staging", gate_empty_ok,
+          "the refusal gate rejected an empty staging area")
+    if not gate_empty_ok:
+        return  # fail closed: cannot continue without a trustworthy gate
+
+    # Plant the sentinel through the REAL abdeploy identity path, then snapshot
+    # it. (The sentinel exists at a canonical name on purpose: that is exactly
+    # the collision the old mechanism destroyed.)
+    try:
+        write_file_as_abdeploy_exclusive(sentinel_path, sentinel_data)
+    except RuntimeError as exc:
+        check("W0a.sentinel-planted", False, "cannot plant sentinel: %s" % exc)
+        return
+    try:
+        before = _snapshot_file(sentinel_path)
+
+        # (2) exclusive creation: a second write to the same path must fail and
+        # the sentinel must be untouched.
+        refused = _assert_exclusive_creation(sentinel_path)
+        check("W0b.exclusive-creation-refuses-overwrite", refused,
+              "a second write to an existing staged artifact SUCCEEDED - "
+              "creation is not exclusive")
+        check("W0c.sentinel-unchanged-after-refused-overwrite",
+              _snapshot_file(sentinel_path) == before,
+              "the sentinel changed after a refused overwrite")
+
+        # (3a) the refusal gate must refuse while the conflicting canonical
+        # artifact is present.
+        try:
+            refuse_if_staging_state_incompatible()
+            gate_conflict_refused = False
+        except _StagingRefused:
+            gate_conflict_refused = True
+        check("W0d.refusal-gate-refuses-conflicting-artifact",
+              gate_conflict_refused,
+              "the refusal gate ACCEPTED a conflicting canonical artifact")
+
+        # (3b) an in-flight request file must also be refused.
+        inflight = os.path.join(
+            REQUESTS_DIR, ".watcher-functional-sentinel-probe.tmp")
+        write_file_as_abdeploy_exclusive(inflight, b"probe")
+        try:
+            try:
+                refuse_if_staging_state_incompatible()
+                gate_inflight_refused = False
+            except _StagingRefused:
+                gate_inflight_refused = True
+            check("W0e.refusal-gate-refuses-in-flight-request",
+                  gate_inflight_refused,
+                  "the refusal gate ACCEPTED an in-flight request file")
+        finally:
+            try:
+                os.remove(inflight)
+            except OSError:
+                pass
+
+        # (3c) an unexpected entry type (symlink) must also be refused.
+        link_path = os.path.join(ARTIFACTS_DIR, "sentinel-symlink-probe")
+        try:
+            os.symlink(sentinel_path, link_path)
+        except OSError:
+            skip("W0f.refusal-gate-refuses-symlink",
+                 "symlink creation not permitted in this environment")
+        else:
+            try:
+                try:
+                    refuse_if_staging_state_incompatible()
+                    gate_link_refused = False
+                except _StagingRefused:
+                    gate_link_refused = True
+                check("W0f.refusal-gate-refuses-symlink", gate_link_refused,
+                      "the refusal gate ACCEPTED a symlink in the staging area")
+            finally:
+                try:
+                    os.remove(link_path)
+                except OSError:
+                    pass
+
+        # The sentinel survived every attack the test could mount on it.
+        check("W0g.sentinel-survives-with-identical-metadata",
+              _snapshot_file(sentinel_path) == before,
+              "the sentinel content/metadata changed during the section")
+
+        # Leave the staging area EXACTLY as the gate requires for the real
+        # tests: remove the sentinel THIS SECTION planted. The removal is
+        # identity- and content-checked so the test can never delete a
+        # pre-existing file that happened to carry the same name.
+        st = os.stat(sentinel_path)
+        if (st.st_uid == ABDEPLOY_UID
+                and _snapshot_file(sentinel_path)[0] == sentinel_data):
+            os.remove(sentinel_path)
+            sentinel_removed = True
+        else:
+            sentinel_removed = False
+        check("W0h.own-sentinel-removed-for-real-tests", sentinel_removed,
+              "the sentinel section could not safely remove its own sentinel; "
+              "the real tests will refuse to run (fail closed by design)")
+    finally:
+        # Belt and braces: if anything above raised, the sentinel (if still
+        # present and still THIS test's content) is removed so the main()
+        # gate can proceed; if it was planted by someone else, it stays.
+        try:
+            if (os.path.isfile(sentinel_path)
+                    and not os.path.islink(sentinel_path)
+                    and _snapshot_file(sentinel_path)[0] == sentinel_data):
+                os.remove(sentinel_path)
+        except OSError:
+            pass
 
 
 def submit_request_atomically(rid, request_obj):
     """Place request-<rid>.json into the MONITORED requests area as abdeploy.
 
-    The bytes are first copied to a dot-named temp file inside the artifacts
-    area - which the watcher does NOT watch - then renamed into the requests
-    area with a single atomic rename, so the processor can never observe a
-    partially written request file.
+    STEP 69B.2.3: the bytes now travel to the abdeploy identity through the
+    process's own stdin (the exclusive writer) instead of a root-owned scratch
+    file that abdeploy could never traverse. The request still lands in the
+    requests area via a single atomic rename (rename within the same
+    filesystem is atomic), so the processor can never observe a partially
+    written request file.
     """
     request_path = os.path.join(
         REQUESTS_DIR, contract.expected_request_filename(rid))
     tmp_path = os.path.join(ARTIFACTS_DIR,
                             ".watcher-functional-%s.tmp" % rid)
-    write_file_as_abdeploy(tmp_path,
-                           json.dumps(request_obj, ensure_ascii=True).encode("utf-8"))
+    write_file_as_abdeploy_exclusive(tmp_path,
+                                     json.dumps(request_obj,
+                                                 ensure_ascii=True).encode("utf-8"))
     res = run_as_abdeploy(["mv", tmp_path, request_path])
     if res.returncode != 0:
         raise RuntimeError(
@@ -386,12 +692,26 @@ def t1_genuine_candidate_earns_pass_automatically(timeout):
              fixture.sig_file_bytes),
         ]
         for path, data in staged:
-            write_file_as_abdeploy(path, data)
+            write_file_as_abdeploy_exclusive(path, data)
             created_paths.append(path)
         owned_ok = all(os.stat(path).st_uid == ABDEPLOY_UID
                        for path in created_paths)
         check("W01.staged-artifacts-owned-by-abdeploy", owned_ok,
               "a staged artifact is not owned by %s" % ABDEPLOY_USER)
+
+        # W01b (STEP 69B.2.3 defect 1): the DISTINCT processing identity
+        # (abresults) must be able to read every staged artifact byte-for-byte
+        # - the real processor readability proof, not a bit-pattern guess.
+        readback_bad = []
+        for path, data in staged:
+            res = run_as_abresults(["sha256sum", path])
+            if (res.returncode != 0
+                    or e2e._sha256_hex(data) not in
+                    res.stdout.decode("utf-8", "replace")):
+                readback_bad.append(os.path.basename(path))
+        check("W01b.processor-identity-reads-staged-artifacts",
+              not readback_bad,
+              "abresults could not read: %s" % ", ".join(readback_bad))
 
         before = service_start_monotonic()
         request_path = submit_request_atomically(rid, request_obj)
@@ -543,10 +863,13 @@ def main():
     global _SCRATCH_DIR
     try:
         resolve_abdeploy_identity()
+        resolve_abresults_identity()
     except KeyError as exc:
-        print("FAIL CLOSED: cannot resolve the abdeploy identity: %s" % exc)
+        print("FAIL CLOSED: cannot resolve the submitting/processing "
+              "identities: %s" % exc)
         return 1
     _SCRATCH_DIR = tempfile.mkdtemp(prefix="ab-watcher-functional-")
+    os.chmod(_SCRATCH_DIR, 0o700)  # private root-only scratch (defect 1)
     # DisposableKeyPair.sign() stages its scratch msg/sig files in the module
     # global KEYS_DIR; point it at this test's private scratch directory.
     e2e.KEYS_DIR = _SCRATCH_DIR
@@ -561,7 +884,18 @@ def main():
           % (timeout, REQUESTS_DIR, STORE_DIR))
     print("submission identity: %s (uid %d, gid %d, via setpriv --init-groups)"
           % (ABDEPLOY_USER, ABDEPLOY_UID, ABDEPLOY_GID))
-    for test_fn in (t1_genuine_candidate_earns_pass_automatically,
+    # STEP 69B.2.3 defect 2: fail closed BEFORE any staging when the staging
+    # area holds conflicting artifacts, in-flight requests or unexpected
+    # entry types - pre-existing staged files are never overwritten.
+    try:
+        refuse_if_staging_state_incompatible()
+    except _StagingRefused as exc:
+        print("FAIL CLOSED: staging-state refusal gate: %s" % exc)
+        print("no success established.")
+        return 1
+
+    for test_fn in (t0_sentinel_survival_and_refusal_gate,
+                    t1_genuine_candidate_earns_pass_automatically,
                     t2_request_only_never_passes_automatically,
                     t3_final_host_state):
         try:
