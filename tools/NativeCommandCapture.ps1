@@ -74,10 +74,22 @@ function Invoke-NativeCapture {
 
         # Hard wall-clock limit for the whole process. On expiry the process is
         # killed and TimedOut is reported; the caller decides the semantics.
-        [int]$TimeoutSec = 300
+        [int]$TimeoutSec = 300,
+
+        # STEP 69B.2.8 FINDING 3: optional file whose EXACT bytes are streamed
+        # into the child process's standard input (used to stream the read-only
+        # status bootstrap through SSH stdin - no SCP/SFTP staging). The file
+        # is validated to exist BEFORE the process starts (fail closed: never
+        # spawn with a missing input). A broken pipe while writing (child
+        # exited early or refused stdin) is tolerated: the child's real exit
+        # code and the captured stdout/stderr remain the authoritative outcome.
+        [string]$StdInFilePath = ''
     )
 
     if ($TimeoutSec -lt 1) { throw "Invoke-NativeCapture: TimeoutSec must be >= 1" }
+    if ($StdInFilePath -ne '' -and -not (Test-Path -LiteralPath $StdInFilePath -PathType Leaf)) {
+        throw "Invoke-NativeCapture: StdInFilePath does not exist or is not a regular file: $StdInFilePath"
+    }
 
     # Build the Windows command line with CRT-safe quoting of every argument.
     $argLine = ($Arguments | ForEach-Object { ConvertTo-NativeArgument -Value $_ }) -join ' '
@@ -123,24 +135,62 @@ function Invoke-NativeCapture {
     $regOut = Register-ObjectEvent -InputObject $proc -EventName OutputDataReceived -Action $outHandler -MessageData $outSb
     $regErr = Register-ObjectEvent -InputObject $proc -EventName ErrorDataReceived -Action $errHandler -MessageData $errSb
 
+    # STEP 69B.2.8 FINDING 3 (stdin BOM defect, root-caused by probes 9/10):
+    # Windows PowerShell 5.1 creates the Process.StandardInput StreamWriter with
+    # the console's [Console]::InputEncoding as resolved AT PROCESS-START TIME.
+    # When that encoding emits a byte-order mark (the default UTF-8 code page
+    # does: EF BB BF), those three BOM bytes are injected into EVERY child's
+    # stdin pipe - even when the caller streams nothing and merely closes stdin.
+    # That is fatal for the read-only status diagnostic, whose bootstrap is
+    # streamed over SSH stdin to a remote /bin/sh -s: the BOM would prepend a
+    # garbage line to the remote shell's input. Fix: resolve the child's stdin
+    # writer with a BOM-less UTF-8 encoding by setting [Console]::InputEncoding
+    # BEFORE the process starts (the writer's encoding is fixed at Start(), not
+    # at first property access - probe 9/10 established InputEncoding is the
+    # controlling property; OutputEncoding does not govern the stdin writer),
+    # and restore the previous encoding immediately afterwards.
+    $prevInputEncoding = [Console]::InputEncoding
     try {
-        [void]$proc.Start()
-        # Start the asynchronous stream pumps. These are what actually cause
-        # the two handlers above to be invoked.
-        $proc.BeginOutputReadLine()
-        $proc.BeginErrorReadLine()
-    } catch {
-        # Process failed to start (exe missing, blocked, ...). Surface as a
-        # typed failure WITHOUT touching $ErrorActionPreference semantics.
-        try { $proc.Dispose() } catch { }
-        Unregister-Event -SourceIdentifier $regOut.Name -ErrorAction SilentlyContinue
-        Unregister-Event -SourceIdentifier $regErr.Name -ErrorAction SilentlyContinue
-        throw
-    }
+        [Console]::InputEncoding = (New-Object System.Text.UTF8Encoding($false))
 
-    # Close stdin immediately: native commands run in BatchMode/non-interactive
-    # contexts must never block waiting for input.
-    try { $proc.StandardInput.Close() } catch { }
+        try {
+            [void]$proc.Start()
+            # Start the asynchronous stream pumps. These are what actually cause
+            # the two handlers above to be invoked.
+            $proc.BeginOutputReadLine()
+            $proc.BeginErrorReadLine()
+        } catch {
+            # Process failed to start (exe missing, blocked, ...). Surface as a
+            # typed failure WITHOUT touching $ErrorActionPreference semantics.
+            try { $proc.Dispose() } catch { }
+            Unregister-Event -SourceIdentifier $regOut.Name -ErrorAction SilentlyContinue
+            Unregister-Event -SourceIdentifier $regErr.Name -ErrorAction SilentlyContinue
+            throw
+        }
+
+        if ($StdInFilePath -ne '') {
+            # Stream the file's exact bytes into the child's stdin, then close it.
+            # The whole file is read into memory first (the status bootstrap is a
+            # bounded script); a write failure (broken pipe: child exited early or
+            # refused stdin) is tolerated - the exit code and captured streams
+            # below remain the authoritative outcome.
+            try {
+                $stdinBytes = [IO.File]::ReadAllBytes($StdInFilePath)
+                $stdinStream = $proc.StandardInput.BaseStream
+                $stdinStream.Write($stdinBytes, 0, $stdinBytes.Length)
+                $stdinStream.Flush()
+            } catch {
+                # Broken pipe - deliberately non-fatal (see parameter docs).
+            }
+            try { $proc.StandardInput.Close() } catch { }
+        } else {
+            # Close stdin immediately: native commands run in BatchMode/non-interactive
+            # contexts must never block waiting for input.
+            try { $proc.StandardInput.Close() } catch { }
+        }
+    } finally {
+        try { [Console]::InputEncoding = $prevInputEncoding } catch { }
+    }
 
     $timedOut = $false
     $exitCode = -1

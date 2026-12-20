@@ -1,6 +1,82 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
-## STEP 69B.2.7 complete — Native Debian installation failure corrections — 2026-12-20 (CURRENT)
+## STEP 69B.2.8 complete — Active staging protection and recovery diagnostic correctness — 2026-12-20 (CURRENT)
+
+Application version remains 1.2.1 (no increment); development branch only. NO application
+functionality change (application source untouched); NO production connection; NO SSH/SCP/SFTP
+execution; the interrupted ABServers-Release-Test container is left COMPLETELY UNCHANGED; NO
+installation or service activation; NO production signing material; NO candidate generation; NO
+releases or tags; NO main-branch change; NO website change; the integration gate stays DISABLED;
+Step 69B.3 NOT started. All behavioral testing was confined to disposable temporary directories
+on Windows; MSYS2/Windows behaviour is NOT treated as authoritative evidence of native Debian
+behaviour. All five findings from the independent review of STEP 69B.2.7 were independently
+CONFIRMED against the actual code at ea9c08c before correction; the active-staging deletion defect
+was first REPRODUCED against the unfixed implementation (tools/_69b28_repro_before.out: S31
+6 genuine failures at ea9c08c using the actual embedded bootstrap and staging layout), then proven
+fixed (S31 fully passing). A sixth defect (Windows stdin BOM) was discovered, root-caused with
+controlled probes and fixed in the same step.
+
+Corrections implemented this step (all in the test-only installer, the native-capture library, the
+harness — see CHANGELOG.md and PROGRESS.md for detail):
+(1) CRITICAL active-staging protection: remote atomic-mkdir lock with live-holder kill -0 check,
+stale takeover only on proof, malformed/missing holder refuses fail-closed; the executing run's
+own staging directory excluded by canonical path + filesystem identity; candidates revalidated
+immediately before removal; cleanup cannot race a still-running remote bootstrap after a local SSH
+timeout. (2) Strict seven-rule residual attribution with the durable .ab-stage-marker binding —
+symlinks, substitutions, unexpected extra contents, cross-mount candidates and unattributable
+directories are PRESERVED with an explicit report, never deleted; attribution was never weakened
+to remove the existing interrupted staging directory. (3) -Mode status is now GENUINELY
+READ-ONLY: the bootstrap is streamed to remote /bin/sh -s over SSH stdin — no SCP/SFTP staging, no
+remote mutations, no temporary remote artifacts, no self-artifacts counted as recovery evidence;
+host identification, SSH auth verification, independent stdout/stderr capture and exit codes
+preserved. (4) Two-axis status verdict (Axis A CLEAN/EVIDENCE × Axis B NOT-INSTALLED /
+INTERRUPTED-BEFORE-ATTRIBUTION / PARTIALLY-INSTALLED / INSTALLED-VERIFIED / UNKNOWN) with full
+structural manifest validation — an interrupted installation can no longer report CONSISTENT.
+(5) do_apply manifest preservation: classify_installation FRESH/RECOVERY/REINSTALL, unresolved
+recovery state refused, existing manifest preserved to manifest-preapply.json (0600) before any
+overwrite. (6) tools/NativeCommandCapture.ps1: Windows PowerShell 5.1 fixes the Process.StandardInput
+writer encoding from [Console]::InputEncoding AT Process.Start() TIME, injecting a UTF-8 BOM
+(EF BB BF) into every child's stdin; saving/setting a BOM-less encoding BEFORE Start (restored in
+finally) makes -StdInFilePath delivery byte-exact.
+
+Recorded results (all runs on the development workstation, 2026-12-20):
+- Behavioral rollback harness tools/test_installer_rollback_behavior.py — scenarios S1–S35 (new
+  this step: S31 active staging survives reconciliation and its files remain accessible, active +
+  residual staging coexist, two concurrent installation attempts, unrelated directory with a
+  matching naming convention preserved, staging dir with unexpected extra contents preserved,
+  symlink/filesystem substitution refused; S32 lock fail-closed behaviour including malformed and
+  live-holder refusal (live-holder SIMULATED on Windows); S33 status two-axis verdicts — empty
+  manifest + residual staging reports INTERRUPTED-BEFORE-ATTRIBUTION, never INSTALLED-VERIFIED,
+  repeated status inspections stable, status writes no state files; S34 malformed and
+  structurally invalid manifests UNKNOWN, existing attribution preserved across reinstall,
+  repeated recovery attempts idempotent; S35 read-only status makes no remote staging/cleanup and
+  counts no self-artifacts). Defect reproduction against unfixed ea9c08c recorded first
+  (tools/_69b28_repro_before.out). TOTAL 386/386 checks passed — GENUINE 327/327, SIMULATED
+  59/59; EXIT=0 (up from 332/332 at 69B.2.7). ALL existing assertions retained; none weakened.
+- Native-process capture battery tools/Test-NativeProcessHandling.ps1 — 20/20 checks, EXIT=0 (up
+  from 16/16): new N7 proves child stdin is closed and empty on close-only, new N8 proves the
+  -StdInFilePath payload arrives byte-exact (exact length + SHA-256) with the BOM eliminated.
+- Release-automation self-test tools/Test-ReleaseAutomation.ps1 — 184/184, EXIT=0 (re-run after
+  the NativeCommandCapture fix; baseline unchanged).
+- Application suite (tests/ABDiskAnalyzer.Tests) — 61 passed / 1 failed (T08 AccessDenied
+  environmental: elevated session bypasses the deny ACE; unchanged, not weakened).
+- `dotnet build ABDiskAnalyzer.slnx -c Release` — 0 warnings, 0 errors.
+- Installer offline plan mode: EXIT=0 (re-verified after the BOM fix). NOT APPLIED; no connection
+  was made.
+- Server-side Python suites unaffected by the PowerShell-only changes (last full runs in this
+  step: contract 74/0, deployment-rehearsal 142/0, disk-results-process 72/0, zip-verify 47/0,
+  watcher-dispatch 16/0, watcher-cleanup 19/0, E2E-69B.2.1 155/0/1-skipped).
+- POSIX permission battery and watcher functional test NOT RUN on Windows (exit 2 by design —
+  owner-run on the isolated Linux test host).
+
+Outstanding native-Linux validation items (never faked here): real POSIX ownership/mode
+enforcement (simulated on Windows via fakestat seeding), real Debian behaviour of the recovery and
+lock paths against the ACTUAL interrupted container (future human-executed action — recommended
+order in PROGRESS.md "Next action"), real systemd semantics and the watcher functional suite
+(Linux-only), E06 POSIX check, T08 non-elevated-session condition, and the native Debian
+installation of the protected-results processor (INSTALLATION-PLAN.md §12/§15).
+
+## STEP 69B.2.7 complete — Native Debian installation failure corrections — 2026-12-20
 
 Application version remains 1.2.1 (no increment); development branch only. NO application
 functionality change (application source untouched); NO production connection; NO SSH/SCP/SFTP

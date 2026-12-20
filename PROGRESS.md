@@ -1125,6 +1125,77 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
   manual single-file build crashes at startup)
 
 ## Next action
+**Active staging protection and recovery diagnostic correctness — STEP 69B.2.8 (2026-12-20) is
+COMPLETE (repository corrections, local testing and documentation only):** an independent review
+of 69B.2.7 found five defects, ALL five independently CONFIRMED against the actual code at
+ea9c08c, plus a sixth defect (Windows stdin BOM) newly discovered and root-caused during this
+step. (1) CRITICAL — reconcile_residual_staging deleted the CURRENTLY EXECUTING staging
+directory by name-shape alone: an apply whose own staging dir satisfied the five-entry shape was
+removed under it while still in use; two concurrent applies raced each other's residuals; a timed-
+out local SSH could leave a remote bootstrap still writing into a dir the next run cleaned.
+CORRECTED: atomic mkdir-based remote lock (LOCK_DIR/.ab-di-stage-lock.d, live-holder kill -0
+check, stale takeover only after proof, malformed/missing holder refuses fail-closed), every
+candidate revalidated immediately before removal, the executing run's own staging dir excluded
+by canonical path + device/identity, cleanup cannot race a still-running bootstrap. (2) Residual
+attribution accepted ANY five-entry directory regardless of ownership/mode/content — CORRECTED:
+strict seven-rule attribution (digits-only name suffix bound to the .ab-stage-marker first line
+"ab-di-stage v1 <stamp>", real directory, uid 0, mode whitelist {700,750,755,770}, same st_dev
+as the staging root, exact top-level shape, marker binding); symlinks, substitutions, unexpected
+extra contents and cross-mount candidates are PRESERVED with an explicit report, never deleted;
+legacy marker-less dirs get explicit safe handling and attribution was never weakened to remove
+the existing interrupted staging directory. (3) -Mode status used to SCP/SFTP a remote staging
+copy and mutate the remote filesystem — CORRECTED: status is now GENUINELY READ-ONLY; the
+bootstrap is streamed to remote /bin/sh -s over SSH stdin, no remote writes, no remote cleanup,
+no temporary remote artifacts; positive host identification, SSH auth/host verification,
+independent stdout/stderr capture and exit codes all preserved; diagnostics no longer count their
+own execution artifacts as recovery evidence. (4) status reported CONSISTENT for an interrupted
+installation with an empty manifest — CORRECTED: two-axis verdict — Axis A CLEAN/EVIDENCE vs
+Axis B NOT-INSTALLED / INTERRUPTED-BEFORE-ATTRIBUTION / PARTIALLY-INSTALLED / INSTALLED-VERIFIED
+/ UNKNOWN — with full structural manifest validation (required fields, types, host identity,
+filesystem protections); a successful diagnostic never implies a successful installation. (5)
+do_apply's initial write_manifest could destroy an existing installation manifest before its
+recovery attribution was validated — CORRECTED: classify_installation (FRESH/RECOVERY/
+REINSTALL), refuse_unresolved_recovery_state, preserve_existing_manifest (manifest-preapply.json
+0600) before any overwrite; prior rollback information preserved; reinstallation into an
+unresolved recovery state refused. (6) NEW — Windows PowerShell 5.1 creates Process.StandardInput
+with the console's [Console]::InputEncoding AS RESOLVED AT Process.Start() TIME, injecting a UTF-8
+BOM (EF BB BF) into EVERY child's stdin; on the new status path that would have corrupted the
+first line of the remote bootstrap (fatal for any future hardening, garbage on remote stderr now).
+Root-caused by controlled probes (tools/_69b28_stdin_probe9/10): the writer encoding is fixed at
+Start() time, so setting it afterwards had no effect. CORRECTED in tools/NativeCommandCapture.ps1
+(save/set BOM-less UTF-8 [Console]::InputEncoding BEFORE Start, restore in finally) — -StdInFilePath
+delivery is now byte-exact; Test-NativeProcessHandling.ps1 battery extended with N7/N8 proving it
+(20/20, up from 16/16; N8's child reader also replaced: [Console]::In.BaseStream is null on PS
+5.1 — the broken check would have masked regressions; now uses [Console]::OpenStandardInput() and
+verifies exact length + SHA-256 of the received bytes). Defect reproduction against the UNFIXED
+ea9c08c was performed first with the actual embedded bootstrap (tools/_69b28_repro_before.out:
+S31 6/13 genuine failures before, fully passing after). Results: behavioral harness S1–S35
+386/386 checks (327 GENUINE + 59 SIMULATED) EXIT=0, up from 332/332; new scenarios S31–S35 cover
+active-staging survival, active+residual coexistence, concurrent installs, naming-convention
+dopplegangers, unexpected extra contents, symlink substitution, legacy marker-less dirs, SSH
+timeout + still-running remote bootstrap, read-only status (no remote staging/cleanup), status
+self-artifact exclusion, empty-manifest-plus-residual, malformed/structurally invalid manifests,
+attribution preservation and repeated recovery/status. Native battery 20/20 EXIT=0;
+release-automation 184/184; app suite 61/1 (T08 environmental — elevated session cannot produce
+access-denied; test NOT weakened); dotnet build 0 warnings/0 errors; installer plan mode EXIT=0;
+server-side Python suites unaffected by the PowerShell-only changes (last full runs in this step:
+contract 74/0, deployment-rehearsal 142/0, disk-results-process 72/0, zip-verify 47/0,
+watcher-dispatch 16/0, watcher-cleanup 19/0, E2E-69B.2.1 155/0/1-skipped); POSIX-permissions
+battery EXIT=2 NOT RUN by design on Windows. Pending version remains 1.2.1; production remains
+1.2.0; nothing prepared, signed, staged, validated, deployed, tagged, merged or published; the
+integration gate stays DISABLED; no SSH/SCP/SFTP connection occurred and ABServers-Release-Test is
+completely unchanged. Recommended recovery order for the existing interrupted container (human-
+executed, unchanged from 69B.2.7 but now trustworthy): (1) read-only diagnostic
+`powershell -NoProfile -ExecutionPolicy Bypass -File tools\Install-IsolatedTestHost.ps1 -Mode
+status` — an Axis-B verdict other than INSTALLED-VERIFIED means inspect the reported evidence
+before any mutation; (2) let the installer's own reconcile (now marker-verified) recover
+attributable residuals during a subsequent apply/rollback — never manually delete the residual
+staging directory before the installer has judged it; (3) only then consider restoring the clean
+container snapshot. Remaining native validation requirements unchanged: real POSIX ownership/mode
+checks, real Debian recovery path against the actual interrupted container, systemd semantics +
+watcher functional suite, E06, T08 in a non-elevated session, native installation of the
+protected-results processor. Next human action when ready: owner review of this step. STOP after
+Step 69B.2.8 and await owner review; do not start Step 69B.3 (it is NOT started here).
 **Native Debian installation failure corrections — STEP 69B.2.7 (2026-12-20) is COMPLETE
 (repository corrections, local testing and documentation only):** the installer's Windows-side
 native execution now runs through tools/NativeCommandCapture.ps1 (independent stdout/stderr

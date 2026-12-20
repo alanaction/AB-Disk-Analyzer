@@ -611,12 +611,39 @@ def _real_stat(args):
     return subprocess.call([real] + list(args))
 
 
+def _real_stat_capture(fmt, path):
+    """Return the real stat output string for path, or None when the real
+    stat is unavailable / fails. Used by cmd_stat to source device/inode
+    tokens that the 5-token override store cannot express (STEP 69B.2.8)."""
+    real = os.environ.get("HB_REAL_STAT") or ""
+    if not real or not os.path.exists(real):
+        return None
+    try:
+        r = subprocess.run([real, "-c", fmt, path],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    return r.stdout.strip()
+
+
 def cmd_stat(args):
     """stat substitute: override store first, real-stat fall-through for the
     rest. Override file holds ONE line: "uid gid mode owner group". The -c
     format tokens %U %G %u %g %a are rendered from the override when present.
     Paths without an override are delegated to the real stat (HB_REAL_STAT),
-    preserving existing harness behaviour for unseeded paths exactly."""
+    preserving existing harness behaviour for unseeded paths exactly.
+
+    STEP 69B.2.8: device (%d) and inode (%i) tokens cannot be expressed by
+    the 5-token override store. When a requested format contains %d or %i and
+    the path IS seeded, those two tokens are delegated to the real stat for
+    the same path (MSYS exposes genuine dev/inode there), while the ownership/
+    mode tokens still come from the override. This keeps mount-boundary (st_dev)
+    and identity (dev:inode) revalidation checks behaving as they would natively.
+    When the real stat cannot answer (missing path / unavailable), %d and %i
+    fall back to a stable deterministic "0" so identity comparisons remain
+    self-consistent within a run."""
     args = list(args)
     fmt = None
     paths = []
@@ -635,6 +662,7 @@ def cmd_stat(args):
     if fmt is None:
         # No format requested: delegate everything to the real stat.
         return _real_stat(args)
+    needs_dev_inode = ("%d" in fmt) or ("%i" in fmt)
     rc = 0
     for p in paths:
         ov = _stat_override_store(p)
@@ -647,9 +675,17 @@ def cmd_stat(args):
                 rc = 1
                 continue
             uid, gid, mode, owner, grp = toks
+            dev, inode = "0", "0"
+            if needs_dev_inode:
+                got = _real_stat_capture("%d %i", p)
+                if got:
+                    parts = got.split()
+                    if len(parts) == 2:
+                        dev, inode = parts[0], parts[1]
             line = (fmt.replace("%U", owner).replace("%G", grp)
                         .replace("%u", uid).replace("%g", gid)
-                        .replace("%a", mode))
+                        .replace("%a", mode)
+                        .replace("%d", dev).replace("%i", inode))
             print(line)
         else:
             r = _real_stat(["-c", fmt, p])

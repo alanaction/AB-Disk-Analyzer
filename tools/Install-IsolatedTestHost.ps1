@@ -276,9 +276,30 @@ ABRELEASE_GID=1003
 # STEP 69B.2.7: root of the Windows wrapper's transfer staging area. The
 # wrapper stages each run under /var/tmp/ab-di-stage-<timestamp>; an
 # interrupted run can leave one behind. Residual dirs are reconciled by
-# ATTRIBUTION only (name pattern + root ownership + exact stage shape);
-# anything unattributable is preserved and logged, never deleted.
+# ATTRIBUTION only; anything unattributable is preserved and logged, never
+# deleted. STEP 69B.2.8 tightens attribution (durable per-run identity marker,
+# mode whitelist, same-filesystem check, exact shape) and adds ACTIVE-STAGING
+# protection: the directory THIS bootstrap executes from ($STAGE) is never
+# deleted, never classified as residual, and mutating entry points are
+# serialised by a single directory lock.
 STAGE_TMP_ROOT="/var/tmp"
+# STEP 69B.2.8: installation concurrency lock. The dot-prefixed name is
+# deliberate: it NEVER matches the ab-di-stage-* residual reconciliation glob,
+# so the lock can never be mistaken for (or swept away as) a staging dir.
+LOCK_DIR="$STAGE_TMP_ROOT/.ab-di-stage-lock.d"
+LOCK_HELD=0
+# STEP 69B.2.8: identity of the ACTIVE staging directory (the directory this
+# bootstrap executes from). Established fail-closed by
+# establish_active_stage_identity before any reconciliation runs.
+ACTIVE_STAGE_PATH=""
+ACTIVE_STAGE_ID=""
+# STEP 69B.2.8: durable per-run identity marker the Windows wrapper writes
+# into every staging directory it creates (.ab-stage-marker). Attribution
+# requires its content to bind the marker to the directory-name suffix.
+STAGE_MARKER_NAME=".ab-stage-marker"
+# STEP 69B.2.8: installer-state files that prove an installation completed.
+APPLY_COMPLETE_MARKER="$STATE_DIR/apply-complete"
+MANIFEST_PREAPPLY="$STATE_DIR/manifest-preapply.json"
 
 log() { echo "[bootstrap] $*"; }
 die() { echo "[bootstrap][FAIL] $*" >&2; echo "[bootstrap] FAIL CLOSED: no success established." >&2; exit 1; }
@@ -529,15 +550,57 @@ ensure_state_dir() {
     fi
 }
 
+establish_active_stage_identity() {
+    # STEP 69B.2.8 FINDING 1 (CRITICAL): the directory this bootstrap executes
+    # FROM ($STAGE) is an ACTIVE staging directory - another run's reconciliation
+    # must never delete it, and this run must never classify it as residual.
+    # Identity = canonical path + device:inode. This FAILS CLOSED: if the active
+    # staging identity cannot be established (STAGE missing, not a real
+    # directory, or stat unavailable), the run aborts rather than proceeding
+    # with an unknown active identity.
+    if [ -z "${STAGE:-}" ] || [ ! -d "$STAGE" ] || [ -L "$STAGE" ]; then
+        die "active staging identity cannot be established: \$STAGE ($STAGE) is not a real directory - refusing to reconcile residual staging with an unknown active staging identity"
+    fi
+    ACTIVE_STAGE_PATH="$(cd "$STAGE" && pwd -P)" || die "active staging identity cannot be established: cannot canonicalise $STAGE"
+    ACTIVE_STAGE_ID="$(stat -c '%d:%i' "$ACTIVE_STAGE_PATH" 2>/dev/null || true)"
+    if [ -z "$ACTIVE_STAGE_ID" ]; then
+        die "active staging identity cannot be established: stat failed for $ACTIVE_STAGE_PATH"
+    fi
+    log "active staging identity established: $ACTIVE_STAGE_PATH ($ACTIVE_STAGE_ID)"
+}
+
+same_fs_as_stage_root() {
+    # STEP 69B.2.8 FINDING 2: a candidate residual dir is attributable only when
+    # it lives on the SAME filesystem (st_dev) as $STAGE_TMP_ROOT. A directory
+    # on a different mount that merely matches the naming convention is never
+    # recursively deleted by this installer (mount-boundary safety). Fail closed:
+    # if either device number cannot be established, the candidate is NOT
+    # attributable.
+    dev_root="$(stat -c '%d' "$STAGE_TMP_ROOT" 2>/dev/null)" || return 1
+    dev_cand="$(stat -c '%d' "$1" 2>/dev/null)" || return 1
+    [ -n "$dev_root" ] && [ -n "$dev_cand" ] || return 1
+    [ "$dev_root" = "$dev_cand" ]
+}
+
 stage_dir_attributable() {
-    # STEP 69B.2.7: returns 0 ONLY when EVERY attribution rule positively
-    # confirms the directory belongs to this installer's transfer staging:
+    # STEP 69B.2.8 FINDING 2: returns 0 ONLY when EVERY attribution rule
+    # positively confirms the directory belongs to this installer's transfer
+    # staging:
     #   1. the name matches the wrapper's exact ab-di-stage-<digits> pattern;
     #   2. it is a real directory (never a symlink);
     #   3. it is owned by root (NUMERIC uid 0 - no name resolution);
-    #   4. it carries the exact stage shape the wrapper builds (bootstrap.sh +
-    #      modules/ + tests/ + systemd/ subdirectories).
-    # Any rule unconfirmed = NOT attributable (fail-safe: preserved forever).
+    #   4. its mode is one of the shapes the wrapper can produce
+    #      {0700, 0750, 0755, 0770} (leading zeros normalised);
+    #   5. it is on the SAME filesystem as $STAGE_TMP_ROOT (mount boundary);
+    #   6. its top level has the EXACT shape {.ab-stage-marker, bootstrap.sh,
+    #      modules, systemd, tests} - any additional, missing or unexpected
+    #      entry (including symlinks anywhere in it) disqualifies it;
+    #   7. the durable per-run identity marker exists as a regular non-symlink
+    #      file whose first line binds the marker to the directory-name suffix
+    #      ("ab-di-stage v1 <suffix>"). Legacy staging directories WITHOUT a
+    #      marker are therefore NOT attributable: they are preserved and
+    #      reported, never deleted. Attribution is never weakened to remove an
+    #      existing interrupted staging directory.
     d="$1"
     base="$(basename "$d")"
     suffix="${base#ab-di-stage-}"
@@ -547,40 +610,171 @@ stage_dir_attributable() {
     { [ -d "$d" ] && [ ! -L "$d" ]; } || return 1
     owner_uid="$(stat -c '%u' "$d" 2>/dev/null || echo '?')"
     [ "$owner_uid" = "0" ] || return 1
-    { [ -f "$d/bootstrap.sh" ] && [ -d "$d/modules" ] && [ -d "$d/tests" ] && [ -d "$d/systemd" ]; } || return 1
+    dir_mode="$(stat -c '%a' "$d" 2>/dev/null || echo '?')"
+    dir_mode="${dir_mode#0}"
+    [ -n "$dir_mode" ] || dir_mode="0"
+    case "$dir_mode" in
+        700|750|755|770) ;;
+        *) return 1 ;;
+    esac
+    same_fs_as_stage_root "$d" || return 1
+    # Exact top-level shape: exactly five entries, each of the required type.
+    entry_count="$(ls -A "$d" 2>/dev/null | wc -l | tr -d '[:space:]')"
+    [ "$entry_count" = "5" ] || return 1
+    marker="$d/$STAGE_MARKER_NAME"
+    { [ -f "$marker" ] && [ ! -L "$marker" ]; } || return 1
+    marker_line="$(head -n 1 "$marker" 2>/dev/null)" || return 1
+    [ "$marker_line" = "ab-di-stage v1 $suffix" ] || return 1
+    { [ -f "$d/bootstrap.sh" ] && [ ! -L "$d/bootstrap.sh" ]; } || return 1
+    for sub in modules tests systemd; do
+        { [ -d "$d/$sub" ] && [ ! -L "$d/$sub" ]; } || return 1
+    done
+    return 0
+}
+
+acquire_install_lock() {
+    # STEP 69B.2.8 FINDING 1: installation concurrency protection. Mutating
+    # entry points (apply / rollback / cleanup) are serialised by ONE directory
+    # lock ($LOCK_DIR). The holder record carries the holder's PID, its staging
+    # directory and a UTC timestamp. Rules (fail closed):
+    #   * lock acquired atomically via mkdir;
+    #   * a LIVE holder (kill -0 succeeds) => refuse: never race another active
+    #     installation, and never reconcile/delete its staging directory;
+    #   * a DEAD holder => stale lock, taken over (logged);
+    #   * an existing lock with a missing/malformed holder record => refuse
+    #     (active installation identity cannot be established).
+    # The lock is released EXPLICITLY at the end of a successful top-level
+    # operation (never via the EXIT trap: do_rollback installs its own trap).
+    # An interrupted run leaves the lock behind; the next run detects the dead
+    # holder and takes it over - this is also what closes the cross-run timeout
+    # race (an orphaned remote bootstrap from a timed-out SSH session still
+    # holds the lock, so the next run refuses instead of deleting its stage).
+    [ "$LOCK_HELD" = "1" ] && return 0
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+        :
+    elif [ -d "$LOCK_DIR" ]; then
+        holder_pid="$(sed -n 's/^pid=//p' "$LOCK_DIR/holder" 2>/dev/null | head -n 1)"
+        case "$holder_pid" in
+            ''|*[!0-9]*)
+                die "installation lock exists but its holder record is missing/malformed: $LOCK_DIR/holder - refusing (active installation identity cannot be established)" ;;
+        esac
+        if kill -0 "$holder_pid" 2>/dev/null; then
+            holder_stage="$(sed -n 's/^stage=//p' "$LOCK_DIR/holder" 2>/dev/null | head -n 1)"
+            die "another installation is ACTIVE (lock holder pid=$holder_pid, stage=${holder_stage:-unknown}) - refusing to race or reconcile it"
+        fi
+        log "stale installation lock detected (holder pid=$holder_pid is no longer alive); taking over"
+        rm -rf "$LOCK_DIR" 2>/dev/null || true
+        mkdir "$LOCK_DIR" 2>/dev/null \
+            || die "cannot take over stale installation lock: $LOCK_DIR"
+    else
+        die "cannot acquire installation lock: mkdir $LOCK_DIR failed"
+    fi
+    printf 'pid=%s\nstage=%s\nutc=%s\n' "$$" "${STAGE:-unknown}" \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" \
+        > "$LOCK_DIR/holder" \
+        || { rm -rf "$LOCK_DIR" 2>/dev/null || true; die "cannot write installation lock holder record"; }
+    LOCK_HELD=1
+    log "installation lock acquired: $LOCK_DIR (pid=$$, stage=${STAGE:-unknown})"
+}
+
+release_install_lock() {
+    # Explicit release at the end of a successful top-level operation. A lock
+    # left behind by an interrupted run is stale and is taken over by the next
+    # run via the kill -0 check in acquire_install_lock.
+    [ "$LOCK_HELD" = "1" ] || return 0
+    if rm -rf "$LOCK_DIR" 2>/dev/null; then
+        LOCK_HELD=0
+        log "installation lock released: $LOCK_DIR"
+    else
+        log "WARNING: could not release installation lock $LOCK_DIR (it is stale-protected: the next run takes it over via the kill -0 holder check)"
+    fi
+}
+
+live_lock_holder_stage() {
+    # Echo the staging directory of a LIVE lock holder, empty when no live
+    # holder exists. Used by reconciliation to never touch another active
+    # installation's staging directory even if it matches every attribution rule.
+    [ -d "$LOCK_DIR" ] || return 0
+    holder_pid="$(sed -n 's/^pid=//p' "$LOCK_DIR/holder" 2>/dev/null | head -n 1)"
+    case "$holder_pid" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    kill -0 "$holder_pid" 2>/dev/null || return 0
+    sed -n 's/^stage=//p' "$LOCK_DIR/holder" 2>/dev/null | head -n 1
     return 0
 }
 
 reconcile_residual_staging() {
-    # STEP 69B.2.7 SECTION 4: reconcile residual transfer-staging directories
-    # left behind by INTERRUPTED previous runs (the Windows wrapper stages each
-    # run under $STAGE_TMP_ROOT/ab-di-stage-<timestamp> and removes it only
-    # best-effort after the bootstrap exits; an interruption defeats that).
-    # A residual dir is removed ONLY when stage_dir_attributable positively
-    # confirms ALL attribution rules; anything unattributable is PRESERVED and
-    # logged as a warning - never deleted, never renamed, never "cleaned up"
-    # on suspicion. Unrelated contents of $STAGE_TMP_ROOT are never touched.
+    # STEP 69B.2.8 FINDINGS 1+2: reconcile residual transfer-staging
+    # directories left behind by INTERRUPTED previous runs. Rules:
+    #   * the ACTIVE staging directory (the one THIS bootstrap executes from)
+    #     is skipped by IDENTITY (canonical path + dev:inode) - never deleted,
+    #     never classified as residual; the active identity is established
+    #     fail-closed first;
+    #   * a LIVE lock holder's staging directory is never touched;
+    #   * a residual dir is removed ONLY when stage_dir_attributable positively
+    #     confirms ALL attribution rules, and its identity is REVALIDATED
+    #     immediately before removal (attribution re-checked + dev:inode
+    #     stability);
+    #   * legacy marker-less / ambiguous directories are PRESERVED and reported,
+    #     never deleted - attribution is never weakened to remove them;
+    #   * unrelated contents of $STAGE_TMP_ROOT are never touched.
+    establish_active_stage_identity
     [ -d "$STAGE_TMP_ROOT" ] || return 0
-    found=0; removed=0; preserved=0
+    live_stage="$(live_lock_holder_stage)"
+    if [ -n "$live_stage" ]; then
+        live_stage_canon="$(cd "$live_stage" 2>/dev/null && pwd -P)" || live_stage_canon=""
+        if [ -n "$live_stage_canon" ]; then
+            log "live installation lock holder detected; its staging directory will never be reconciled: $live_stage_canon"
+        else
+            live_stage=""
+        fi
+    fi
+    found=0; removed=0; preserved=0; skipped_active=0
     for d in "$STAGE_TMP_ROOT"/ab-di-stage-*; do
         [ -e "$d" ] || continue
         found=$((found+1))
+        # RULE 1: never touch the ACTIVE staging directory of THIS run.
+        d_canon="$(cd "$d" 2>/dev/null && pwd -P)" || d_canon=""
+        if [ -n "$d_canon" ] && [ "$d_canon" = "$ACTIVE_STAGE_PATH" ]; then
+            log "SKIPPING active staging directory of THIS run (identity $ACTIVE_STAGE_ID): $d"
+            skipped_active=$((skipped_active+1))
+            continue
+        fi
+        # RULE 2: never touch another live installation's staging directory.
+        if [ -n "$live_stage" ] && [ -n "$d_canon" ] && [ "$d_canon" = "$live_stage" ]; then
+            log "SKIPPING staging directory of a LIVE lock holder: $d"
+            preserved=$((preserved+1))
+            continue
+        fi
         if stage_dir_attributable "$d"; then
-            if rm -rf "$d"; then
-                log "residual transfer-staging directory reconciled (attributable to a previous run): $d"
-                removed=$((removed+1))
+            # RULE 3: revalidate identity IMMEDIATELY before removal -
+            # attribution re-checked and dev:inode stability confirmed.
+            id_before="$(stat -c '%d:%i' "$d" 2>/dev/null)" || id_before=""
+            if [ -z "$id_before" ]; then
+                log "WARNING: attributable residual staging directory vanished during revalidation; PRESERVED decision: $d"
+                preserved=$((preserved+1))
+                continue
+            fi
+            if stage_dir_attributable "$d" \
+                && [ "$(stat -c '%d:%i' "$d" 2>/dev/null)" = "$id_before" ]; then
+                if rm -rf "$d"; then
+                    log "residual transfer-staging directory reconciled (attributable to a previous run, identity revalidated): $d"
+                    removed=$((removed+1))
+                else
+                    log "WARNING: could not remove attributable residual staging directory: $d"
+                    preserved=$((preserved+1))
+                fi
             else
-                log "WARNING: could not remove attributable residual staging directory: $d"
+                log "WARNING: residual staging directory failed identity revalidation immediately before removal; PRESERVED untouched: $d"
                 preserved=$((preserved+1))
             fi
         else
-            log "WARNING: residual directory under $STAGE_TMP_ROOT could NOT be attributed to this installer (name pattern, root ownership or stage shape not confirmed); PRESERVED untouched: $d"
+            log "WARNING: residual directory under $STAGE_TMP_ROOT could NOT be attributed to this installer (name pattern, root ownership, mode, filesystem, exact shape or per-run identity marker not confirmed); PRESERVED untouched: $d"
             preserved=$((preserved+1))
         fi
     done
-    if [ "$found" -gt 0 ]; then
-        log "residual transfer-staging reconciliation: $found found, $removed removed (attributable), $preserved preserved (unattributable)"
-    fi
+    log "residual transfer-staging reconciliation: $found found, $removed removed (attributable), $preserved preserved (unattributable/other-installation), $skipped_active skipped (active staging of this run)"
 }
 
 preflight() {
@@ -1359,6 +1553,10 @@ doc = {
                        if os.path.exists(os.path.join(state, "baseline-backup")) else ""),
     "lastBackup": (open(os.path.join(state, "last-backup")).read().strip()
                    if os.path.exists(os.path.join(state, "last-backup")) else ""),
+    # STEP 69B.2.8 FINDING 4: completion is a fact derived from the durable
+    # apply-complete marker, never from JSON parseability. do_apply writes the
+    # marker before its FINAL manifest write; do_rollback removes it on success.
+    "installationComplete": os.path.exists(os.path.join(state, "apply-complete")),
 }
 # STEP 69B.2.7 SECTION 3: ATOMIC manifest write. The manifest is the
 # installer's attribution evidence; an interruption mid-write must never leave
@@ -1378,12 +1576,76 @@ PYEOF
     chmod 0600 "$MANIFEST" || die "cannot enforce 0600 mode on installer manifest $MANIFEST"
 }
 
+refuse_unresolved_recovery_state() {
+    # STEP 69B.2.8 FINDING 5: an apply must NEVER destroy existing recovery
+    # attribution. If durable recovery evidence or a non-empty rollback-failure
+    # log exists, the unresolved installation baseline is refused: the operator
+    # must resolve it first (rollback / deliberate evidence removal). This is
+    # the "refuse unsafe reinstallation" rule - a fresh apply over unresolved
+    # recovery state would orphan the evidence that explains it.
+    ev_count=0
+    for ev in "$STATE_DIR"/recovery-evidence-*.txt; do
+        [ -e "$ev" ] && ev_count=$((ev_count+1))
+    done
+    if [ "$ev_count" -gt 0 ]; then
+        die "unresolved recovery evidence present ($ev_count file(s)) in $STATE_DIR - apply REFUSES (resolve via rollback / deliberate evidence removal first)"
+    fi
+    if [ -s "$RB_FAILLOG" ]; then
+        die "unresolved rollback failures recorded in $RB_FAILLOG - apply REFUSES (resolve them first)"
+    fi
+}
+
+classify_installation() {
+    # STEP 69B.2.8 FINDING 5: explicitly distinguish fresh installation,
+    # recovery from an interrupted state and reinstallation. Called BEFORE
+    # ensure_state_dir creates/repairs the state directory, so the classification
+    # reflects the state that actually pre-existed.
+    if [ -L "$STATE_DIR" ]; then
+        die "installer state path $STATE_DIR is a SYMLINK - refusing (unexpected filesystem object; investigate before retrying)"
+    fi
+    if [ -e "$STATE_DIR" ] && [ ! -d "$STATE_DIR" ]; then
+        die "installer state path $STATE_DIR exists but is NOT a directory - refusing (unexpected filesystem object; investigate before retrying)"
+    fi
+    if [ -f "$MANIFEST" ] && [ ! -L "$MANIFEST" ]; then
+        log "installation classification: REINSTALL (existing manifest at $MANIFEST; previous copy preserved before overwrite)"
+    elif [ -d "$STATE_DIR" ]; then
+        log "installation classification: RECOVERY (installer state directory exists but no manifest - interrupted before attribution; safe to recover from the empty initial manifest)"
+    else
+        log "installation classification: FRESH (no installer state directory)"
+    fi
+}
+
+preserve_existing_manifest() {
+    # STEP 69B.2.8 FINDING 5: never overwrite an existing installation manifest
+    # before its previous attribution/recovery information is preserved. A
+    # single-generation archive is kept at $MANIFEST_PREAPPLY (0600). Unexpected
+    # filesystem objects at the manifest path are refused fail-closed.
+    if [ -L "$MANIFEST" ]; then
+        die "installer manifest path $MANIFEST is a SYMLINK - refusing (unexpected filesystem object)"
+    fi
+    if [ -e "$MANIFEST" ] && [ ! -f "$MANIFEST" ]; then
+        die "installer manifest path $MANIFEST exists but is NOT a regular file - refusing"
+    fi
+    if [ -f "$MANIFEST" ]; then
+        { cat "$MANIFEST" > "$MANIFEST_PREAPPLY" && chmod 0600 "$MANIFEST_PREAPPLY"; } \
+            || die "cannot preserve the existing manifest to $MANIFEST_PREAPPLY"
+        log "existing installer manifest preserved before overwrite: $MANIFEST_PREAPPLY (single-generation archive, 0600)"
+    fi
+}
+
 do_apply() {
     # STEP 69B.2.7 SECTION 4: an interrupted previous run may have left a
     # residual transfer-staging directory behind. Reconcile attributable
     # residuals FIRST (attribution-verified only); unattributable ones are
-    # preserved and logged, never deleted.
+    # preserved and logged, never deleted. STEP 69B.2.8: reconciliation is
+    # protected by the active-staging identity skip and the concurrency lock
+    # (acquired by the dispatcher before this function runs).
     reconcile_residual_staging
+    # STEP 69B.2.8 FINDING 5: classify FRESH / RECOVERY / REINSTALL and refuse
+    # to overwrite unresolved recovery attribution BEFORE anything mutates.
+    classify_installation
+    refuse_unresolved_recovery_state
+    preserve_existing_manifest
     # STEP 69B.2.5 SECTION 4: attribution must exist at the moment of ANY
     # failure - including a preflight abort (preflight now mutates: it creates
     # the state directory and the fresh chroot root). The initial empty
@@ -1412,6 +1674,14 @@ do_apply() {
     write_manifest
     start_and_validate
     functional_tests
+    # STEP 69B.2.8 FINDING 4: the durable completion marker is written BEFORE
+    # the final manifest write, so the manifest's installationComplete flag is
+    # derived from positive evidence, never from JSON parseability. A successful
+    # rollback removes the marker (installation is no longer complete).
+    { printf 'completedUtc=%s\nmode=apply\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" \
+        > "$APPLY_COMPLETE_MARKER"; } \
+        || die "cannot write the apply-complete completion marker"
     write_manifest
     log "APPLY COMPLETE - isolated test host installation validated"
 }
@@ -1442,63 +1712,135 @@ do_verify() {
 }
 
 do_status() {
-    # STEP 69B.2.7 SECTION 4: READ-ONLY recovery-state diagnostic. This mode
-    # NEVER mutates anything. It classifies the host's installer state and
-    # exits:
-    #   0 = CONSISTENT  - no unresolved recovery evidence; safe to (re-)apply
-    #   1 = INCOMPLETE  - unresolved recovery evidence / rollback failures
-    #   1 = UNKNOWN     - state cannot be established (malformed manifest,
-    #                     symlinked or non-directory state path, ...)
-    # An empty attribution array is NOT by itself a failure: it is consistent
-    # with an installation interrupted before any attribution was recorded, or
-    # with a completed-then-cleaned installation. The verdict distinguishes the
-    # three states explicitly; unknown is never reported as success.
+    # STEP 69B.2.8 FINDINGS 3+4: READ-ONLY diagnostic. This mode NEVER mutates
+    # anything: no staging transfer, no remote filesystem mutation, no temporary
+    # artifacts, no install/recovery/cleanup actions. It evaluates TWO axes
+    # independently:
+    #
+    #   Axis A - recovery consistency:
+    #     CLEAN      no unresolved recovery evidence / rollback failures
+    #     EVIDENCE   unresolved recovery evidence / rollback failures present
+    #
+    #   Axis B - installation completion (evidence-based, never parse-based):
+    #     NOT-INSTALLED                   state directory absent, or present
+    #                                     but holding no installer state at all
+    #                                     (never installed / fully cleaned)
+    #     INTERRUPTED-BEFORE-ATTRIBUTION state directory present but no valid
+    #                                     manifest while other installer state
+    #                                     exists
+    #     PARTIALLY-INSTALLED             valid manifest but no completion
+    #                                     evidence (installationComplete false,
+    #                                     or claimed true without the
+    #                                     apply-complete marker)
+    #     INSTALLED-VERIFIED              valid manifest + installationComplete
+    #                                     true + apply-complete marker present
+    #     UNKNOWN                         state cannot be established
+    #                                     (malformed / structurally invalid
+    #                                     manifest, host identity mismatch,
+    #                                     symlinked or non-directory state path)
+    #
+    # Exit 0 ONLY when axis A is CLEAN and axis B is NOT-INSTALLED or
+    # INSTALLED-VERIFIED. A successful diagnostic never implies a successful
+    # installation unless the evidence supports it, and a parseable JSON manifest
+    # is never sufficient proof of completion. This mode creates no artifacts of
+    # its own, so its execution can never be counted as recovery evidence.
     identify_host
-    verdict="CONSISTENT"
-    reason=""
+    axis_a="CLEAN"
+    axis_b="UNKNOWN"
+    shape_bad=0
+    state_dir_present=0
+    ev_count=0
+    rf_count=0
 
-    # 1. State-directory shape (symlink / non-directory = UNKNOWN).
+    # 1. State-directory shape (symlink / non-directory = axis B UNKNOWN).
     if [ -L "$STATE_DIR" ]; then
-        verdict="UNKNOWN"
-        reason="installer state path is a SYMLINK: $STATE_DIR"
+        shape_bad=1
+        log "WARNING: installer state path is a SYMLINK: $STATE_DIR"
     elif [ -e "$STATE_DIR" ] && [ ! -d "$STATE_DIR" ]; then
-        verdict="UNKNOWN"
-        reason="installer state path exists but is NOT a directory: $STATE_DIR"
+        shape_bad=1
+        log "WARNING: installer state path exists but is NOT a directory: $STATE_DIR"
     elif [ -d "$STATE_DIR" ]; then
+        state_dir_present=1
         st_shape="$(stat -c '%U:%G %a' "$STATE_DIR" 2>/dev/null || echo unknown)"
         log "installer state directory: $STATE_DIR ($st_shape)"
     else
         log "installer state directory: ABSENT (never installed, or fully cleaned up)"
     fi
 
-    # 2. Manifest parse + attribution census (malformed = UNKNOWN).
-    if [ -f "$MANIFEST" ]; then
-        if ! python3 - "$MANIFEST" <<'PYEOF'
-import json, sys
+    # 2. Manifest STRUCTURAL validation + axis B. Successful JSON parsing is
+    #    never sufficient proof: required string fields, the UTC timestamp
+    #    format, the 13 attribution arrays (must be lists), the completion flag
+    #    (must be a boolean) and the HOST IDENTITY are all validated. Diagnostics
+    #    go to stderr; the axis-B value goes to stdout and is consumed below.
+    if [ -f "$MANIFEST" ] && [ ! -L "$MANIFEST" ]; then
+        axis_val="$(python3 - "$MANIFEST" "$APPROVED_HOST" "$STATE_DIR" <<'PYEOF'
+import json, os, re, sys
+path, approved_host, state = sys.argv[1], sys.argv[2], sys.argv[3]
+def fail_struct(msg):
+    sys.stderr.write("manifest validation: structure INVALID: %s\n" % msg)
+    sys.exit(1)
 try:
-    with open(sys.argv[1], 'r', encoding='utf-8') as f:
+    with open(path, 'r', encoding='utf-8') as f:
         doc = json.load(f)
 except Exception as exc:
-    print("manifest UNPARSEABLE: %s" % exc)
+    sys.stderr.write("manifest validation: UNPARSEABLE (%s): %s\n" % (path, exc))
     sys.exit(1)
+if not isinstance(doc, dict):
+    fail_struct("top-level value is not a JSON object")
+problems = []
+for key in ("installer", "host", "updatedUtc", "baselineBackup", "lastBackup"):
+    if not isinstance(doc.get(key), str):
+        problems.append("required string field missing or wrong type: %s" % key)
+utc = doc.get("updatedUtc")
+if isinstance(utc, str) and not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", utc):
+    problems.append("updatedUtc does not match the installer's UTC format: %r"
+                    % (utc,))
 arrays = ("accountsCreated", "groupsCreated", "membershipsAdded",
           "filesInstalled", "newFiles", "replacedFiles", "preexistingPaths",
           "fileHashes", "dirsCreated", "aclsAdded", "unitsInstalled",
           "unitsEnabled", "unitOriginalState")
+for key in arrays:
+    if not isinstance(doc.get(key), list):
+        problems.append("required array missing or wrong type: %s" % key)
+if not isinstance(doc.get("installationComplete"), bool):
+    problems.append("installationComplete missing or not a boolean")
+if problems:
+    for p in problems:
+        sys.stderr.write("manifest validation: structure INVALID: %s\n" % p)
+    sys.exit(1)
+if doc["host"] != approved_host:
+    sys.stderr.write("manifest validation: HOST IDENTITY MISMATCH: manifest "
+                     "host %r != approved host %r\n"
+                     % (doc["host"], approved_host))
+    sys.exit(1)
 empty = [k for k in arrays if not doc.get(k)]
 filled = {k: len(doc.get(k) or []) for k in arrays if doc.get(k)}
-print("manifest parses: updatedUtc=%s host=%s" % (doc.get("updatedUtc"), doc.get("host")))
-print("attribution arrays EMPTY (%d): %s" % (len(empty), empty))
-print("attribution arrays FILLED: %s" % filled)
+sys.stderr.write("manifest validates: updatedUtc=%s host=%s\n"
+                 % (doc["updatedUtc"], doc["host"]))
+sys.stderr.write("attribution arrays EMPTY (%d): %s\n" % (len(empty), empty))
+sys.stderr.write("attribution arrays FILLED: %s\n" % filled)
+# Axis B completion mapping: evidence-based, never parse-based.
+complete_marker = os.path.exists(os.path.join(state, "apply-complete"))
+if doc["installationComplete"] and complete_marker:
+    print("INSTALLED-VERIFIED")
+else:
+    # installationComplete false (interrupted / rolled back), or claimed true
+    # while the durable marker is absent (inconsistent): neither is completion.
+    print("PARTIALLY-INSTALLED")
 sys.exit(0)
 PYEOF
-        then
-            verdict="UNKNOWN"
-            reason="installer manifest is malformed/unparseable: $MANIFEST"
+)"
+        axis_rc=$?
+        if [ "$axis_rc" -ne 0 ]; then
+            axis_b="UNKNOWN"
+            log "WARNING: installer manifest failed structural/host validation: $MANIFEST"
+        else
+            axis_b="$axis_val"
         fi
     fi
 
-    # 3. Durable recovery evidence + rollback-failure log (either = INCOMPLETE).
+    # 3. Durable recovery evidence + rollback-failure log (axis A).
     ev_count=0
     for ev in "$STATE_DIR"/recovery-evidence-*.txt; do
         [ -e "$ev" ] || continue
@@ -1509,9 +1851,8 @@ PYEOF
         rf_count="$(wc -l < "$RB_FAILLOG" | tr -d '[:space:]')"
     fi
     log "recovery-evidence files: $ev_count; rollback-failure log entries: $rf_count"
-    if { [ "$ev_count" -gt 0 ] || [ "$rf_count" -gt 0 ]; } && [ "$verdict" = "CONSISTENT" ]; then
-        verdict="INCOMPLETE"
-        reason="unresolved recovery evidence ($ev_count file(s)) / rollback failures ($rf_count entr(ies)) present in $STATE_DIR"
+    if [ "$ev_count" -gt 0 ] || [ "$rf_count" -gt 0 ]; then
+        axis_a="EVIDENCE"
     fi
 
     # 4. Residual transfer-staging directories (read-only attribution census;
@@ -1545,9 +1886,51 @@ PYEOF
         log "group absent: $ABRELEASE_GROUP"
     fi
 
-    if [ "$verdict" = "CONSISTENT" ]; then
-        log "STATUS: CONSISTENT - no unresolved recovery evidence; safe to (re-)apply"
+    # --- Verdict. Axis B UNKNOWN is fail-closed dominant. A manifest that
+    # EXISTS but failed validation keeps axis B = UNKNOWN; only the genuinely
+    # absent-manifest cases are refined below. Otherwise axis A EVIDENCE =>
+    # INCOMPLETE; axis B NOT-INSTALLED / INSTALLED-VERIFIED => CONSISTENT
+    # (exit 0); otherwise the axis-B state word itself (exit 1).
+    if [ "$shape_bad" = "1" ]; then
+        axis_b="UNKNOWN"
+    elif [ "$axis_b" = "UNKNOWN" ] && [ ! -f "$MANIFEST" ]; then
+        if [ "$state_dir_present" = "0" ]; then
+            axis_b="NOT-INSTALLED"
+        else
+            # Count KNOWN installer state files only - a leftover backups
+            # directory (BACKUP_ROOT lives under the state dir) must never be
+            # mistaken for interrupted installation attribution.
+            other_state=0
+            for f in accounts-created groups-created memberships-added files-installed \
+                     new-files replaced-files preexisting-paths file-hashes dirs-created \
+                     acls-added units-installed units-enabled unit-original-state \
+                     rollback-failures baseline-backup last-backup apply-complete \
+                     manifest-preapply.json; do
+                [ -e "$STATE_DIR/$f" ] && other_state=$((other_state+1))
+            done
+            if [ "$other_state" -gt 0 ]; then
+                axis_b="INTERRUPTED-BEFORE-ATTRIBUTION"
+            else
+                axis_b="NOT-INSTALLED"
+            fi
+        fi
+    fi
+    log "STATUS-AXIS-A (recovery consistency): $axis_a"
+    log "STATUS-AXIS-B (installation completion): $axis_b"
+    verdict=""
+    reason=""
+    if [ "$axis_b" = "UNKNOWN" ]; then
+        verdict="UNKNOWN"
+        reason="installation state cannot be established (malformed / structurally invalid manifest, host identity mismatch, or unexpected filesystem object at the state path)"
+    elif [ "$axis_a" = "EVIDENCE" ]; then
+        verdict="INCOMPLETE"
+        reason="unresolved recovery evidence ($ev_count file(s)) / rollback failures ($rf_count entr(ies)) present in $STATE_DIR; installation completion axis: $axis_b"
+    elif [ "$axis_b" = "NOT-INSTALLED" ] || [ "$axis_b" = "INSTALLED-VERIFIED" ]; then
+        log "STATUS: CONSISTENT - recovery evidence clean; installation completion axis: $axis_b; safe to (re-)apply"
         exit 0
+    else
+        verdict="$axis_b"
+        reason="installation completion axis reports $axis_b: no completion evidence (apply-complete marker absent / installationComplete not established)"
     fi
     echo "[bootstrap][FAIL] STATUS: $verdict - $reason" >&2
     exit 1
@@ -2070,6 +2453,12 @@ PYEOF
     # Rollback succeeded: clear the failure-evidence trap so later modes
     # (cleanup) are not misattributed to it.
     trap - EXIT
+    # STEP 69B.2.8 FINDING 4: a completed rollback removes the durable
+    # completion marker and rewrites the manifest so installationComplete
+    # reflects the restored (not-complete) state. Status must then report
+    # PARTIALLY-INSTALLED (exit 1), never INSTALLED-VERIFIED.
+    rm -f "$APPLY_COMPLETE_MARKER"
+    write_manifest || die "cannot rewrite the installer manifest after successful rollback"
     log "ROLLBACK COMPLETE (only installer-managed state was touched; pre-existing files restored from the verified baseline backup)"
 }
 
@@ -2097,6 +2486,10 @@ do_cleanup() {
     if [ "${PURGE_BACKUPS:-0}" = "1" ]; then
         rm -rf "$BACKUP_ROOT" && log "backup directory removed (explicit -PurgeBackups)"
     fi
+    # STEP 69B.2.8: cleanup removes the completion marker, the preserved
+    # pre-apply manifest archive and the manifest itself, so a fully cleaned
+    # host reports NOT-INSTALLED (never a stale INSTALLED-VERIFIED).
+    rm -f "$APPLY_COMPLETE_MARKER" "$MANIFEST_PREAPPLY" "$MANIFEST" 2>/dev/null || true
     for f in accounts-created groups-created memberships-added files-installed \
              new-files replaced-files preexisting-paths file-hashes dirs-created \
              acls-added units-installed units-enabled unit-original-state \
@@ -2106,12 +2499,27 @@ do_cleanup() {
     log "CLEANUP COMPLETE"
 }
 
+# STEP 69B.2.8 FINDING 1: every mutating mode holds the installation lock for
+# its whole run, so two concurrent installs (or an install racing a
+# status-triggered reconciliation from another run) serialize, and a live
+# holder's staging directory is never reconciled away. The lock is released
+# explicitly on success; an interrupted run leaves a stale lock record that the
+# next run takes over after a kill -0 liveness check (self-healing).
 case "$MODE" in
     status)   do_status ;;
-    apply)    do_apply ;;
     verify)   do_verify ;;
-    rollback) reconcile_residual_staging; do_rollback ;;
-    cleanup)  reconcile_residual_staging; PURGE_BACKUPS="${PURGE_BACKUPS:-0}" do_cleanup ;;
+    apply)    acquire_install_lock
+              reconcile_residual_staging
+              do_apply
+              release_install_lock ;;
+    rollback) acquire_install_lock
+              reconcile_residual_staging
+              do_rollback
+              release_install_lock ;;
+    cleanup)  acquire_install_lock
+              reconcile_residual_staging
+              PURGE_BACKUPS="${PURGE_BACKUPS:-0}" do_cleanup
+              release_install_lock ;;
     *) die "unknown mode: $MODE" ;;
 esac
 exit 0
@@ -2216,6 +2624,14 @@ function Send-StageAndRun {
     $bootstrapPath = Join-Path $localStage 'bootstrap.sh'
     [IO.File]::WriteAllText($bootstrapPath, ($BootstrapScript -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding($false)))
 
+    # STEP 69B.2.8 FINDING 2: durable per-run identity marker. The remote
+    # bootstrap's residual-staging attribution REQUIRES this file (first line
+    # must bind the marker to the directory-name suffix: "ab-di-stage v1
+    # <stamp>"). A staging directory without it is UNATTRIBUTABLE: preserved
+    # and reported, never deleted. Attribution is never weakened to remove an
+    # existing interrupted staging directory.
+    [IO.File]::WriteAllText((Join-Path $localStage '.ab-stage-marker'), "ab-di-stage v1 $stamp`n", (New-Object System.Text.UTF8Encoding($false)))
+
     $remoteStage = "/var/tmp/ab-di-stage-$stamp"
     Write-LogLine "transferring stage to ${TargetHost}:${remoteStage} ..."
     # STEP 69B.2.7: scp through Invoke-NativeCapture - no `2>&1`, the real
@@ -2255,22 +2671,71 @@ function Send-StageAndRun {
         Fail-Closed "bootstrap run timed out after $TimeoutSec s (mode=$RemoteMode)"
     }
 
-    # Best-effort removal of the stage directory (the bootstrap itself never
-    # deletes anything outside its manifest). Failures here are informational
-    # only and can NEVER change the bootstrap verdict above.
-    $rRm = Invoke-NativeCapture -FilePath $ssh -Arguments @(
-            '-o', 'BatchMode=yes',
-            '-o', 'StrictHostKeyChecking=accept-new',
-            '-p', $SshPort,
-            "$SshUser@$TargetHost",
-            "rm -rf $remoteStage") -TimeoutSec 120
-    if ($rRm.ExitCode -ne 0) {
-        Write-LogLine "NOTE: best-effort remote stage removal reported exit $($rRm.ExitCode); preserved for inspection."
+    # STEP 69B.2.8 FINDING 1: the remote stage directory is removed ONLY when
+    # the bootstrap exited successfully. After a failed/interrupted/timed-out
+    # run the stage is DELIBERATELY PRESERVED: it is recovery evidence, it
+    # carries the durable identity marker, and the next run's reconciler
+    # attributes it via the installation lock + marker checks. This also
+    # closes the CROSS-RUN timeout race: an orphaned remote bootstrap from a
+    # timed-out SSH session can still be running and holds the installation
+    # lock; the next run refuses via the kill -0 holder check instead of
+    # deleting its staging directory out from under it. Removal failures on
+    # the success path are informational only and can NEVER change the
+    # bootstrap verdict above.
+    if ($code -eq 0) {
+        $rRm = Invoke-NativeCapture -FilePath $ssh -Arguments @(
+                '-o', 'BatchMode=yes',
+                '-o', 'StrictHostKeyChecking=accept-new',
+                '-p', $SshPort,
+                "$SshUser@$TargetHost",
+                "rm -rf $remoteStage") -TimeoutSec 120
+        if ($rRm.ExitCode -ne 0) {
+            Write-LogLine "NOTE: best-effort remote stage removal reported exit $($rRm.ExitCode); preserved for inspection."
+        }
+    } else {
+        Write-LogLine "bootstrap exited $code (mode=$RemoteMode); remote stage PRESERVED for attribution/recovery: ${TargetHost}:${remoteStage}"
     }
     Remove-Item -LiteralPath $localStage -Recurse -Force -ErrorAction SilentlyContinue
 
     if ($code -ne 0) { Fail-Closed ("bootstrap exited with code $code (mode=$RemoteMode)") }
     Write-LogLine "bootstrap completed successfully (mode=$RemoteMode)"
+}
+
+function Send-StatusDiagnostic {
+    # STEP 69B.2.8 FINDING 3: the read-only status diagnostic is streamed
+    # through SSH STDIN (/bin/sh -s). It performs NO SCP/SFTP staging, leaves
+    # NO temporary remote artifacts, mutates NOTHING on the remote host and
+    # performs no install/recovery/cleanup actions. Positive host
+    # identification, SSH authentication/host-key verification, independent
+    # stdout/stderr capture and exit-code preservation are identical to the
+    # mutating modes. Because no staging directory is ever created for this
+    # mode, its execution artifacts can NEVER be counted as recovery evidence
+    # by a later run. Returns the bootstrap's exit code (0 = CONSISTENT;
+    # non-zero = INCOMPLETE / axis-B state / UNKNOWN - the caller decides).
+    param([int]$TimeoutSec = 600)
+    $ssh = Get-SshExe
+    $scriptPath = Join-Path $env:TEMP ("ab-di-status-bootstrap-" + (Get-Date -Format 'yyyyMMddHHmmssfff') + ".sh")
+    [IO.File]::WriteAllText($scriptPath, ($BootstrapScript -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding($false)))
+    try {
+        Write-LogLine "streaming read-only status diagnostic to ${TargetHost} via SSH stdin (no staging) ..."
+        $remoteCmd = "/bin/sh -s status $ApprovedHost $ApprovedIp"
+        $r = Invoke-NativeCapture -FilePath $ssh -Arguments @(
+                '-o', 'BatchMode=yes',
+                '-o', 'StrictHostKeyChecking=accept-new',
+                '-o', 'ConnectTimeout=15',
+                '-p', $SshPort,
+                "$SshUser@$TargetHost",
+                $remoteCmd) -TimeoutSec $TimeoutSec -StdInFilePath $scriptPath
+        $code = $r.ExitCode
+        foreach ($line in ($r.StdOut -split "`n")) { if ($line.Trim() -ne '') { Write-LogLine $line.Trim() } }
+        foreach ($line in ($r.StdErr -split "`n")) { if ($line.Trim() -ne '') { Write-LogLine ('[bootstrap-stderr] ' + $line.Trim()) } }
+        if ($r.TimedOut) {
+            Fail-Closed "status diagnostic timed out after $TimeoutSec s (read-only; nothing was modified)"
+        }
+        return $code
+    } finally {
+        Remove-Item -LiteralPath $scriptPath -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -2306,7 +2771,9 @@ function Show-Plan {
     Write-LogLine ''
     Write-LogLine 'To execute (HUMAN, on the isolated test network):'
     Write-LogLine '  powershell -NoProfile -ExecutionPolicy Bypass -File tools\Install-IsolatedTestHost.ps1 -Mode apply'
-    Write-LogLine 'Post-interruption diagnosis (STEP 69B.2.7, READ-ONLY):'
+    Write-LogLine 'Post-interruption diagnosis (STEP 69B.2.8, GENUINELY READ-ONLY: the bootstrap is'
+    Write-LogLine '  streamed over SSH stdin; no staging transfer, no remote mutation, no temporary'
+    Write-LogLine '  remote artifacts; two-axis verdict - recovery consistency + installation completion):'
     Write-LogLine '  powershell -NoProfile -ExecutionPolicy Bypass -File tools\Install-IsolatedTestHost.ps1 -Mode status'
     Write-LogLine 'PLAN COMPLETE (nothing was installed; no connection was made).'
 }
@@ -2347,8 +2814,13 @@ switch ($Mode) {
     }
     'status' {
         Test-PositiveHostIdentification
-        Send-StageAndRun -RemoteMode 'status'
-        Write-LogLine 'STATUS check COMPLETE on the isolated test host (read-only).'
+        # STEP 69B.2.8 FINDING 3: streamed over SSH stdin - no staging transfer,
+        # no remote filesystem mutation, no temporary remote artifacts.
+        $statusExit = Send-StatusDiagnostic
+        if ($statusExit -ne 0) {
+            Fail-Closed ("read-only status diagnostic reported a non-consistent installation state (bootstrap exit $statusExit; see STATUS-AXIS lines above). This diagnostic modified NOTHING on the target host.")
+        }
+        Write-LogLine 'STATUS check COMPLETE on the isolated test host (read-only; no staging, no remote mutation).'
         exit 0
     }
 }

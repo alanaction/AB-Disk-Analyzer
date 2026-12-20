@@ -17,6 +17,10 @@
 #       the NEW pattern succeeds on the identical command;
 #   N7  stdin is closed immediately: a native command that would otherwise
 #       block reading stdin completes instead of hanging.
+#   N8  STEP 69B.2.8 FINDING 3: -StdInFilePath streams a local file's exact
+#       bytes to the native process's stdin (the read-only status diagnostic
+#       streams the bootstrap over SSH stdin with NO remote staging transfer),
+#       and a missing/unreadable stdin file is refused fail closed.
 #
 # Exit code: 0 = all checks passed, 1 = at least one check failed.
 
@@ -122,6 +126,48 @@ Check 'N5' 'spaced argument round-trips as one argv element through a real nativ
 # stdin is closed: a command that reads stdin must not hang.
 $r = Invoke-NativeCapture -FilePath 'powershell.exe' -Arguments @('-NoProfile', '-NonInteractive', '-Command', '$x = [Console]::In.ReadToEnd(); Write-Output ("stdin-closed:" + ($x.Length -eq 0))') -TimeoutSec 120
 Check 'N7' 'stdin closed immediately (no interactive block)' ($r.StdOut -match 'stdin-closed:True') $r.StdOut
+
+# ---------------------------------------------------------------- N8
+# STEP 69B.2.8 FINDING 3: -StdInFilePath streams a local file's EXACT bytes to
+# the native process's stdin. This is the mechanism the read-only status
+# diagnostic uses to stream the bootstrap over SSH stdin (no remote staging
+# transfer, no remote mutation). A missing/unreadable stdin file must be
+# refused fail closed BEFORE any process is started.
+$stdinFile = Join-Path ([IO.Path]::GetTempPath()) ("n8-stdin-{0}.bin" -f (Get-Random))
+$stdinBytes = [Text.Encoding]::UTF8.GetBytes("bootstrap-payload-69b28-`nline2`n")
+[IO.File]::WriteAllBytes($stdinFile, $stdinBytes)
+try {
+    $expectedHash = ([BitConverter]::ToString(
+        (New-Object Security.Cryptography.SHA256Managed).ComputeHash($stdinBytes)
+    ).Replace('-', '').ToLower())
+    # The native child reads stdin to EOF and prints its SHA-256 + length.
+    # Reader note: [Console]::In.BaseStream is NULL on Windows PowerShell 5.1
+    # (Console.In is a TextReader+SyncTextReader that exposes no BaseStream),
+    # so the child reads the RAW stdin handle via [Console]::OpenStandardInput()
+    # instead - the pattern proven by STEP 69B.2.8 probes 8-10. The checks below
+    # are unchanged in strength: exact length + byte-identical SHA-256.
+    $n8Cmd = '$s = [Console]::OpenStandardInput(); $m = [IO.MemoryStream]::New(); $s.CopyTo($m); ' +
+        '$b = $m.ToArray(); ' +
+        '$h = [BitConverter]::ToString((New-Object Security.Cryptography.SHA256Managed).ComputeHash($b)).Replace(''-'', '''').ToLower(); ' +
+        'Write-Output ("N8 len=" + $b.Length + " sha=" + $h)'
+    $r = Invoke-NativeCapture -FilePath 'powershell.exe' `
+        -Arguments @('-NoProfile', '-NonInteractive', '-Command', $n8Cmd) `
+        -StdInFilePath $stdinFile -TimeoutSec 120
+    Check 'N8' 'StdInFilePath streams the file bytes to native stdin (length)' `
+        ($r.StdOut -match ("len=" + $stdinBytes.Length)) $r.StdOut
+    Check 'N8' 'StdInFilePath bytes arrive byte-identical (SHA-256)' `
+        ($r.StdOut -match $expectedHash) $r.StdOut
+    Check 'N8' 'exit code preserved with stdin streaming' ($r.ExitCode -eq 0 -and -not $r.TimedOut) "exit=$($r.ExitCode)"
+    # Fail closed: a missing stdin file must throw BEFORE any process starts.
+    $threw = $false
+    try {
+        $null = Invoke-NativeCapture -FilePath $cmd -Arguments @('/c', 'exit /b 0') `
+            -StdInFilePath (Join-Path ([IO.Path]::GetTempPath()) 'n8-does-not-exist.bin') -TimeoutSec 30
+    } catch { $threw = $true }
+    Check 'N8' 'missing StdInFilePath refused fail closed' $threw ''
+} finally {
+    Remove-Item -LiteralPath $stdinFile -Force -ErrorAction SilentlyContinue
+}
 
 # ---------------------------------------------------------------- summary
 Write-Host ''

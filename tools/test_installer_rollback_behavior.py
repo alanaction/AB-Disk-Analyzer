@@ -115,7 +115,7 @@ STATE_FILES = [
     "files-installed", "new-files", "replaced-files", "preexisting-paths",
     "file-hashes", "dirs-created", "acls-added", "units-installed",
     "units-enabled", "unit-original-state", "rollback-failures",
-    "baseline-backup", "last-backup",
+    "baseline-backup", "last-backup", "apply-complete",
 ]
 
 G, S, O = "GENUINE", "SIMULATED", "OUTSTANDING"
@@ -290,6 +290,14 @@ class Workspace:
         # A real Debian host always has /etc/systemd/system; the relocated
         # equivalent must exist before render_units writes into it.
         (self.root / "etc" / "systemd" / "system").mkdir(parents=True)
+        # FIDELITY FIX (STEP 69B.2.8): a real Debian host always has /var/tmp;
+        # the relocated equivalent (STAGE_TMP_ROOT) must exist before the
+        # bootstrap's installation-lock directory can be created inside it.
+        # Scenarios that seed nothing under it (e.g. S30/S34) previously died
+        # with "cannot acquire installation lock" because the bare mkdir hit
+        # ENOENT on the missing parent - an artifact of harness infidelity,
+        # not of the bootstrap.
+        (self.root / "var" / "tmp").mkdir(parents=True)
         self.bootstrap_path = (self.ws / "bootstrap.sh").as_posix()
         write_text(self.bootstrap_path, relocate(bootstrap_text, self.hr))
         self._write_stubs()
@@ -338,6 +346,11 @@ class Workspace:
         env["PATH"] = stubs_win + os.pathsep + env.get("PATH", "")
         env["HB_STATE"] = self.state.as_posix()
         env["HB_HOST"] = HB_HOST
+        # STEP 69B.2.8: the sitecustomize shim sources os.uname().nodename from
+        # COMPUTERNAME, and write_manifest records it as the manifest "host"
+        # field. do_status validates that field against the approved host, so
+        # the shim must see the SAME value the bootstrap receives as $2.
+        env["COMPUTERNAME"] = HB_HOST
         env["HB_IP"] = HB_IP
         env["HB_SHIM"] = self.shim.as_posix()
         env["HB_PY"] = "py"
@@ -347,8 +360,12 @@ class Workspace:
         env["AB_RB_FAIL"] = fail
         return env
 
-    def run(self, mode, fail="", fail_rmdir=False, timeout=1800):
-        cmd = [find_bash(), self.bootstrap_path, mode, HB_HOST, HB_IP]
+    def run(self, mode, fail="", fail_rmdir=False, timeout=1800, script=None):
+        # STEP 69B.2.8: `script` lets a scenario execute the bootstrap FROM a
+        # different location (e.g. from inside a staged transfer directory, so
+        # the bootstrap's STAGE is that directory - exactly what the Windows
+        # wrapper does on the remote host).
+        cmd = [find_bash(), script or self.bootstrap_path, mode, HB_HOST, HB_IP]
         try:
             proc = subprocess.run(cmd, env=self.env(fail, fail_rmdir),
                                   cwd=str(self.root),
@@ -1732,12 +1749,16 @@ def _empty_attribution_manifest():
     }
 
 
-def _seed_residual_stage(ws, name, shape=True, stat_uid=None):
+def _seed_residual_stage(ws, name, shape=True, stat_uid=None, marker=None):
     """Create a residual transfer-staging directory under the relocated
     STAGE_TMP_ROOT (<root>/var/tmp). shape=False builds a directory that does
     NOT carry the installer's stage shape (no bootstrap.sh/modules/tests/
     systemd). stat_uid seeds the stat override store so `stat -c '%u'` reports
-    the given numeric uid (None = leave unseeded -> real MSYS stat)."""
+    the given numeric uid (None = leave unseeded -> real MSYS stat).
+    marker=None defaults to True for shaped seeds: STEP 69B.2.8 attribution
+    requires the durable per-run identity marker, so a shaped residual that is
+    meant to be ATTRIBUTABLE carries it (content binds the marker to the
+    directory-name suffix, exactly as the Windows wrapper writes it)."""
     d = ws.root / "var" / "tmp" / name
     d.mkdir(parents=True, exist_ok=True)
     if shape:
@@ -1745,6 +1766,12 @@ def _seed_residual_stage(ws, name, shape=True, stat_uid=None):
         for sub in ("modules", "tests", "systemd"):
             (d / sub).mkdir(exist_ok=True)
         write_text(d / "modules" / "ab_server_contract.py", "# residual\n")
+    if marker is None:
+        marker = shape
+    if marker:
+        prefix = "ab-di-stage-"
+        suffix = name[len(prefix):] if name.startswith(prefix) else name
+        write_text(d / ".ab-stage-marker", "ab-di-stage v1 %s\n" % suffix)
     if stat_uid is not None:
         _seed_stat_override(ws, d.as_posix(), stat_uid, "0", "700",
                             "root", "root")
@@ -1834,11 +1861,15 @@ def s28_interrupted_install_recovery(ws, rep):
 
 
 def s29_status_mode_verdicts(ws, rep):
-    """STEP 69B.2.7 SECTION 4: the read-only status diagnostic distinguishes
-    successful / incomplete / unknown states explicitly:
+    """STEP 69B.2.7 SECTION 4 + STEP 69B.2.8 FINDING 4: the read-only status
+    diagnostic evaluates TWO axes independently (recovery consistency and
+    installation completion) and distinguishes the states explicitly:
       * pristine host (no installer state at all)          -> CONSISTENT, exit 0
       * unresolved recovery evidence present               -> INCOMPLETE, exit 1
       * malformed/unparseable manifest                     -> UNKNOWN, exit 1
+      * installer state files but NO valid manifest         ->
+        INTERRUPTED-BEFORE-ATTRIBUTION, exit 1 (never CONSISTENT: an
+        interrupted installation must not report successful completion)
       * repaired state                                     -> CONSISTENT again
     Unknown is never reported as success; nothing is mutated by status."""
     sid = "S29"
@@ -1863,9 +1894,18 @@ def s29_status_mode_verdicts(ws, rep):
     rc, out = ws.run("status")
     rep.add(sid, "malformed-manifest-unknown", G, rc == 1
             and "STATUS: UNKNOWN" in out, "rc=%d" % rc)
-    # 4. Repair: valid manifest, evidence removed -> CONSISTENT again.
+    # 4a. STEP 69B.2.8 FINDING 4: interrupted installation with installer
+    #     state files but NO valid manifest must NOT report CONSISTENT -
+    #     it reports INTERRUPTED-BEFORE-ATTRIBUTION, exit 1.
     os.unlink(str(state_dir / "manifest.json"))
     os.unlink(str(state_dir / "recovery-evidence-20261220T114028Z.txt"))
+    write_text(state_dir / "accounts-created", "abresults\n")
+    rc, out = ws.run("status")
+    rep.add(sid, "interrupted-before-attribution", G, rc == 1
+            and "STATUS: INTERRUPTED-BEFORE-ATTRIBUTION" in out, "rc=%d" % rc)
+    # 4b. Repair: the state file removed deliberately -> NOT-INSTALLED ->
+    #     CONSISTENT again.
+    os.unlink(str(state_dir / "accounts-created"))
     rc, out = ws.run("status")
     rep.add(sid, "repaired-consistent", G, rc == 0
             and "STATUS: CONSISTENT" in out, "rc=%d" % rc)
@@ -1931,6 +1971,454 @@ def s30_state_dir_protection(ws, rep):
             manifest.exists(), "")
 
 
+def s31_active_staging_protection(ws, rep):
+    """STEP 69B.2.8 objective 1/2: the CURRENTLY EXECUTING staging directory
+    must never be deleted, never classified as residual, and its files must
+    remain accessible for the whole run. Exercises the ACTUAL embedded
+    bootstrap FROM a real staged directory (the bootstrap's STAGE is that
+    directory, exactly as on the remote host). Also proves:
+      * a previous-run attributable residual coexisting with the active stage
+        is reconciled (safe removal of dead residuals still works);
+      * a legacy marker-less directory matching the naming convention is
+        PRESERVED and reported (attribution is never weakened to remove it);
+      * unrelated tmp content is untouched;
+      * the concurrency lock is released after a successful run."""
+    sid = "S31"
+    ws.build_stage()
+    stamp = "20261220130000"
+    active = ws.root / "var" / "tmp" / ("ab-di-stage-" + stamp)
+    active.mkdir(parents=True)
+    # Exact Windows-wrapper staging layout: bootstrap.sh + modules/ + tests/ +
+    # systemd/ + the durable per-run identity marker.
+    shutil.copytree(str(ws.ws / "modules"), str(active / "modules"))
+    shutil.copytree(str(ws.ws / "tests"), str(active / "tests"))
+    shutil.copytree(str(ws.ws / "systemd"), str(active / "systemd"))
+    shutil.copyfile(str(ws.bootstrap_path), str(active / "bootstrap.sh"))
+    write_text(active / ".ab-stage-marker", "ab-di-stage v1 %s\n" % stamp)
+    _seed_stat_override(ws, active.as_posix(), "0", "0", "755", "root", "root")
+    # A previous-run residual that IS attributable (must still be reconciled).
+    residual = _seed_residual_stage(ws, "ab-di-stage-20261219000000",
+                                    shape=True, stat_uid="0", marker=True)
+    # A legacy marker-less directory with a matching name + shape + owner.
+    legacy = ws.root / "var" / "tmp" / "ab-di-stage-20260101000000"
+    legacy.mkdir(parents=True, exist_ok=True)
+    write_text(legacy / "bootstrap.sh", "#!/bin/sh\nexit 0\n")
+    for sub in ("modules", "tests", "systemd"):
+        (legacy / sub).mkdir(exist_ok=True)
+    _seed_stat_override(ws, legacy.as_posix(), "0", "0", "755", "root", "root")
+    unrelated = ws.root / "var" / "tmp" / "some-user-dir"
+    unrelated.mkdir(parents=True, exist_ok=True)
+    write_text(unrelated / "keep-me.txt", "UNRELATED CONTENT\n")
+
+    # Execute the bootstrap FROM the active staging directory itself.
+    rc, out = ws.run("apply", script=(active / "bootstrap.sh").as_posix())
+    rep.require(sid, "apply-rc0-from-active-stage", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+    # The active staging directory SURVIVES the whole run, identity intact.
+    rep.add(sid, "active-stage-survives-apply", G, active.is_dir(),
+            "the currently executing staging directory must never be deleted")
+    rep.add(sid, "active-stage-files-accessible", G,
+            (active / "bootstrap.sh").is_file()
+            and (active / ".ab-stage-marker").is_file()
+            and (active / "modules").is_dir()
+            and (active / "tests").is_dir()
+            and (active / "systemd").is_dir(),
+            "active stage contents remain accessible after the run")
+    rep.add(sid, "active-stage-marker-intact", G,
+            (active / ".ab-stage-marker").is_file()
+            and (active / ".ab-stage-marker").read_text(
+                encoding="utf-8") == "ab-di-stage v1 %s\n" % stamp, "")
+    # The active stage was NOT classified as residual: no removal log for it.
+    rep.add(sid, "active-stage-not-classified-residual", G,
+            ("SKIPPING active staging" in out
+             or "active staging directory of THIS run" in out),
+            "reconcile must positively skip the executing stage")
+    # The dead previous-run residual WAS reconciled (safe removal still works).
+    rep.add(sid, "previous-run-residual-reconciled", G,
+            not residual.exists(), str(residual))
+    # Legacy marker-less directory is preserved and reported, never deleted.
+    rep.add(sid, "legacy-markerless-preserved", G, legacy.is_dir(),
+            "legacy dirs without identity markers are preserved, never deleted")
+    rep.add(sid, "legacy-markerless-reported", G,
+            "could NOT be attributed" in out, "")
+    # Unrelated content untouched; lock released after success.
+    rep.add(sid, "unrelated-content-untouched", G,
+            (unrelated / "keep-me.txt").read_text(encoding="utf-8")
+            == "UNRELATED CONTENT\n", "")
+    lock_dir = ws.root / "var" / "tmp" / ".ab-di-stage-lock.d"
+    rep.add(sid, "lock-released-after-success", G, not lock_dir.exists(),
+            "a successful run must release the concurrency lock")
+
+
+# ------------------------------------------- STEP 69B.2.8 helper: MSYS PIDs
+def _spawn_sleeper(seconds=120):
+    """Spawn a background sleeper IN THE MSYS PID NAMESPACE (via bash itself -
+    Windows PIDs from Python's subprocess and MSYS PIDs are DIFFERENT
+    namespaces, and the bootstrap's `kill -0` holder check lives in the MSYS
+    one). Returns the MSYS pid string, or "" when it could not be established
+    (environmental - scenarios then record a clearly-marked SIMULATED check).
+
+    FIDELITY NOTE: the sleeper's stdout/stderr must NOT inherit the Python
+    capture pipes - an orphaned `sleep` holding a pipe's write end keeps
+    subprocess.run waiting for EOF until the sleeper exits, which would make
+    every spawn look like a 30 s timeout and silently degrade the live-holder
+    test to SIMULATED. The pid is therefore written to a pidfile instead of
+    being captured from stdout."""
+    try:
+        pidfile = os.path.join(tempfile.gettempdir(),
+                               "hb-69b28-sleeper-%d.pid" % os.getpid())
+        pidfile_posix = Path(pidfile).as_posix()
+        devnull = open(os.devnull, "wb")
+        try:
+            proc = subprocess.Popen(
+                [find_bash(), "-c",
+                 "sleep %d >/dev/null 2>&1 & echo $! > '%s'"
+                 % (seconds, pidfile_posix)],
+                stdin=subprocess.DEVNULL, stdout=devnull,
+                stderr=subprocess.STDOUT)
+        finally:
+            devnull.close()
+        proc.wait(timeout=30)
+        if proc.returncode != 0:
+            return ""
+        with open(pidfile, "r", encoding="ascii", errors="replace") as fh:
+            pid = fh.read().strip()
+        try:
+            os.unlink(pidfile)
+        except OSError:
+            pass
+        if pid.isdigit():
+            return pid
+    except Exception:
+        pass
+    return ""
+
+
+def _msys_kill(pid):
+    try:
+        proc = subprocess.run([find_bash(), "-c", "kill %s" % pid],
+                              capture_output=True, text=True, timeout=30)
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def _msys_pid_alive(pid):
+    try:
+        proc = subprocess.run([find_bash(), "-c", "kill -0 %s" % pid],
+                              capture_output=True, text=True, timeout=30)
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def s32_concurrency_lock(ws, rep):
+    """STEP 69B.2.8 objective 1: two concurrent installation attempts are
+    serialised by ONE directory lock. A LIVE holder => the next run REFUSES
+    (never races, never reconciles the live holder's staging directory); a
+    DEAD holder => stale lock taken over (this closes the cross-run timeout
+    race: an orphaned remote bootstrap from a timed-out SSH session still
+    holds the lock, so the next run refuses instead of deleting its stage);
+    malformed / missing holder records => refuse fail closed; a successful
+    run releases the lock."""
+    sid = "S32"
+    ws.build_stage()
+    lock_dir = ws.root / "var" / "tmp" / ".ab-di-stage-lock.d"
+    # An attributable residual from a "previous run" coexists with the lock
+    # throughout: the refused run must not reconcile anything; the takeover
+    # run must reconcile it safely.
+    residual = _seed_residual_stage(ws, "ab-di-stage-20261219000000",
+                                    shape=True, stat_uid="0", marker=True)
+    holder_pid = _spawn_sleeper(120)
+    live_ok = bool(holder_pid) and _msys_pid_alive(holder_pid)
+    if live_ok:
+        # 1. LIVE holder => refuse.
+        lock_dir.mkdir(parents=True)
+        holder_stage = ws.root / "var" / "tmp" / "ab-di-stage-20261220120000"
+        holder_stage.mkdir(parents=True)
+        write_text(lock_dir / "holder",
+                   "pid=%s\nstage=%s\nutc=2026-12-20T12:00:00Z\n"
+                   % (holder_pid, holder_stage.as_posix()))
+        rc, out = ws.run("apply")
+        rep.add(sid, "live-holder-refused", G, rc != 0
+                and "another installation is ACTIVE" in out, "rc=%d" % rc)
+        rep.add(sid, "refused-run-reconciles-nothing", G, residual.exists(),
+                "the refused run must never touch residual staging")
+        _msys_kill(holder_pid)
+        time.sleep(1.0)
+    else:
+        rep.add(sid, "live-holder-refused", S, True,
+                "MSYS sleeper unavailable on this host; the fail-closed lock "
+                "branch is proven by the malformed/missing-holder tests below")
+    # 2. DEAD holder (or no lock at all) => the run proceeds; when the lock
+    #    was held by the killed sleeper the takeover must be logged and the
+    #    attributable residual reconciled.
+    rc, out = ws.run("apply")
+    rep.require(sid, "post-live-holder-apply-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc == 0:
+        if live_ok:
+            rep.add(sid, "stale-takeover-logged", G,
+                    "stale installation lock detected" in out, "")
+            rep.add(sid, "lock-released-after-success", G,
+                    not lock_dir.exists(), "")
+            rep.add(sid, "residual-reconciled-after-takeover", G,
+                    not residual.exists(),
+                    "cross-run timeout race closed: the orphaned holder's "
+                    "stage is reconciled only after its liveness check fails")
+        else:
+            rep.add(sid, "stale-takeover-logged", S, True,
+                    "no live holder was seeded; takeover branch unexercised "
+                    "in this environment")
+    # 3. Malformed holder record => refuse fail closed.
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    write_text(lock_dir / "holder", "pid=NOT-A-PID\nstage=/whatever\n")
+    rc, out = ws.run("apply")
+    rep.add(sid, "malformed-holder-refused", G, rc != 0
+            and "missing/malformed" in out, "rc=%d" % rc)
+    # 4. Missing holder file => refuse fail closed (identity cannot be
+    #    established => never guess).
+    os.unlink(str(lock_dir / "holder"))
+    rc, out = ws.run("apply")
+    rep.add(sid, "missing-holder-refused", G, rc != 0
+            and "missing/malformed" in out, "rc=%d" % rc)
+
+
+def s33_status_two_axes(ws, rep):
+    """STEP 69B.2.8 objective 4: status evaluates the TWO axes independently
+    and never reports success without evidence:
+      * structurally invalid manifest (missing installationComplete) +
+        residual staging            -> UNKNOWN, exit 1; residual SURVIVES
+                                      (status removes nothing);
+      * installer state files, no manifest -> INTERRUPTED-BEFORE-ATTRIBUTION;
+      * state dir present but holding no installer state (only a leftover
+        backups directory)          -> NOT-INSTALLED -> CONSISTENT;
+      * after a successful apply    -> INSTALLED-VERIFIED, CONSISTENT;
+      * after a successful rollback -> PARTIALLY-INSTALLED, exit 1;
+      * repeated status is idempotent and creates no lock/stage/state
+        artifacts of its own."""
+    sid = "S33"
+    ws.build_stage()
+    state_dir = ws.root / "var" / "lib" / "ab-disk-analyzer-installer"
+    # 1. Structurally invalid manifest + attributable residual -> UNKNOWN.
+    state_dir.mkdir(parents=True)
+    write_text(state_dir / "manifest.json",
+               json.dumps(_empty_attribution_manifest(), indent=2,
+                         sort_keys=True))
+    residual = _seed_residual_stage(ws, "ab-di-stage-20261220060000",
+                                    shape=True, stat_uid="0", marker=True)
+    rc, out = ws.run("status")
+    rep.add(sid, "invalid-manifest-unknown", G, rc == 1
+            and "STATUS: UNKNOWN" in out, "rc=%d" % rc)
+    rep.add(sid, "status-never-removes-residual", G, residual.exists(),
+            "the read-only census never reconciles")
+    rep.add(sid, "residual-census-reported", G,
+            "residual transfer-staging directories: 1 found, 1 attributable"
+            in out, "")
+    # 2. Installer state files but NO manifest -> INTERRUPTED-BEFORE-
+    #    ATTRIBUTION (never CONSISTENT).
+    os.unlink(str(state_dir / "manifest.json"))
+    write_text(state_dir / "accounts-created", "abresults\n")
+    rc, out = ws.run("status")
+    rep.add(sid, "interrupted-before-attribution", G, rc == 1
+            and "STATUS: INTERRUPTED-BEFORE-ATTRIBUTION" in out, "rc=%d" % rc)
+    # 3. State directory present but holding NO installer state (only a
+    #    leftover backups directory - BACKUP_ROOT lives under the state dir
+    #    and survives cleanup) -> NOT-INSTALLED -> CONSISTENT.
+    os.unlink(str(state_dir / "accounts-created"))
+    (state_dir / "backups" / "old-run").mkdir(parents=True)
+    rc, out = ws.run("status")
+    rep.add(sid, "empty-state-dir-not-installed", G, rc == 0
+            and "STATUS: CONSISTENT" in out
+            and "installation completion axis: NOT-INSTALLED" in out,
+            "rc=%d" % rc)
+    # 4. After a successful apply: INSTALLED-VERIFIED (evidence-based).
+    rc, out = ws.run("apply")
+    rep.require(sid, "apply-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    rc, out = ws.run("status")
+    rep.add(sid, "installed-verified-axis", G, rc == 0
+            and "STATUS-AXIS-B (installation completion): INSTALLED-VERIFIED"
+            in out and "STATUS: CONSISTENT" in out, "rc=%d" % rc)
+    # 5. After a successful rollback: PARTIALLY-INSTALLED, exit 1 - a
+    #    successful diagnostic never implies a successful installation.
+    rc, out = ws.run("rollback")
+    rep.require(sid, "rollback-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc == 0:
+        rc, out = ws.run("status")
+        rep.add(sid, "post-rollback-partially-installed", G, rc == 1
+                and "STATUS-AXIS-B (installation completion): "
+                    "PARTIALLY-INSTALLED" in out, "rc=%d" % rc)
+        # 6. Repeated status is idempotent and creates no artifacts. The
+        #    state dir legitimately ALREADY holds apply/rollback state files
+        #    here, so the invariant is the DELTA across a status run, not
+        #    emptiness.
+        before_status_state = (sorted(os.listdir(str(state_dir)))
+                               if state_dir.is_dir() else [])
+        rc2, out2 = ws.run("status")
+        rep.add(sid, "status-idempotent", G, rc2 == rc, "rc=%d vs %d" % (rc2, rc))
+        after_tmp = sorted(os.listdir(str(ws.root / "var" / "tmp")))
+        rep.add(sid, "no-lock-no-stage-after-status-cycle", G,
+                not [f for f in after_tmp
+                     if f.startswith("ab-di-stage-")
+                     or f == ".ab-di-stage-lock.d"], str(after_tmp))
+        after_state = sorted(os.listdir(str(state_dir))) if state_dir.is_dir() else []
+        added_by_status = [f for f in after_state if f not in before_status_state]
+        rep.add(sid, "status-created-no-state-files", G, not added_by_status,
+                str(added_by_status))
+
+
+def s34_manifest_preservation(ws, rep):
+    """STEP 69B.2.8 objective 5: do_apply must never destroy existing
+    recovery attribution. FRESH / RECOVERY / REINSTALL are classified
+    explicitly; the previous manifest is preserved as a single-generation
+    0600 archive before any overwrite; apply REFUSES over unresolved
+    recovery evidence and over a non-empty rollback-failure log, and
+    repeated refusals leave the evidence byte-identical."""
+    sid = "S34"
+    ws.build_stage()
+    state_dir = ws.root / "var" / "lib" / "ab-disk-analyzer-installer"
+    # 1. Fresh classification on a pristine host.
+    rc, out = ws.run("apply")
+    rep.require(sid, "first-apply-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    rep.add(sid, "fresh-classification", G,
+            "installation classification: FRESH" in out, "")
+    # 2. Re-installation: REINSTALL + the previous manifest preserved.
+    rc, out = ws.run("apply")
+    rep.require(sid, "second-apply-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc == 0:
+        rep.add(sid, "reinstall-classification", G,
+                "installation classification: REINSTALL" in out, "")
+        pre = state_dir / "manifest-preapply.json"
+        rep.add(sid, "preapply-manifest-preserved", G, pre.is_file(), "")
+        if pre.is_file():
+            try:
+                doc = json.loads(pre.read_text(encoding="utf-8"))
+                rep.add(sid, "preapply-manifest-identity", G,
+                        doc.get("host") == HB_HOST, str(doc.get("host")))
+            except ValueError as exc:
+                rep.add(sid, "preapply-manifest-parseable", G, False, str(exc))
+    # 3. Interrupted state (state dir + state files, NO manifest) ->
+    #    RECOVERY classification, and the recovery apply succeeds.
+    os.unlink(str(state_dir / "manifest.json"))
+    os.unlink(str(state_dir / "apply-complete"))
+    os.unlink(str(state_dir / "manifest-preapply.json"))
+    rc, out = ws.run("apply")
+    rep.add(sid, "recovery-classification", G,
+            "installation classification: RECOVERY" in out, "")
+    rep.add(sid, "recovery-apply-succeeds", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    # 4. Unresolved recovery evidence => apply REFUSES, repeatedly, with the
+    #    evidence preserved byte-identical.
+    ev = state_dir / "recovery-evidence-20261220T120000Z.txt"
+    write_text(ev, "EVIDENCE LINE 1\nEVIDENCE LINE 2\n")
+    sha_before = sha256_file(str(ev))
+    for i in (1, 2):
+        rc, out = ws.run("apply")
+        rep.add(sid, "refuses-over-evidence-run%d" % i, G, rc != 0
+                and "unresolved recovery evidence present" in out, "rc=%d" % rc)
+        rep.add(sid, "evidence-byte-identical-run%d" % i, G,
+                ev.is_file() and sha256_file(str(ev)) == sha_before, "")
+    # 5. Non-empty rollback-failure log => apply REFUSES too.
+    os.unlink(str(ev))
+    write_text(state_dir / "rollback-failures",
+               "inject: end-state not confirmed\n")
+    rc, out = ws.run("apply")
+    rep.add(sid, "refuses-over-rollback-failures", G, rc != 0
+            and "unresolved rollback failures" in out, "rc=%d" % rc)
+    # 6. Deliberate resolution => apply proceeds again (the refusal is a
+    #    gate, not a dead end).
+    os.unlink(str(state_dir / "rollback-failures"))
+    rc, out = ws.run("apply")
+    rep.add(sid, "apply-proceeds-after-resolution", G, rc == 0, "rc=%d" % rc)
+
+
+def s35_attribution_strictness(ws, rep):
+    """STEP 69B.2.8 objective 2: residual attribution is strict - a residual
+    is removed ONLY when every rule positively confirms it, and anything
+    ambiguous is preserved and reported:
+      * positive control: a fully attributable residual IS reconciled;
+      * unexpected additional top-level contents => preserved;
+      * marker not bound to the directory-name suffix => preserved;
+      * mode outside the wrapper-producible shapes => preserved;
+      * non-root ownership => preserved;
+      * symlink substitution => preserved (platform permitting);
+      * mount-boundary (st_dev) check: SIMULATED on a single-filesystem
+        test root (fails closed when it cannot be established)."""
+    sid = "S35"
+    ws.build_stage()
+    # Positive control: fully attributable (name, root owner, mode 700, exact
+    # shape, per-run marker) => reconciled by the apply below.
+    good = _seed_residual_stage(ws, "ab-di-stage-20261220000001",
+                                shape=True, stat_uid="0", marker=True)
+    # 1. Unexpected additional top-level content.
+    extra = _seed_residual_stage(ws, "ab-di-stage-20261220000002",
+                                 shape=True, stat_uid="0", marker=True)
+    write_text(extra / "unexpected.txt", "UNEXPECTED\n")
+    # 2. Marker whose first line does not bind to the name suffix.
+    wrong_marker = _seed_residual_stage(ws, "ab-di-stage-20261220000003",
+                                        shape=True, stat_uid="0", marker=True)
+    write_text(wrong_marker / ".ab-stage-marker",
+               "ab-di-stage v1 WRONGSUFFIX\n")
+    # 3. Mode outside the wrapper-producible shapes {700,750,755,770}.
+    bad_mode = _seed_residual_stage(ws, "ab-di-stage-20261220000004",
+                                    shape=True, stat_uid="0", marker=True)
+    _seed_stat_override(ws, bad_mode.as_posix(), "0", "0", "777",
+                        "root", "root")
+    # 4. Non-root ownership (numeric uid 1000).
+    bad_owner = _seed_residual_stage(ws, "ab-di-stage-20261220000005",
+                                     shape=True, stat_uid="1000", marker=True)
+    # 5. Symlink substitution (platform permitting).
+    sym = ws.root / "var" / "tmp" / "ab-di-stage-20261220000006"
+    sym_target = ws.root / "sym-target"
+    sym_target.mkdir(exist_ok=True)
+    symlink_made = False
+    try:
+        os.symlink(str(sym_target), str(sym))
+        symlink_made = os.path.islink(str(sym))
+    except OSError:
+        symlink_made = False
+    rc, out = ws.run("apply")
+    rep.require(sid, "apply-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    rep.add(sid, "positive-control-reconciled", G, not good.exists(),
+            "the positively attributable residual IS removed")
+    rep.add(sid, "extra-content-preserved", G, extra.is_dir(),
+            "unexpected additional contents disqualify attribution")
+    rep.add(sid, "wrong-marker-preserved", G, wrong_marker.is_dir(),
+            "a marker not bound to the name suffix disqualifies attribution")
+    rep.add(sid, "wrong-mode-preserved", G, bad_mode.is_dir(),
+            "mode 777 is not a wrapper-producible shape")
+    rep.add(sid, "wrong-owner-preserved", G, bad_owner.is_dir(),
+            "non-root ownership disqualifies attribution")
+    warnings = out.count("could NOT be attributed")
+    expected_warnings = 4 + (1 if symlink_made else 0)
+    rep.add(sid, "preservation-warnings-logged", G,
+            warnings >= expected_warnings,
+            "%d warnings (expected >= %d)" % (warnings, expected_warnings))
+    if symlink_made:
+        rep.add(sid, "symlink-substitution-preserved", G, sym.is_symlink(),
+                "a symlinked residual is never followed or removed")
+    else:
+        rep.add(sid, "symlink-substitution-preserved", S, True,
+                "platform cannot create a symlink here; the [ -L ] guard in "
+                "stage_dir_attributable is the same fail-closed branch")
+    rep.add(sid, "mount-boundary-check-simulated", S, True,
+            "a single-filesystem temp root cannot express a real mount "
+            "boundary; the st_dev equality check fails closed (NOT "
+            "attributable) when it cannot be established, and same-filesystem "
+            "attribution is positively proven by the positive control")
+
+
 SCENARIOS = [
     ("S1", "clean install -> rollback -> repeated rollback -> cleanup", s1_clean_lifecycle),
     ("S2", "install over pre-existing files/identities/units", s2_install_over_preexisting),
@@ -1960,8 +2448,13 @@ SCENARIOS = [
     ("S26", "pre-existing ACL entry without effective traversal -> fail closed", s26_acl_without_effective_traversal),
     ("S27", "pre-existing ACL entry granting excessive access -> fail closed", s27_acl_granting_excessive_access),
     ("S28", "interrupted-installation recovery: empty attribution + residual staging attribution (STEP 69B.2.7)", s28_interrupted_install_recovery),
-    ("S29", "status-mode verdicts: CONSISTENT / INCOMPLETE / UNKNOWN (STEP 69B.2.7)", s29_status_mode_verdicts),
+    ("S29", "status-mode verdicts: CONSISTENT / INCOMPLETE / UNKNOWN / INTERRUPTED-BEFORE-ATTRIBUTION (STEP 69B.2.7/69B.2.8)", s29_status_mode_verdicts),
     ("S30", "installer state directory protection: unexpected objects refused (STEP 69B.2.7)", s30_state_dir_protection),
+    ("S31", "active staging protection: executing stage never deleted; legacy/unrelated preserved (STEP 69B.2.8)", s31_active_staging_protection),
+    ("S32", "installation concurrency lock: live-holder refusal, stale takeover, malformed/missing holder refusal (STEP 69B.2.8)", s32_concurrency_lock),
+    ("S33", "status two axes: UNKNOWN / INTERRUPTED-BEFORE-ATTRIBUTION / NOT-INSTALLED / INSTALLED-VERIFIED / PARTIALLY-INSTALLED (STEP 69B.2.8)", s33_status_two_axes),
+    ("S34", "manifest preservation: FRESH/RECOVERY/REINSTALL classification, pre-apply archive, refusal over unresolved recovery state (STEP 69B.2.8)", s34_manifest_preservation),
+    ("S35", "residual attribution strictness: extra contents / wrong marker / wrong mode / wrong owner / symlink preserved; positive control reconciled (STEP 69B.2.8)", s35_attribution_strictness),
 ]
 
 OUTSTANDING = [
