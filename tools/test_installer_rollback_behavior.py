@@ -40,6 +40,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -106,7 +107,8 @@ STATE_FILES = [
     "accounts-created", "groups-created", "memberships-added",
     "files-installed", "new-files", "replaced-files", "preexisting-paths",
     "file-hashes", "dirs-created", "acls-added", "units-installed",
-    "units-enabled", "unit-original-state", "baseline-backup", "last-backup",
+    "units-enabled", "unit-original-state", "rollback-failures",
+    "baseline-backup", "last-backup",
 ]
 
 G, S, O = "GENUINE", "SIMULATED", "OUTSTANDING"
@@ -806,6 +808,221 @@ def s8_cleanup_refusal(ws, rep):
             str(ws.backups()))
 
 
+def s9_rollback_failure_injection(ws_factory, rep):
+    """STEP 69B.2.4 item 2: failure injection on REQUIRED RESTORATION
+    operations during ROLLBACK (apply is always clean; AB_RB_FAIL is set only
+    on the rollback invocation). For each injected operation the installer
+    must: collect the failure in the durable rollback-failure log, exit
+    non-zero, preserve recovery evidence and installer state, CONTINUE every
+    independent recovery action (one phase failing never aborts the others),
+    and refuse cleanup while the failures are unresolved. After operator-style
+    resolution (evidence removed deliberately) a clean rollback + cleanup must
+    succeed again."""
+    # "setfacl:after:2" targets the phase-5 revocation specifically: preflight
+    # makes exactly TWO setfacl calls (the capability probe -m, then -b), both
+    # allowed; every later setfacl call (the phase-5 -x revocations) fails.
+    # "setfacl:always" would fail-closed at preflight instead, which is correct
+    # behaviour but never reaches the required restoration operation.
+    rules = [
+        ("systemctl", "always", "unit stop/disable/start restoration"),
+        ("gpasswd", "always", "membership revocation"),
+        ("userdel", "always", "account deletion"),
+        ("groupdel", "always", "group deletion"),
+        ("setfacl", "after:2", "traverse-ACL revocation"),
+    ]
+    for cmd, mode, what in rules:
+        sid = "S9-" + cmd
+        ws = ws_factory(sid)
+        try:
+            ws.build_stage()
+            rc, out = ws.run("apply")
+            rep.require(sid, "apply-rc0", G, rc == 0, "rc=%d" % rc)
+            if rc != 0:
+                print(out[-2000:])
+                continue
+            rc, out = ws.run("rollback", fail="%s:%s" % (cmd, mode))
+            rep.add(sid, "rollback-fails[%s]" % cmd, G, rc != 0,
+                    "rc=%d (injected: %s)" % (rc, what))
+            fails = ws.state_lines("rollback-failures")
+            rep.add(sid, "failure-log-durable[%s]" % cmd, G, bool(fails),
+                    "%d entr(y/ies)" % len(fails))
+            rep.add(sid, "failure-log-names-operation[%s]" % cmd, G,
+                    any(cmd in f for f in fails),
+                    (fails[0] if fails else "<empty>")[:120])
+            rep.add(sid, "evidence-preserved[%s]" % cmd, G,
+                    len(ws.evidence()) >= 1, str(ws.evidence()))
+            rep.add(sid, "state-preserved[%s]" % cmd, G,
+                    os.path.exists(ws.spath("manifest.json")), "")
+            rc, out = ws.run("cleanup", timeout=300)
+            rep.add(sid, "cleanup-refuses-unresolved[%s]" % cmd, G, rc != 0,
+                    "rc=%d" % rc)
+            # Independence: the OTHER restoration phases still completed even
+            # though this one was injected to fail.
+            pw = ws.fake_passwd()
+            gp = ws.fake_groups()
+            if cmd == "systemctl":
+                # identities + memberships were still cleaned up
+                indep = ("abdeploy" not in pw
+                         and "abdeploy" not in gp.get(ABRELEASE_GROUP, {}).get("members", []))
+            elif cmd in ("gpasswd", "userdel"):
+                # the account was still deleted despite this phase failing
+                indep = "abdeploy" not in pw
+            elif cmd == "groupdel":
+                indep = "abdeploy" not in pw and ABRELEASE_GROUP not in gp
+            else:  # setfacl: phase 5 failed, phase 6 still ran
+                indep = "abdeploy" not in pw
+            rep.add(sid, "independent-recovery-continued[%s]" % cmd, G, indep,
+                    "passwd=%s groups=%s" % (sorted(pw), sorted(gp)))
+            # Repair chain: operator resolves (evidence removed deliberately),
+            # then a clean rollback + cleanup must succeed.
+            for ev in ws.evidence():
+                os.unlink(str(ws.root / "var/lib/ab-disk-analyzer-installer" / ev))
+            rc, out = ws.run("rollback")
+            rep.add(sid, "repair-rollback-rc0[%s]" % cmd, G, rc == 0, "rc=%d" % rc)
+            if rc != 0:
+                print(out[-2000:])
+                continue
+            rep.add(sid, "repair-clears-failure-log[%s]" % cmd, G,
+                    not ws.state_lines("rollback-failures"), "")
+            rc, out = ws.run("cleanup", timeout=300)
+            rep.require(sid, "cleanup-after-resolution-rc0", G, rc == 0, "rc=%d" % rc)
+            if rc != 0:
+                print(out[-2000:])
+                continue
+            remaining = [f for f in STATE_FILES if os.path.exists(ws.spath(f))]
+            rep.add(sid, "cleanup-removed-state[%s]" % cmd, G, not remaining,
+                    str(remaining))
+        finally:
+            ws.remove()
+
+    # Control A: the new verification gate must not break a CLEAN rollback
+    # (expected absence is confirmed, never assumed, and never failed).
+    ws = ws_factory("S9-control")
+    try:
+        ws.build_stage()
+        rc, out = ws.run("apply")
+        rep.require("S9-control", "apply-rc0", G, rc == 0, "rc=%d" % rc)
+        if rc != 0:
+            print(out[-2000:])
+        else:
+            for i in (1, 2):
+                rc, out = ws.run("rollback")
+                rep.add("S9-control", "clean-rollback-%d-rc0" % i, G, rc == 0,
+                        "rc=%d" % rc)
+                if rc != 0:
+                    print(out[-2000:])
+                    break
+            rep.add("S9-control", "clean-rollback-empty-failure-log", G,
+                    not ws.state_lines("rollback-failures"), "")
+    finally:
+        ws.remove()
+
+    # Control B: phase-U reordering must still restore the ORIGINAL enabled
+    # state of a pre-enabled unit (positive end-state verification, not an
+    # assumption).
+    ws = ws_factory("S9-unitstate")
+    try:
+        seed_preexisting(ws, enabled_service=True, seed_identities=False)
+        ws.build_stage()
+        rc, out = ws.run("apply")
+        rep.require("S9-unitstate", "apply-rc0", G, rc == 0, "rc=%d" % rc)
+        if rc != 0:
+            print(out[-2000:])
+        else:
+            rc, out = ws.run("rollback")
+            rep.require("S9-unitstate", "rollback-rc0", G, rc == 0, "rc=%d" % rc)
+            if rc == 0:
+                en = ws.systemd_enabled()
+                rep.add("S9-unitstate", "original-unit-state-restored", G,
+                        en == {UNIT_SERVICE}, str(sorted(en)))
+    finally:
+        ws.remove()
+
+
+# ------------------------------------------------------------------ S10 (ACL)
+def _sanitize_path(p):
+    """Mirror of rollback_harness_stubs._sanitize (the ACL substitute store
+    filename = every non-alphanumeric character of the path string -> '_')."""
+    return re.sub(r"[^A-Za-z0-9]", "_", p)
+
+
+def _seed_acl_store(ws, path_posix, entries):
+    """Seed the harness ACL substitute store (HB_STATE/fakeacls/) for one
+    relocated path: one entry per line, exactly the getfacl text format the
+    bootstrap records via record_preexisting_attr."""
+    d = ws.state / "fakeacls"
+    d.mkdir(exist_ok=True)
+    write_text(d / _sanitize_path(path_posix),
+               "".join(e + "\n" for e in entries))
+
+
+def _read_acl_store(ws, path_posix):
+    p = ws.state / "fakeacls" / _sanitize_path(path_posix)
+    return read_lines(p)
+
+
+def s10_acl_restoration(ws, rep):
+    """STEP 69B.2.4 item 2: original ACLs are restored and verified where
+    previously recorded - for a REPLACED file and for a PRE-EXISTING managed
+    DIRECTORY (the requests dir, whose ACLs the apply-time normalisation
+    destroys). End-state oracle: the harness ACL substitute store."""
+    sid = "S10"
+    ws.build_stage()
+    file_acl = ["user::rw-", "group:abrelease-read:--x"]
+    dir_acl = ["user::rwx", "group::r-x", "other::---"]
+    seed_preexisting(ws, scripts_files={"ab_server_contract.py": "# original\n"})
+    req = ws.root / "srv/sftp/abdeploy/staging/disk-analyzer/requests"
+    req.mkdir(parents=True, exist_ok=True)
+    fpath = (ws.root / "opt/abservers/scripts/ab_server_contract.py").as_posix()
+    _seed_acl_store(ws, fpath, file_acl)
+    _seed_acl_store(ws, req.as_posix(), dir_acl)
+
+    rc, out = ws.run("apply")
+    rep.require(sid, "apply-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    recs = [l.split("|", 5) for l in ws.state_lines("preexisting-paths")]
+    # The pre-existing DIRECTORY ACL was recorded (field 6), not destroyed
+    # unrecorded by the normalisation.
+    drec = [p for p in recs if len(p) >= 6 and p[0] == req.as_posix()]
+    rep.add(sid, "preexisting-dir-acl-recorded", G,
+            bool(drec) and [e for e in drec[0][5].split(";") if e] == dir_acl,
+            "records=%d" % len(drec))
+    # The replaced FILE's recorded ACL column matches the seeded original.
+    frec = [p for p in recs if len(p) >= 6 and p[0] == fpath]
+    rep.add(sid, "preexisting-file-acl-recorded", G,
+            bool(frec) and [e for e in frec[0][5].split(";") if e] == file_acl,
+            "records=%d" % len(frec))
+    # Apply-time normalisation left only its default entry on the directory.
+    rep.add(sid, "apply-normalised-store", G,
+            _read_acl_store(ws, req.as_posix()) == ["g::r--"],
+            str(_read_acl_store(ws, req.as_posix())))
+
+    rc, out = ws.run("rollback")
+    rep.require(sid, "rollback-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    rep.add(sid, "rollback-empty-failure-log", G,
+            not ws.state_lines("rollback-failures"), "")
+    # ACLs restored AND verified: end state equals the recorded original for
+    # both the replaced file and the pre-existing directory.
+    rep.add(sid, "file-acl-restored", G,
+            _read_acl_store(ws, fpath) == file_acl,
+            str(_read_acl_store(ws, fpath)))
+    rep.add(sid, "dir-acl-restored", G,
+            _read_acl_store(ws, req.as_posix()) == dir_acl,
+            str(_read_acl_store(ws, req.as_posix())))
+
+    # Idempotence: a second rollback leaves the same restored end state.
+    rc2, _ = ws.run("rollback")
+    rep.add(sid, "second-rollback-rc0", G, rc2 == 0, "rc=%d" % rc2)
+    rep.add(sid, "second-rollback-acls-stable", G,
+            _read_acl_store(ws, fpath) == file_acl
+            and _read_acl_store(ws, req.as_posix()) == dir_acl, "")
+
+
 SCENARIOS = [
     ("S1", "clean install -> rollback -> repeated rollback -> cleanup", s1_clean_lifecycle),
     ("S2", "install over pre-existing files/identities/units", s2_install_over_preexisting),
@@ -815,6 +1032,8 @@ SCENARIOS = [
     ("S6", "unexpected modification -> fail closed, repair -> success", s6_unexpected_modification),
     ("S7", "repeated rollback idempotence (x3)", s7_repeated_rollback),
     ("S8", "cleanup refuses while recovery evidence exists", s8_cleanup_refusal),
+    ("S9", "rollback-time failure injection per required restoration op (5 rules + controls)", s9_rollback_failure_injection),
+    ("S10", "original ACL restoration: replaced file + pre-existing directory ACLs", s10_acl_restoration),
 ]
 
 OUTSTANDING = [
@@ -867,7 +1086,7 @@ def main():
                 fn(factory, rep)
                 for ws in made:
                     ws.remove()
-            elif fn is s5_missing_damaged_backup:
+            elif fn is s5_missing_damaged_backup or fn is s9_rollback_failure_injection:
                 made = []
 
                 def factory(s, _made=made):

@@ -334,6 +334,114 @@ classify_and_record_file() {
     fi
 }
 
+# --- rollback failure collection (STEP 69B.2.4 item 2) ---------------------
+# Required restoration operations in do_rollback must NEVER suppress errors
+# with "|| true". Instead every required operation is attempted, its end state
+# is verified against the recorded expectation, and any operation whose end
+# state cannot be positively confirmed (or is confirmed wrong) is recorded in
+# a durable failure log. An incomplete rollback exits non-zero and preserves
+# this log plus the recovery-evidence file; cleanup refuses to destroy state
+# while failure evidence exists.
+RB_FAILLOG="$STATE_DIR/rollback-failures"
+
+rb_fail() {
+    # rb_fail <operation> <detail>  - record a required-restoration failure
+    echo "$1: $2" >> "$RB_FAILLOG"
+    echo "[bootstrap][FAIL] rollback restoration failure: $1: $2" >&2
+}
+
+rb_trim() { echo "$1" | tr -d '[:space:]'; }
+
+rb_verify_unit_state() {
+    # rb_verify_unit_state <operation> <query-action> <expected> <unit>
+    # Positive end-state verification for a required unit operation. The query
+    # itself can fail under failure injection; an indeterminate query result
+    # (empty output) is a FAILURE, never a silent pass (fail closed).
+    op="$1"; action="$2"; want="$3"; unit="$4"
+    out="$(systemctl "$action" "$unit" 2>/dev/null)"
+    st="$(rb_trim "$out")"
+    if [ "$st" = "$want" ]; then
+        return 0
+    fi
+    rb_fail "$op" "end-state not confirmed: systemctl $action $unit reports '$st' (expected '$want')"
+    return 1
+}
+
+rb_verify_start_state() {
+    # rb_verify_start_state <operation> <unit>
+    # A Type=oneshot unit that completed successfully is INACTIVE by design,
+    # so "active" cannot be required as the end state of `systemctl start`.
+    # Fail-closed rule: the query must return a DETERMINATE state (active or
+    # inactive); empty (injected/indeterminate) or 'failed' is a failure.
+    op="$1"; unit="$2"
+    out="$(systemctl is-active "$unit" 2>/dev/null)"
+    st="$(rb_trim "$out")"
+    case "$st" in
+        active|inactive) return 0 ;;
+        *) rb_fail "$op" "end-state indeterminate after start restoration: '$st'"
+           return 1 ;;
+    esac
+}
+
+rb_verify_absent() {
+    # rb_verify_absent <operation> <db> <key>
+    # Confirms an expected ABSENCE (account/group already gone, e.g. from an
+    # earlier rollback - idempotence) instead of assuming it. getent exit 2 =
+    # not found (expected absence confirmed); 0 = still present (failure);
+    # any other status = indeterminate (failure, fail closed).
+    op="$1"; db="$2"; key="$3"
+    getent "$db" "$key" >/dev/null 2>&1
+    grc=$?
+    case "$grc" in
+        0) rb_fail "$op" "identity still present after required removal: $db $key" ;;
+        2) : ;;
+        *) rb_fail "$op" "absence query indeterminate (getent rc=$grc): $db $key" ;;
+    esac
+}
+
+rb_verify_membership_gone() {
+    # rb_verify_membership_gone <operation> <user> <group>
+    # Confirms the membership revocation by end state: the user must no longer
+    # list the group. A failing query (injection) is indeterminate = failure.
+    # An absent user is an expected absence (confirmed, not assumed).
+    op="$1"; user="$2"; grp="$3"
+    if ! id "$user" >/dev/null 2>&1; then
+        log "membership subject absent (expected absence): $user"
+        return 0
+    fi
+    grp_list="$(id -nG "$user" 2>/dev/null)"
+    idrc=$?
+    if [ "$idrc" -ne 0 ]; then
+        rb_fail "$op" "membership query failed (id rc=$idrc): $user"
+        return 1
+    fi
+    if echo "$grp_list" | tr ' ' '\n' | grep -qx "$grp"; then
+        rb_fail "$op" "membership still present after revocation: $user -> $grp"
+        return 1
+    fi
+    return 0
+}
+
+rb_verify_acl_revoked() {
+    # rb_verify_acl_revoked <operation> <path>
+    # Confirms the traverse-ACL revocation by end state. A real getfacl prints
+    # the long form (group:name:...); the harness stub echoes the short form
+    # (g:name:...); both shapes are accepted. A failing/indeterminate query is
+    # a failure (fail closed), never a silent pass.
+    op="$1"; p="$2"
+    acl_out="$(getfacl -p "$p" 2>/dev/null)"
+    acl_rc=$?
+    if [ "$acl_rc" -ne 0 ]; then
+        rb_fail "$op" "end-state query failed (getfacl rc=$acl_rc): $p"
+        return 1
+    fi
+    if echo "$acl_out" | grep -q -e "^g:$ABRELEASE_GROUP:" -e "^group:$ABRELEASE_GROUP:"; then
+        rb_fail "$op" "ACL entry still present after revocation: $p"
+        return 1
+    fi
+    return 0
+}
+
 # --- positive host identification (re-verified on the host itself) ---------
 identify_host() {
     hn="$(hostname 2>/dev/null | tr -d '\r')"
@@ -550,6 +658,17 @@ create_directories() {
             install -d -m 2750 -o abdeploy -g "$ABRELEASE_GROUP" "$REQUESTS_DIR" || die "cannot create requests dir"
             echo "$REQUESTS_DIR" >> "$STATE_DIR/dirs-created"
             log "created $REQUESTS_DIR (2750 abdeploy:$ABRELEASE_GROUP setgid)"
+        fi
+        # STEP 69B.2.4 item 2: the normalisation below DESTROYS any
+        # pre-existing ACLs on the requests directory (the setfacl -b).
+        # Record them FIRST so rollback can restore and verify them
+        # ("including pre-existing directory ACLs"). Only a directory that
+        # PRE-EXISTED before any installer run is recorded - a directory the
+        # installer created itself has no original ACLs to restore (rollback
+        # phase 4 removes it when empty).
+        if [ -d "$REQUESTS_DIR" ] \
+                && ! grep -qxF "$REQUESTS_DIR" "$STATE_DIR/dirs-created" 2>/dev/null; then
+            record_preexisting_attr "$REQUESTS_DIR"
         fi
         # Normalise the directory inode (idempotent; never loosens access):
         setfacl -b "$REQUESTS_DIR" 2>/dev/null || true
@@ -939,7 +1058,7 @@ rollback_evidence() {
         for f in accounts-created groups-created memberships-added files-installed \
                  new-files replaced-files preexisting-paths file-hashes dirs-created \
                  acls-added units-installed units-enabled unit-original-state \
-                 baseline-backup last-backup; do
+                 rollback-failures baseline-backup last-backup; do
             echo "--- state file: $f ---"
             cat "$STATE_DIR/$f" 2>/dev/null || true
         done
@@ -957,6 +1076,48 @@ do_rollback() {
     trap 'rc=$?; if [ "$rc" -ne 0 ]; then rollback_evidence "$rc"; fi' EXIT
     preflight
     [ -f "$MANIFEST" ] || die "no installer manifest found; refusing to roll back state we cannot attribute"
+
+    # STEP 69B.2.4 item 2: every rollback attempt starts with a FRESH durable
+    # failure log. Required restoration operations never suppress errors with
+    # "|| true"; each one is attempted, its end state verified, and anything
+    # that cannot be positively confirmed is collected here. An incomplete
+    # rollback exits non-zero (final gate below) and the EXIT trap preserves
+    # recovery evidence; cleanup refuses to destroy state while evidence exists.
+    : > "$RB_FAILLOG"
+
+    # --- Phase U (formerly phase 3; MOVED here in STEP 69B.2.4 item 2):
+    # stop/disable the units the installer enabled and restore the ORIGINAL
+    # enabled/active states. This runs BEFORE the unit files are removed so
+    # every required operation has a positively verifiable end state: while
+    # the unit file exists, systemctl is-enabled/is-active report a definite
+    # state on both a real host and the harness; after removal, the query
+    # result for a missing unit would be indistinguishable from an injected
+    # failure. Unit operations are non-destructive to files, so running them
+    # ahead of the phase 0 verification gate is safe: if that gate rejects,
+    # rollback fails closed with evidence and the units are left stopped
+    # (the safe direction).
+    for u in $(cat "$STATE_DIR/units-enabled" 2>/dev/null | sort -u); do
+        systemctl disable --now "$u" >/dev/null 2>&1
+        rb_verify_unit_state "systemctl disable --now $u" is-enabled disabled "$u"
+    done
+    if [ -f "$STATE_DIR/unit-original-state" ]; then
+        while read -r entry; do
+            [ -n "$entry" ] || continue
+            u="$(echo "$entry" | cut -d'|' -f1)"
+            en="$(echo "$entry" | cut -d'|' -f2)"
+            ac="$(echo "$entry" | cut -d'|' -f3)"
+            if [ "$en" = "enabled" ]; then
+                systemctl enable "$u" >/dev/null 2>&1
+                rb_verify_unit_state "systemctl enable $u" is-enabled enabled "$u"
+            fi
+            if [ "$ac" = "active" ]; then
+                systemctl start "$u" >/dev/null 2>&1
+                st_rc=$?
+                [ "$st_rc" -eq 0 ] || rb_fail "systemctl start $u" "command exited $st_rc"
+                rb_verify_start_state "systemctl start $u" "$u"
+            fi
+        done < "$STATE_DIR/unit-original-state"
+    fi
 
     # --- Phase 0: verify backup integrity + detect unexpected modifications
     # BEFORE any destructive action (fail closed).
@@ -1114,25 +1275,63 @@ print("restored %d replaced file(s) from baseline backup %s" % (restored, baseli
 PYEOF
     [ $? -eq 0 ] || die "rollback verification/restoration failed (see messages above)"
 
-    # --- Phase 3: stop and disable the units the installer enabled; restore the
-    # ORIGINAL enabled/active states recorded at first installation.
-    for u in $(cat "$STATE_DIR/units-enabled" 2>/dev/null | sort -u); do
-        systemctl disable --now "$u" >/dev/null 2>&1 || true
-    done
-    if [ -f "$STATE_DIR/unit-original-state" ]; then
-        while read -r entry; do
-            [ -n "$entry" ] || continue
-            u="$(echo "$entry" | cut -d'|' -f1)"
-            en="$(echo "$entry" | cut -d'|' -f2)"
-            ac="$(echo "$entry" | cut -d'|' -f3)"
-            if [ "$en" = "enabled" ]; then
-                systemctl enable "$u" >/dev/null 2>&1 || true
+    # --- Phase 2b (STEP 69B.2.4 item 2): restore ORIGINAL ACLs where they
+    # were previously recorded (preexisting-paths column 6) - for BOTH replaced
+    # files (install -m replaced their inodes, destroying ACLs) and pre-existing
+    # DIRECTORY ACLs that apply-time normalisation destroyed (setfacl -b on the
+    # requests dir). Every recorded entry is re-applied and then VERIFIED by end
+    # state; failures are collected via rb_fail, never suppressed. A recorded
+    # path that no longer exists is an EXPECTED ABSENCE, not a failure. An
+    # unrecorded ACL ("none"/empty) means nothing was recorded - there is
+    # nothing to restore, which is distinguished from an actual failure.
+    if [ -f "$STATE_DIR/preexisting-paths" ]; then
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            p="${line%%|*}"
+            [ -n "$p" ] || continue
+            acl="$(printf '%s\n' "$line" | cut -d'|' -f6-)"
+            case "$acl" in
+                ''|none|none\;*|';') continue ;;
+            esac
+            if [ ! -e "$p" ]; then
+                log "ACL restore target absent (expected absence): $p"
+                continue
             fi
-            if [ "$ac" = "active" ]; then
-                systemctl start "$u" >/dev/null 2>&1 || true
+            # Clear, then re-apply each recorded entry verbatim. Both the real
+            # setfacl and the harness substitute accept getfacl-text entries one
+            # per -m.
+            setfacl -b "$p" >/dev/null 2>&1
+            if [ $? -ne 0 ]; then
+                rb_fail "setfacl -b $p" "could not clear ACLs before re-applying recorded entries"
             fi
-        done < "$STATE_DIR/unit-original-state"
+            old_ifs="$IFS"
+            IFS=';'
+            for entry in $acl; do
+                [ -n "$entry" ] || continue
+                setfacl -m "$entry" "$p" >/dev/null 2>&1
+                if [ $? -ne 0 ]; then
+                    rb_fail "setfacl -m $entry on $p" "recorded ACL entry could not be re-applied"
+                fi
+            done
+            # Verify by end state: every recorded entry must be present.
+            cur_acl="$(getfacl -p "$p" 2>/dev/null)"
+            cur_rc=$?
+            if [ "$cur_rc" -ne 0 ]; then
+                rb_fail "getfacl verification on $p" "end-state query failed (rc=$cur_rc)"
+                cur_acl=""
+            fi
+            for entry in $acl; do
+                [ -n "$entry" ] || continue
+                if ! printf '%s\n' "$cur_acl" | grep -v '^#' | grep -qxF -- "$entry"; then
+                    rb_fail "ACL verification: $entry on $p" "recorded entry missing after restoration"
+                fi
+            done
+            IFS="$old_ifs"
+        done < "$STATE_DIR/preexisting-paths"
     fi
+
+    # --- Phase 3: MOVED to phase U (before the file-removal phase) in
+    # STEP 69B.2.4 item 2 so unit end states are positively verifiable.
 
     # --- Phase 4: remove installer-created directories (deepest first, only if
     # empty and tracked). Pre-existing directories are never removed.
@@ -1153,38 +1352,63 @@ for p in sorted(doc.get("dirsCreated", []), key=len, reverse=True):
 PYEOF
     fi
 
-    # --- Phase 5: revoke installer-added ACLs on staging parents (best effort;
-    # the traverse ACLs were granted solely for the installer-managed identity
-    # model and must not linger after rollback).
+    # --- Phase 5: revoke installer-added ACLs on staging parents. The traverse
+    # ACLs were granted solely for the installer-managed identity model and
+    # must not linger after rollback. Each revocation is verified by end state;
+    # a directory already gone is an EXPECTED ABSENCE (confirmed by the path
+    # check), not a failure.
     if [ -f "$STATE_DIR/acls-added" ]; then
         while read -r d; do
             [ -n "$d" ] || continue
-            [ -d "$d" ] && setfacl -x "g:$ABRELEASE_GROUP:--x" "$d" >/dev/null 2>&1 || true
+            if [ -d "$d" ]; then
+                setfacl -x "g:$ABRELEASE_GROUP:--x" "$d" >/dev/null 2>&1
+                rb_verify_acl_revoked "setfacl -x g:$ABRELEASE_GROUP:--x" "$d"
+            else
+                log "ACL target absent (expected absence): $d"
+            fi
         done < "$STATE_DIR/acls-added"
     fi
 
     # --- Phase 6: revoke memberships and delete ONLY installer-created
     # accounts/groups (adopted/pre-existing identities are never touched).
+    # Every required operation is verified by end state; expected absence
+    # (identity already removed by an earlier rollback) is CONFIRMED, never
+    # assumed.
     if [ -f "$STATE_DIR/memberships-added" ]; then
         while read -r entry; do
             [ -n "$entry" ] || continue
             user="${entry%%:*}"; grp="${entry##*:}"
-            gpasswd -d "$user" "$grp" >/dev/null 2>&1 || true
+            gpasswd -d "$user" "$grp" >/dev/null 2>&1
+            rb_verify_membership_gone "gpasswd -d $user $grp" "$user" "$grp"
         done < "$STATE_DIR/memberships-added"
     fi
     if [ -f "$STATE_DIR/accounts-created" ]; then
         while read -r acct; do
             [ -n "$acct" ] || continue
-            userdel "$acct" >/dev/null 2>&1 && echo "deleted installer-created account: $acct" || true
+            userdel "$acct" >/dev/null 2>&1
+            rb_verify_absent "userdel $acct" passwd "$acct"
         done < "$STATE_DIR/accounts-created"
     fi
     if [ -f "$STATE_DIR/groups-created" ]; then
         while read -r grp; do
             [ -n "$grp" ] || continue
-            groupdel "$grp" >/dev/null 2>&1 && echo "deleted installer-created group: $grp" || true
+            groupdel "$grp" >/dev/null 2>&1
+            rb_verify_absent "groupdel $grp" group "$grp"
         done < "$STATE_DIR/groups-created"
     fi
-    systemctl daemon-reload || true
+    systemctl daemon-reload >/dev/null 2>&1
+    dr_rc=$?
+    [ "$dr_rc" -eq 0 ] || rb_fail "systemctl daemon-reload" "command exited $dr_rc"
+
+    # STEP 69B.2.4 item 2 final gate: an incomplete rollback exits NON-ZERO and
+    # leaves the durable failure log + recovery evidence behind. Independent
+    # recovery actions already continued where safe (failures are collected,
+    # never abort mid-rollback), so the collected log describes EVERY operation
+    # that could not be confirmed.
+    if [ -s "$RB_FAILLOG" ]; then
+        n_fail="$(wc -l < "$RB_FAILLOG" | tr -d '[:space:]')"
+        die "rollback INCOMPLETE: $n_fail required restoration operation(s) could not be confirmed (see $RB_FAILLOG); recovery evidence preserved, installer state intact"
+    fi
     # Rollback succeeded: clear the failure-evidence trap so later modes
     # (cleanup) are not misattributed to it.
     trap - EXIT
@@ -1202,6 +1426,14 @@ do_cleanup() {
         echo "[bootstrap][FAIL] cleanup REFUSES to destroy installer state. Resolve the rollback failure first, then remove the evidence file deliberately." >&2
         exit 1
     fi
+    # STEP 69B.2.4 item 2: a non-empty durable rollback-failure log is required
+    # recovery evidence too. (do_rollback above repopulates it; a successful
+    # rollback leaves it empty, so this is a belt-and-braces refusal.)
+    if [ -s "$RB_FAILLOG" ]; then
+        echo "[bootstrap][FAIL] unresolved rollback failures recorded in $RB_FAILLOG;" >&2
+        echo "[bootstrap][FAIL] cleanup REFUSES to destroy installer state. Resolve the rollback failures first." >&2
+        exit 1
+    fi
     # Remove installer state except backups (backups are preserved unless the
     # Windows wrapper passed --purge-backups, which removes them explicitly).
     if [ "${PURGE_BACKUPS:-0}" = "1" ]; then
@@ -1210,7 +1442,7 @@ do_cleanup() {
     for f in accounts-created groups-created memberships-added files-installed \
              new-files replaced-files preexisting-paths file-hashes dirs-created \
              acls-added units-installed units-enabled unit-original-state \
-             baseline-backup last-backup; do
+             rollback-failures baseline-backup last-backup; do
         rm -f "$STATE_DIR/$f" 2>/dev/null || true
     done
     log "CLEANUP COMPLETE"

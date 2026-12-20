@@ -52,7 +52,12 @@ Environment gate (development convention, mirrors test_posix_permissions.py):
 
 Cleanup: the test creates ONLY disposable artifacts of its own (its request
 files and its staged candidate files) and removes exactly those in its finally
-block - never anything pre-existing. Before ANY staging happens, main() runs a
+block - never anything pre-existing. Since STEP 69B.2.4 item 3 the removal is
+ownership-verified: a file is deleted only when it is PROVABLY this run's own
+(regular file, abdeploy ownership, byte-identical content); a file that was
+unexpectedly replaced or modified is preserved and reported as a conflict.
+Request publication is atomic no-replace (hard-link onto the final name, EEXIST
+refusal on any existing destination - never an overwrite). Before ANY staging happens, main() runs a
 staging-state refusal gate that refuses to run (fail closed, exit 1) when
 conflicting canonical artifacts, in-flight request files or unexpected entry
 types are present in the staging area. Authoritative result files written by the processor into the protected
@@ -68,6 +73,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -436,8 +442,50 @@ def _snapshot_file(path):
     return (content, st.st_uid, st.st_gid, st.st_mode & 0o7777, st.st_size)
 
 
-def t0_sentinel_survival_and_refusal_gate():
+def remove_owned_artifact(path, expected_data, expected_uid):
+    """Remove `path` ONLY IF it is provably THIS run's own artifact.
+
+    STEP 69B.2.4 item 3: cleanup must remove only artifacts demonstrably
+    belonging to the current invocation. A file is removed only when its
+    identity is positively confirmed: a REGULAR file, owned by `expected_uid`,
+    whose current bytes equal `expected_data` exactly. Anything unexpected -
+    a file replaced or modified by another writer, a non-regular file at a
+    canonical name, an unreadable path - is PRESERVED on disk and reported as
+    a conflict by the caller. Expected absence (already removed, or never
+    created because an earlier step failed) is NOT an error.
+
+    Returns "removed" | "absent" | "conflict".
+    """
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return "absent"
+    if not stat.S_ISREG(st.st_mode):
+        return "conflict"
+    if st.st_uid != expected_uid:
+        return "conflict"
+    try:
+        with open(path, "rb") as handle:
+            current = handle.read()
+    except OSError:
+        return "conflict"
+    if current != expected_data:
+        return "conflict"
+    try:
+        os.remove(path)
+    except OSError:
+        return "conflict"
+    return "removed"
+
+
+def t0_sentinel_survival_and_refusal_gate(timeout):
     """STEP 69B.2.3 defect 2 regression section.
+
+    STEP 69B.2.4 item 1: this section accepts the dispatcher's `timeout`
+    positional argument like every other registered watcher test. The previous
+    zero-argument signature was a definite runtime blocker (main() calls every
+    registered test as test_fn(timeout)). This section itself never polls; the
+    argument exists for dispatch-signature uniformity.
 
     Proves, with REAL staging mechanics (exclusive creation as abdeploy):
       1. a sentinel planted at a canonical artifact name SURVIVES both a
@@ -576,26 +624,38 @@ def t0_sentinel_survival_and_refusal_gate():
 def submit_request_atomically(rid, request_obj):
     """Place request-<rid>.json into the MONITORED requests area as abdeploy.
 
-    STEP 69B.2.3: the bytes now travel to the abdeploy identity through the
+    Returns (request_path, request_bytes): the exact bytes the published file
+    must contain, recorded so cleanup can prove ownership of the published
+    file before removing it.
+
+    STEP 69B.2.3: the bytes travel to the abdeploy identity through the
     process's own stdin (the exclusive writer) instead of a root-owned scratch
-    file that abdeploy could never traverse. The request still lands in the
-    requests area via a single atomic rename (rename within the same
-    filesystem is atomic), so the processor can never observe a partially
-    written request file.
+    file that abdeploy could never traverse. STEP 69B.2.4 item 3: publication
+    is now ATOMIC NO-REPLACE - the exclusive tmp file is hard-linked onto its
+    final name in a single syscall (ln fails EEXIST if ANY destination already
+    exists, so a pre-existing request file can NEVER be silently overwritten),
+    and the tmp unlink follows only after the link succeeds. The processor can
+    never observe a partially written request (the linked inode is complete).
     """
     request_path = os.path.join(
         REQUESTS_DIR, contract.expected_request_filename(rid))
     tmp_path = os.path.join(ARTIFACTS_DIR,
                             ".watcher-functional-%s.tmp" % rid)
-    write_file_as_abdeploy_exclusive(tmp_path,
-                                     json.dumps(request_obj,
-                                                 ensure_ascii=True).encode("utf-8"))
-    res = run_as_abdeploy(["mv", tmp_path, request_path])
+    data = json.dumps(request_obj, ensure_ascii=True).encode("utf-8")
+    write_file_as_abdeploy_exclusive(tmp_path, data)
+    res = run_as_abdeploy(["ln", tmp_path, request_path])
     if res.returncode != 0:
         raise RuntimeError(
-            "atomic mv as %s failed: %s"
-            % (ABDEPLOY_USER, res.stderr.decode("utf-8", "replace")[:200]))
-    return request_path
+            "atomic no-replace publication as %s failed for %s: %s"
+            % (ABDEPLOY_USER, request_path,
+               res.stderr.decode("utf-8", "replace")[:200]))
+    res = run_as_abdeploy(["rm", "-f", tmp_path])
+    if res.returncode != 0:
+        raise RuntimeError(
+            "tmp unlink as %s failed for %s: %s"
+            % (ABDEPLOY_USER, tmp_path,
+               res.stderr.decode("utf-8", "replace")[:200]))
+    return request_path, data
 
 
 def wait_for_terminal_result(rid, timeout):
@@ -675,7 +735,10 @@ def t1_genuine_candidate_earns_pass_automatically(timeout):
                                    include_zip=True)
     request_obj = fixture.request(contract.OPERATION_VALIDATE)
     rid = request_obj["requestId"]
-    created_paths = []
+    # STEP 69B.2.4 item 3: identity record for cleanup - (path, expected
+    # bytes) for every artifact THIS run creates, so the finally block removes
+    # only provably-owned files and reports conflicts instead of guessing.
+    created_artifacts = []
     try:
         # Stage the canonical artifact names AS ABDEPLOY, before the request is
         # submitted, so the watcher-triggered processor always finds them.
@@ -693,9 +756,9 @@ def t1_genuine_candidate_earns_pass_automatically(timeout):
         ]
         for path, data in staged:
             write_file_as_abdeploy_exclusive(path, data)
-            created_paths.append(path)
+            created_artifacts.append((path, data))
         owned_ok = all(os.stat(path).st_uid == ABDEPLOY_UID
-                       for path in created_paths)
+                       for path, _ in created_artifacts)
         check("W01.staged-artifacts-owned-by-abdeploy", owned_ok,
               "a staged artifact is not owned by %s" % ABDEPLOY_USER)
 
@@ -714,8 +777,8 @@ def t1_genuine_candidate_earns_pass_automatically(timeout):
               "abresults could not read: %s" % ", ".join(readback_bad))
 
         before = service_start_monotonic()
-        request_path = submit_request_atomically(rid, request_obj)
-        created_paths.append(request_path)
+        request_path, request_data = submit_request_atomically(rid, request_obj)
+        created_artifacts.append((request_path, request_data))
         print("  ... submitted request %s as %s; waiting up to %ds for "
               "AUTOMATIC processing" % (rid, ABDEPLOY_USER, timeout))
         obj = wait_for_terminal_result(rid, timeout)
@@ -767,11 +830,19 @@ def t1_genuine_candidate_earns_pass_automatically(timeout):
                   "the service start timestamp did not advance (%r -> %r): "
                   "no automatic run was observed" % (before, after))
     finally:
-        for path in created_paths:
-            try:
-                os.remove(path)
-            except OSError:
-                pass  # cleanup is best-effort; leftover files are harmless
+        # STEP 69B.2.4 item 3: ownership-verified cleanup - a file is removed
+        # only when it is PROVABLY this run's artifact (regular file, abdeploy
+        # ownership, byte-identical content). A file that was unexpectedly
+        # replaced or modified is PRESERVED and reported, never silently
+        # deleted (cleanup can never destroy evidence of a conflict).
+        conflicts = []
+        for path, data in created_artifacts:
+            if remove_owned_artifact(path, data, ABDEPLOY_UID) == "conflict":
+                conflicts.append(path)
+        check("W0i.cleanup-conflicts-preserved", not conflicts,
+              "artifact(s) at a staged name were replaced or modified outside "
+              "this run; preserved on disk for inspection: %s"
+              % ", ".join(conflicts))
 
 
 def t2_request_only_never_passes_automatically(timeout):
@@ -784,12 +855,13 @@ def t2_request_only_never_passes_automatically(timeout):
     request_obj = fixture.request(contract.OPERATION_VALIDATE)
     rid = request_obj["requestId"]
     request_path = None
+    request_data = None
     try:
         # NOTHING is staged for this request: the artifacts area holds no
         # candidate for it. The request itself is formally valid, so the
         # watcher must process it automatically - and the verdict can only be
         # a fail-closed non-PASS.
-        request_path = submit_request_atomically(rid, request_obj)
+        request_path, request_data = submit_request_atomically(rid, request_obj)
         print("  ... submitted request-only %s as %s; waiting up to %ds"
               % (rid, ABDEPLOY_USER, timeout))
         obj = wait_for_terminal_result(rid, timeout)
@@ -810,11 +882,14 @@ def t2_request_only_never_passes_automatically(timeout):
               "the store reader returned %r for a request-only submission"
               % verdict["verdict"])
     finally:
+        # STEP 69B.2.4 item 3: ownership-verified cleanup (same contract as t1:
+        # remove only a provably-owned file; preserve + report any conflict).
         if request_path is not None:
-            try:
-                os.remove(request_path)
-            except OSError:
-                pass
+            status = remove_owned_artifact(request_path, request_data,
+                                           ABDEPLOY_UID)
+            check("W0j.cleanup-conflicts-preserved", status != "conflict",
+                  "the published request file was replaced or modified outside "
+                  "this run; preserved on disk for inspection: %s" % request_path)
 
 
 def t3_final_host_state(timeout):
@@ -831,6 +906,18 @@ def t3_final_host_state(timeout):
     # so both test submissions above leave Result=success behind.
     check("W13.oneshot-last-run-success", result == "success",
           "oneshot Result=%r after the automatic runs" % result)
+
+
+# STEP 69B.2.4 item 1: the SINGLE dispatch registry consumed by main(). The
+# dispatcher calls EVERY registered test with exactly one positional argument
+# (timeout). test_watcher_dispatch.py binds every registered signature against
+# that call shape, so a signature mismatch cannot regress silently again.
+WATCHER_TESTS = (
+    t0_sentinel_survival_and_refusal_gate,
+    t1_genuine_candidate_earns_pass_automatically,
+    t2_request_only_never_passes_automatically,
+    t3_final_host_state,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -894,10 +981,7 @@ def main():
         print("no success established.")
         return 1
 
-    for test_fn in (t0_sentinel_survival_and_refusal_gate,
-                    t1_genuine_candidate_earns_pass_automatically,
-                    t2_request_only_never_passes_automatically,
-                    t3_final_host_state):
+    for test_fn in WATCHER_TESTS:
         try:
             test_fn(timeout)
         except Exception as exc:  # noqa: BLE001 - harness resilience

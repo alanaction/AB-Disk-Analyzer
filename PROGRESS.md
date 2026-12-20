@@ -1,6 +1,45 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**Final pre-installation corrections — STEP 69B.2.4 (2026-12-19, COMPLETE: development
+and isolated testing only).** Application version stays 1.2.1 (no increment), NO application
+source modified, development branch only; NO production connection/account/permission change,
+nothing installed/enabled/published, no permanent OS changes, no SSH/SFTP connection occurred,
+no release candidate/tag/release created, integration gate stays DISABLED, no website change,
+Step 69B.3 NOT started. Fixed the three independent-owner-review findings: (1) CRITICAL —
+watcher test function dispatch: t0_sentinel_survival_and_refusal_gate() in
+server/linux/tests/test_watcher_functional.py accepted zero arguments while the dispatcher
+calls every registered test with test_fn(timeout); the mismatch is corrected and a new
+platform-independent regression suite (server/linux/tests/test_watcher_dispatch.py, 16
+checks) binds EVERY registered watcher test function through genuine
+inspect.signature().bind() against the dispatcher's real call shape (not py_compile), on any
+platform, without Linux/root/systemd/installation. (2) HIGH — rollback failure handling in
+tools/Install-IsolatedTestHost.ps1 do_rollback(): required restoration failures are now
+collected and reported (durable rollback-failures state file) instead of suppressed,
+independent recovery actions continue where safe, incomplete rollback exits nonzero with
+recovery evidence preserved, cleanup refuses while recovery evidence exists, original ACLs
+(including PRE-EXISTING directory ACLs destroyed by apply-time normalisation) are recorded
+before the destructive operation and restored then verified by end state (new rollback phase
+2b), original systemd enabled/active states and memberships are verified, expected absence is
+distinguished from actual failure, and already-restored state remains idempotent. New
+behavioral failure-injection coverage: harness scenario S9 (per-restoration-op failure
+injection, 5 rules + controls) and S10 (original ACL restoration: replaced file + pre-existing
+directory ACLs) — the harness now covers S1–S10 → 183 checks (158 GENUINE + 25 SIMULATED,
+183/183 passed, EXIT=0, run SEQUENTIALLY per the S5B lesson). (3) MEDIUM — artifact
+ownership and cleanup: watcher functional-test cleanup removes only artifacts demonstrably
+belonging to the current invocation (file identity + expected content recorded and verified
+before removal), preserves unexpectedly replaced/modified artifacts and reports the conflict,
+and final request publication uses atomic no-replace semantics; new behavioral suite
+server/linux/tests/test_watcher_cleanup.py (19 checks) covers existing destination request,
+unexpected artifact replacement, unexpected artifact modification and successful normal
+cleanup. Verification on this Windows host: build 0 warnings/0 errors; app suite 61/1 (T08
+environmental — elevated session; test NOT weakened); release-automation harness 184/184
+PASS; contract 74/0, results-processor 72/0, zip-verify 47/0, deployment-rehearsal 142/0,
+E2E 155/0/1-skipped (E06 POSIX-only); behavioral harness 183/183; watcher dispatch 16/16;
+watcher cleanup 19/19; installer offline plan mode EXIT=0; POSIX permission battery and
+watcher functional test NOT RUN on Windows (exit 2 by design — owner-run Linux-only on the
+isolated test host). STOP for owner review after Step 69B.2.4; do NOT start Step 69B.3 (it
+is NOT started here).
 **Installer correctness, artifact preservation and rollback integrity — STEP 69B.2.3
 (2026-12-19, COMPLETE: development and isolated testing only).** Application version stays
 1.2.1 (no increment), NO application source modified, development branch only; NO production

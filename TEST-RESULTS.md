@@ -1,6 +1,83 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
-## STEP 69B.2.3 complete — installer correctness, artifact preservation and rollback integrity — 2026-12-19 (CURRENT)
+## STEP 69B.2.4 complete — final pre-installation corrections — 2026-12-19 (CURRENT)
+
+Application version remains 1.2.1 (no increment), work on development only. No production
+connection, upload, trigger, signing or publication occurred; no production account or
+permission change was made; nothing installed, enabled or published; no permanent OS change;
+no SSH/SFTP connection occurred and neither Linux server (production or test container) was
+accessed; no release candidate, tag or release was created; server-integration gate stays
+DISABLED (its default); no website change; Step 69B.3 NOT started. The test-only installer
+(tools/Install-IsolatedTestHost.ps1) was executed in OFFLINE PLAN MODE ONLY (EXIT=0) and
+remains NOT APPLIED. All behavioral testing was confined to disposable temporary directories;
+MSYS2/Windows permission and ACL behaviour is NOT treated as authoritative evidence of native
+Debian behaviour.
+
+- **Corrections delivered this step (independent owner-review findings):**
+  (1) CRITICAL — watcher test function dispatch: the t0_sentinel_survival_and_refusal_gate()
+  signature mismatch in server/linux/tests/test_watcher_functional.py (zero parameters while
+  the dispatcher calls every registered test with test_fn(timeout)) is corrected, and the NEW
+  platform-independent regression suite server/linux/tests/test_watcher_dispatch.py (16
+  checks) verifies EVERY registered watcher test function against the dispatcher's real call
+  shape using genuine inspect.signature().bind() — not py_compile — on any platform, without
+  Linux, root, systemd or installation. (2) HIGH — rollback failure handling in
+  tools/Install-IsolatedTestHost.ps1 do_rollback(): required restoration failures are now
+  collected and reported (durable rollback-failures state file) instead of suppressed with
+  || true; independent recovery actions continue where safe; incomplete rollback exits nonzero
+  with recovery evidence preserved; cleanup cannot destroy required recovery evidence (refuses
+  while evidence exists); original ACLs — INCLUDING pre-existing directory ACLs destroyed by
+  the apply-time normalisation — are recorded BEFORE the destructive operation, restored and
+  verified by end state (new rollback phase 2b); original systemd enabled/active states and
+  memberships are verified; expected absence is distinguished from actual failure;
+  already-restored state remains idempotent. NEW behavioral failure-injection coverage:
+  harness scenario S9 (per-restoration-operation failure injection, 5 rules + controls) and
+  S10 (original ACL restoration: replaced file + pre-existing directory ACLs). (3) MEDIUM —
+  artifact ownership and cleanup: watcher functional-test cleanup removes only artifacts
+  demonstrably belonging to the current invocation (file identity + expected content recorded
+  and verified before removal), preserves unexpectedly replaced or modified artifacts and
+  reports the conflict, and final request publication uses atomic no-replace semantics; the
+  NEW behavioral suite server/linux/tests/test_watcher_cleanup.py (19 checks) covers existing
+  destination request, unexpected artifact replacement, unexpected artifact modification and
+  successful normal cleanup.
+- **Tests actually executed on this Windows host (2026-12-19):**
+  - `dotnet build ABDiskAnalyzer.slnx -c Release` → **0 warnings, 0 errors**.
+  - Application test suite (`dotnet run --project tests/ABDiskAnalyzer.Tests -c Release`)
+    → **61 passed / 1 failed / 0 skipped**. The single failure is **T08**, the documented
+    environment-sensitive elevated-session case; reported as outstanding, test NOT weakened
+    or skipped (see the T08 category below).
+  - Behavioral rollback harness (`py -3 tools/test_installer_rollback_behavior.py`, run
+    SEQUENTIALLY per the S5B contention lesson) → **GENUINE 158/158, SIMULATED 25/25,
+    TOTAL 183/183 checks passed, EXIT=0** (scenarios S1–S10; the 106-check baseline grew by
+    the new S9/S10 coverage).
+  - Watcher dispatch suite → **16/16**; watcher cleanup suite → **19/19**.
+  - Server contract suite → **74 / 0**; protected results processor suite → **72 / 0**;
+    portable-ZIP verification suite → **47 / 0**; deployment rehearsal suite → **142 / 0**.
+  - End-to-end 69B.2.1 behavioral suite → **155 passed / 0 failed / 1 skipped** (the skip
+    is E06 posix-publication-mode, Linux-only by design).
+  - Release-automation self-test (`tools\Test-ReleaseAutomation.ps1`) → **184 tests |
+    PASS 184 | FAIL 0 | UNKNOWN 0 | SKIPPED 0**.
+  - Installer offline plan mode → **EXIT=0**; production-target refusal (Web-Server /
+    10.0.0.148) → **EXIT=1** as required.
+- **Tests using system-command substitutes:** every installer-bootstrap check in the
+  behavioral harness exercises the ACTUAL extracted bootstrap shell code, but the
+  system commands it invokes are isolated disposable substitutes (systemctl, useradd/groupadd,
+  userdel/groupdel, gpasswd, id/getent, setfacl/getfacl, runuser/setpriv) backed by the
+  in-process fake state/identity/ACL stores (tools/rollback_harness_stubs.py). Substitute
+  behaviour is reported per check (GENUINE vs SIMULATED) and is NOT authoritative evidence of
+  native Debian behaviour.
+- **Native Debian-only outstanding checks (never faked here, printed by the harness):** real
+  POSIX ACL enforcement; real identity separation and kernel permission enforcement
+  (abdeploy vs abresults); real systemd unit semantics and the REAL watcher functional suite
+  (server/linux/tests/test_watcher_functional.py); the POSIX permission battery
+  (server/linux/tests/test_posix_permissions.py — exit 2 on non-POSIX by design); E06
+  posix-publication-mode skip; native Debian installation of the protected-results processor
+  and systemd templates remains a future human-executed action (INSTALLATION-PLAN.md §12/§15).
+- **Windows T08 non-elevated confirmation:** T08_AccessDenied requires a NON-elevated Windows
+  session (an elevated token's membership bypasses the deny ACE the test installs); confirmed
+  environmental in this elevated session — the test is unchanged and the confirmation is
+  owner-executed on a non-elevated session.
+
+## STEP 69B.2.3 complete — installer correctness, artifact preservation and rollback integrity — 2026-12-19
 
 Application version remains 1.2.1 (no increment), work on development only. No production
 connection, upload, trigger, signing or publication occurred; no production account or
