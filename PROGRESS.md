@@ -1,6 +1,48 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**Fresh-installation directory initialization, ACL preservation and failure-suppression
+corrections — STEP 69B.2.5 (2026-12-20, COMPLETE: development and isolated testing
+only).** Application version stays 1.2.1 (no increment), NO application source modified,
+development branch only; NO production connection, NO test-container connection, NO SSH/SFTP
+execution, nothing installed/enabled/published, no permanent OS changes, no release
+candidate/tag/release, integration gate stays DISABLED, no website change, Step 69B.3 NOT
+started. Implemented the four authorized correction areas in the test-only installer
+(tools/Install-IsolatedTestHost.ps1): (1) CRITICAL — fresh installation directory
+initialization: the chroot parent chain is created PARENT-FIRST (/srv/sftp/abdeploy
+root:root 0755; staging parents abdeploy:abdeploy 0750; requests area 2750 + default
+ACL), every installer-created directory is recorded in dirs-created for rollback, and
+PRE-EXISTING parents are validated without silently normalising or loosening (incompatible
+state fails closed). (2) Staging-parent ACL preservation: the complete original ACL is
+captured BEFORE modification; rollback distinguishes installer-added grants from pre-existing
+grants and restores the exact original state (pre-existing traverse grants never removed).
+(3) Directory ownership/permission restoration is numeric-UID/GID-first, not
+name-dependent. (4) Failure-suppression corrections: the phase-0 baseline gate now
+distinguishes a VERIFIED no-op rollback (empty baseline AND no apply-recorded restoration
+state — emptiness snapshotted BEFORE rollback's own preflight pollutes state) from a lost or
+destroyed baseline (fail closed); required restoration failures are verified by end state,
+recorded in durable rollback-failures evidence naming the operation, and propagate nonzero
+exit; intentionally retained non-empty installer-created dirs are distinguished from genuine
+failures. (5) SSH readiness documented (server/linux/INSTALLATION-PLAN.md §16): key
+authentication mandatory (BatchMode=yes), host-key TOFU with out-of-band fingerprint
+verification, no production credential involved; no connection established or authorized.
+Regression coverage: harness extended S1–S10 → S1–S21 (11 new scenarios: S11 fresh missing
+staging parents, S12 correct pre-existing parents, S13 incompatible fail-closed, S14 traverse
+grants preserved, S15 mask restored mask-last, S16 numeric ownership (SIMULATED), S17 getfacl
+capture failure, S18 setfacl failure after probe, S19 phase-4 removal failure, S20 two full
+cycles, S21 unrelated artefact byte-identical); stub stat override store added. FULL run
+255/255 (227 GENUINE + 28 SIMULATED), EXIT=0, un-contended. NO existing assertion weakened;
+the S9 setfacl injection was RE-CALIBRATED (seeded pre-existing UNTRACKED staging parents —
+the production M-2 shape — so phase 5's required revoke operation actually fires under the
+new tracked-fresh-parents behaviour). Verification on this Windows host: build 0 warnings/0
+errors; app suite 61/1 (T08 environmental — elevated session; test NOT weakened);
+release-automation harness 184/184 PASS; contract 74/0, results-processor 72/0, zip-verify
+47/0, deployment-rehearsal 142/0, E2E 155/0/1-skipped (E06 POSIX-only); behavioral harness
+255/255; watcher dispatch 16/16; watcher cleanup 19/19; installer offline plan mode EXIT=0
+with correct refusal of production Web-Server 10.0.0.148 (EXIT=1); POSIX permission battery
+and watcher functional test NOT RUN on Windows (exit 2 by design — owner-run Linux-only on
+the isolated test host). STOP for owner review after Step 69B.2.5; do NOT start Step 69B.3
+(it is NOT started here).
 **Final pre-installation corrections — STEP 69B.2.4 (2026-12-19, COMPLETE: development
 and isolated testing only).** Application version stays 1.2.1 (no increment), NO application
 source modified, development branch only; NO production connection/account/permission change,
@@ -991,6 +1033,31 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
   manual single-file build crashes at startup)
 
 ## Next action
+**Fresh-installation directory initialization, ACL preservation and failure-suppression
+corrections — STEP 69B.2.5 (2026-12-20) is COMPLETE (development and isolated testing
+only):** the test-only installer now initializes a fresh chroot parent chain parent-first
+with exact production ownership/modes, validates pre-existing parents without normalising or
+loosening them (incompatible state fails closed), records every installer-created directory
+for rollback, preserves the complete original staging-parent ACL (installer-added vs
+pre-existing grants distinguished; exact original state restored), restores directory
+ownership/permissions numeric-UID/GID-first, and eliminates the remaining failure-
+suppression paths (verified-no-op vs lost-baseline phase-0 gate; durable rollback-failures
+evidence naming the failed operation; intentional retention vs genuine failure distinguished;
+nonzero exit propagated). SSH readiness documented in INSTALLATION-PLAN.md §16 — no SSH/SFTP
+connection was established or authorized. Harness extended S1–S21 (11 new scenarios); full
+run 255/255 (227 GENUINE + 28 SIMULATED) EXIT=0, un-contended; no assertion weakened (S9
+injection re-calibrated to the production M-2 pre-existing-parents shape). Verification:
+build 0/0; app suite 61/1 (T08 environmental, not weakened); release-automation 184/184;
+contract 74/0, processor 72/0, zip-verify 47/0, rehearsal 142/0, E2E 155/0/1-skipped;
+watcher dispatch 16/16; watcher cleanup 19/19; installer plan mode EXIT=0; production
+refusal (10.0.0.148) EXIT=1. Pending version remains 1.2.1; production remains 1.2.0;
+nothing prepared, signed, staged, validated, deployed, tagged, merged or published; the
+integration gate stays DISABLED; no production or SSH/SFTP access occurred. Next human
+action when ready: owner review of this step; then, if approved, the human-executed
+isolated test-container installation per INSTALLATION-PLAN.md §15 with the §16 SSH readiness
+prerequisites satisfied — production Web-Server 10.0.0.148 must never be targeted, and Step
+69B.3 requires its own explicit authorization. STOP after Step 69B.2.5 and await owner
+review; do not start Step 69B.3 (it is NOT started here).
 **Isolated test installer readiness review and hardening — STEP 69B.2.2 (2026-12-19) is
 COMPLETE (development and isolated testing only):** systemd activation hardened (path
 watcher enabled/started/verified active+enabled, fatal on any enablement failure, oneshot
@@ -1236,3 +1303,17 @@ Lesson (2026-12-19): heavy suites must not share the host under load — running
 behavioral rollback harness concurrently with the release-automation battery produced
 one spurious S5B apply-rc0 failure; the suite passes 106/106 when run alone. Final
 recorded counts must come from an un-contended run.
+Lesson (2026-12-20): installer behaviour changes shift failure-injection calibration
+points. STEP 69B.2.5 section 1 made fresh staging parents installer-created and TRACKED,
+so phase 4 removes them and phase 5 confirms an expected absence — zero setfacl calls —
+and the S9 "setfacl:after:2" injection never reached the required restoration operation.
+Fix without touching any assertion: seed the production M-2 shape (pre-existing UNTRACKED
+staging parents) for that case only, so phase 5 must revoke an installer-added traverse
+grant and the injection fires on the required operation. Whenever a new failure-injection
+case targets a required operation, verify the operation ACTUALLY fires under the current
+installer behaviour (count the stub invocations) before trusting a clean result.
+Lesson (2026-12-20): do_rollback's own preflight records installer-managed state (on a
+clean rollback it creates and records the chroot root), polluting state before the phase-0
+baseline gate. The restoration-state EMPTINESS snapshot that distinguishes a verified
+no-op rollback from a lost baseline must therefore be taken BEFORE preflight runs, not at
+gate time.

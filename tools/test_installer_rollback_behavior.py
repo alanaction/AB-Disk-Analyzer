@@ -21,7 +21,12 @@ What is SIMULATED here:
   * system accounts/groups (fakeid/passwd, fakeid/groups files);
   * systemd unit state (enabled/active marker files);
   * POSIX ACLs (fake ACL store — MSYS ACL behaviour is NOT authoritative);
-  * ownership (chown/runuser are no-ops; MSYS cannot enforce them here).
+  * ownership (chown/runuser are no-ops; MSYS cannot enforce them here);
+  * ownership RESTORATION on this platform: Windows Python has no os.chown,
+    so the installer's phase-0/0b ownership restoration takes its documented
+    CHOWN_AVAILABLE=False path (a note is printed; mode restoration still
+    applies for real). Scenarios that need a specific pre-existing ownership
+    shape seed the stat override store (HB_STATE/fakestat/) instead.
 
 What remains OUTSTANDING (native Linux; never faked by this harness):
   * real POSIX ACL enforcement and real identity separation
@@ -99,7 +104,7 @@ LITERALS = [
 
 STUB_COMMANDS = [
     "hostname", "systemctl", "useradd", "groupadd", "userdel", "groupdel",
-    "gpasswd", "id", "getent", "install", "setfacl", "getfacl",
+    "gpasswd", "id", "getent", "install", "setfacl", "getfacl", "stat",
     "chown", "runuser", "setpriv", "openssl", "python3",
 ]
 
@@ -161,6 +166,15 @@ if not hasattr(_os, "uname"):
         _os.environ.get("COMPUTERNAME", "localhost"),
         _ver, _ver,
         _os.environ.get("PROCESSOR_ARCHITECTURE", "AMD64"))
+
+# STEP 69B.2.5 SECTION 4: optional directory-removal failure injection. When
+# HB_FAIL_RMDIR is set, EVERY os.rmdir raises, exercising the installer's
+# phase-4 tracked-directory removal failure path: durable rollback-failures
+# log + non-zero rollback exit + cleanup refusal while the evidence exists.
+if _os.environ.get("HB_FAIL_RMDIR"):
+    def _failing_rmdir(path, *args, **kwargs):
+        raise OSError(1, "Operation not permitted (HB_FAIL_RMDIR injection)")
+    _os.rmdir = _failing_rmdir
 """
 
 
@@ -174,6 +188,28 @@ def find_bash():
         if os.path.exists(p):
             return p
     raise SystemExit("bash not found; Git Bash (MSYS2) is required")
+
+
+def find_real_stat():
+    """Locate the REAL stat binary for the stat stub's fall-through. The MSYS
+    stat reports owner=Alan group=UNKNOWN mode=755 for EVERY path, so it
+    cannot express pre-existing abdeploy:abdeploy 0750 staging parents;
+    scenarios seed the override store (HB_STATE/fakestat/) for those paths and
+    every UNSEEDDED path keeps the exact pre-69B.2.5 behaviour by delegating
+    to the real stat. Returns "" when no real stat can be located (the stub
+    then fails closed for unseeded paths, by design)."""
+    cand = shutil.which("stat")
+    if cand:
+        return cand
+    try:
+        bash = find_bash()
+    except SystemExit:
+        return ""
+    guess = os.path.normpath(os.path.join(os.path.dirname(bash),
+                                          "..", "usr", "bin", "stat.exe"))
+    if os.path.exists(guess):
+        return guess
+    return ""
 
 
 def write_text(path, text):
@@ -294,7 +330,7 @@ class Workspace:
             write_text(sydir / u, text)
 
     # -- execution
-    def env(self, fail=""):
+    def env(self, fail="", fail_rmdir=False):
         env = os.environ.copy()
         stubs_win = str(self.stubs).replace("/", os.sep)
         env["PATH"] = stubs_win + os.pathsep + env.get("PATH", "")
@@ -304,13 +340,16 @@ class Workspace:
         env["HB_SHIM"] = self.shim.as_posix()
         env["HB_PY"] = "py"
         env["REAL_OPENSSL"] = shutil.which("openssl") or "openssl"
+        env["HB_REAL_STAT"] = find_real_stat()
+        env["HB_FAIL_RMDIR"] = "1" if fail_rmdir else ""
         env["AB_RB_FAIL"] = fail
         return env
 
-    def run(self, mode, fail="", timeout=1800):
+    def run(self, mode, fail="", fail_rmdir=False, timeout=1800):
         cmd = [find_bash(), self.bootstrap_path, mode, HB_HOST, HB_IP]
         try:
-            proc = subprocess.run(cmd, env=self.env(fail), cwd=str(self.root),
+            proc = subprocess.run(cmd, env=self.env(fail, fail_rmdir),
+                                  cwd=str(self.root),
                                   capture_output=True, text=True,
                                   errors="replace", timeout=timeout)
             return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
@@ -475,6 +514,22 @@ def s1_clean_lifecycle(ws, rep):
                                      for l in ostate), str(ostate))
     rep.add(sid, "baseline-pointer", G, len(ws.backups()) == 1,
             str(ws.backups()))
+    # STEP 69B.2.5 SECTION 1: a FRESH installation now explicitly creates the
+    # full chroot topology parent-first; every installer-created directory is
+    # recorded in dirs-created for rollback.
+    created = ws.state_lines("dirs-created")
+    chroot = (ws.root / "srv/sftp/abdeploy").as_posix()
+    want_dirs = [chroot, chroot + "/staging",
+                 chroot + "/staging/disk-analyzer"]
+    rep.add(sid, "fresh-topology-recorded", G,
+            all(d in created for d in want_dirs),
+            "dirs-created=%s" % sorted(created)[:8])
+    # STEP 69B.2.5 SECTION 2: on a fresh install both traverse grants are
+    # attributed to THIS run (nothing pre-dates the installer).
+    acls_added = ws.state_lines("acls-added")
+    rep.add(sid, "traverse-grants-attributed", G,
+            sorted(acls_added) == sorted(want_dirs[1:]),
+            str(sorted(acls_added)))
     man = ws.spath("manifest.json")
     try:
         m = json.loads(man.read_text(encoding="utf-8"))
@@ -835,6 +890,27 @@ def s9_rollback_failure_injection(ws_factory, rep):
         ws = ws_factory(sid)
         try:
             ws.build_stage()
+            if cmd == "setfacl":
+                # CALIBRATION (assertions unchanged): with FRESH staging
+                # parents the installer creates and TRACKS them, phase 4
+                # removes them as empty tracked dirs, and the phase-5
+                # revocation confirms an expected absence - no setfacl call
+                # ever happens, so an after:2 injection can never reach the
+                # required restoration operation. The production shape (M-2)
+                # has PRE-EXISTING staging parents; there they stay untracked,
+                # survive phase 4, and phase 5 must revoke the installer-added
+                # traverse grant - the exact required operation this case
+                # injects failure into.
+                chroot = (ws.root / "srv/sftp/abdeploy").as_posix()
+                for d in (chroot, chroot + "/staging",
+                          chroot + "/staging/disk-analyzer"):
+                    os.makedirs(d, exist_ok=True)
+                _seed_stat_override(ws, chroot, "0", "0", "755",
+                                    "root", "root")
+                for p in (chroot + "/staging",
+                          chroot + "/staging/disk-analyzer"):
+                    _seed_stat_override(ws, p, "1000", "1000", "750",
+                                        "abdeploy", "abdeploy")
             rc, out = ws.run("apply")
             rep.require(sid, "apply-rc0", G, rc == 0, "rc=%d" % rc)
             if rc != 0:
@@ -961,6 +1037,27 @@ def _read_acl_store(ws, path_posix):
     return read_lines(p)
 
 
+def _seed_stat_override(ws, path_posix, uid, gid, mode, owner, group):
+    """Seed the harness stat substitute store (HB_STATE/fakestat/) for one
+    relocated path. The REAL MSYS stat reports Alan/UNKNOWN/755 for every path
+    and cannot express the abdeploy:abdeploy 0750 staging-parent shape a real
+    Linux host would report; an override makes `stat -c` report exactly the
+    given identity. Unseeded paths keep falling through to the real stat, so
+    seeding is purely additive to existing behaviour."""
+    d = ws.state / "fakestat"
+    d.mkdir(exist_ok=True)
+    write_text(d / _sanitize_path(path_posix),
+               "%s %s %s %s %s\n" % (uid, gid, mode, owner, group))
+
+
+def _read_stat_override(ws, path_posix):
+    p = ws.state / "fakestat" / _sanitize_path(path_posix)
+    if not os.path.exists(p):
+        return None
+    with open(p, "r", encoding="utf-8") as f:
+        return f.read().split()
+
+
 def s10_acl_restoration(ws, rep):
     """STEP 69B.2.4 item 2: original ACLs are restored and verified where
     previously recorded - for a REPLACED file and for a PRE-EXISTING managed
@@ -973,6 +1070,16 @@ def s10_acl_restoration(ws, rep):
     seed_preexisting(ws, scripts_files={"ab_server_contract.py": "# original\n"})
     req = ws.root / "srv/sftp/abdeploy/staging/disk-analyzer/requests"
     req.mkdir(parents=True, exist_ok=True)
+    # STEP 69B.2.5 SECTION 1: the pre-existing staging parents now pass
+    # ensure_staging_dir's fail-closed shape validation, so the harness must
+    # report the REAL Linux shape for them (MSYS stat would report
+    # Alan/UNKNOWN/755 and the validation would - correctly - refuse).
+    chroot = (ws.root / "srv/sftp/abdeploy").as_posix()
+    _seed_stat_override(ws, chroot, "0", "0", "755", "root", "root")
+    for parent in (chroot + "/staging",
+                   chroot + "/staging/disk-analyzer"):
+        _seed_stat_override(ws, parent, "1000", "1000", "750",
+                            "abdeploy", "abdeploy")
     fpath = (ws.root / "opt/abservers/scripts/ab_server_contract.py").as_posix()
     _seed_acl_store(ws, fpath, file_acl)
     _seed_acl_store(ws, req.as_posix(), dir_acl)
@@ -982,18 +1089,30 @@ def s10_acl_restoration(ws, rep):
     if rc != 0:
         print(out[-3000:])
         return
-    recs = [l.split("|", 5) for l in ws.state_lines("preexisting-paths")]
+    # STEP 69B.2.5 SECTION 3: preexisting-paths records are now 8 pipe-
+    # separated columns (path|owner|group|mode|hash|acl|uid|gid); numeric
+    # ownership is captured at record time and must not depend on name
+    # resolution during rollback.
+    recs = [l.split("|", 7) for l in ws.state_lines("preexisting-paths")]
     # The pre-existing DIRECTORY ACL was recorded (field 6), not destroyed
     # unrecorded by the normalisation.
-    drec = [p for p in recs if len(p) >= 6 and p[0] == req.as_posix()]
+    drec = [p for p in recs if len(p) >= 8 and p[0] == req.as_posix()]
     rep.add(sid, "preexisting-dir-acl-recorded", G,
             bool(drec) and [e for e in drec[0][5].split(";") if e] == dir_acl,
             "records=%d" % len(drec))
     # The replaced FILE's recorded ACL column matches the seeded original.
-    frec = [p for p in recs if len(p) >= 6 and p[0] == fpath]
+    frec = [p for p in recs if len(p) >= 8 and p[0] == fpath]
     rep.add(sid, "preexisting-file-acl-recorded", G,
             bool(frec) and [e for e in frec[0][5].split(";") if e] == file_acl,
             "records=%d" % len(frec))
+    # Numeric uid/gid captured for the pre-existing staging parents.
+    srec = [p for p in recs if len(p) >= 8
+            and p[0] in (chroot + "/staging",
+                         chroot + "/staging/disk-analyzer")]
+    rep.add(sid, "numeric-ownership-captured", G,
+            len(srec) == 2 and all(p[6] == "1000" and p[7] == "1000"
+                                   for p in srec),
+            "records=%d" % len(srec))
     # Apply-time normalisation left only its default entry on the directory.
     rep.add(sid, "apply-normalised-store", G,
             _read_acl_store(ws, req.as_posix()) == ["g::r--"],
@@ -1023,6 +1142,334 @@ def s10_acl_restoration(ws, rep):
             and _read_acl_store(ws, req.as_posix()) == dir_acl, "")
 
 
+# ------------------------------------------- S11-S21 (STEP 69B.2.5) --------
+def s11_fresh_missing_staging_parents(ws, rep):
+    """STEP 69B.2.5 SECTION 1: the chroot root pre-exists with the correct
+    shape but the staging parents are MISSING -> apply creates them
+    parent-first with the exact required shape, tracks them in dirs-created,
+    and leaves the untracked pre-existing root alone; rollback removes the
+    tracked directories and preserves the root."""
+    sid = "S11"
+    ws.build_stage()
+    chroot = (ws.root / "srv/sftp/abdeploy").as_posix()
+    os.makedirs(chroot, exist_ok=True)
+    _seed_stat_override(ws, chroot, "0", "0", "755", "root", "root")
+    rc, out = ws.run("apply")
+    rep.require(sid, "apply-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    created = ws.state_lines("dirs-created")
+    rep.add(sid, "root-not-reattributed", G, chroot not in created,
+            str(sorted(created)[:8]))
+    rep.add(sid, "staging-parents-created", G,
+            (chroot + "/staging" in created
+             and chroot + "/staging/disk-analyzer" in created),
+            str(sorted(created)))
+    rep.add(sid, "preexisting-validation-logged", G,
+            "pre-existing required directory" in out, "")
+    rc, out = ws.run("rollback")
+    rep.require(sid, "rollback-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc == 0:
+        rep.add(sid, "tracked-dirs-removed", G,
+                not os.path.exists(chroot + "/staging"), "")
+        rep.add(sid, "untracked-root-survives", G, os.path.isdir(chroot), "")
+        rep.add(sid, "inventory-empty", G, not ws.inventory(),
+                str(sorted(ws.inventory())[:6]))
+
+
+def s12_correct_preexisting_parents(ws, rep):
+    """STEP 69B.2.5 SECTION 1: the full chroot topology pre-exists with the
+    correct shape -> apply validates (never re-attributes) the parents, adds
+    only the traverse grants; rollback leaves every directory in place."""
+    sid = "S12"
+    ws.build_stage()
+    chroot = (ws.root / "srv/sftp/abdeploy").as_posix()
+    for d in (chroot, chroot + "/staging",
+              chroot + "/staging/disk-analyzer"):
+        os.makedirs(d, exist_ok=True)
+    _seed_stat_override(ws, chroot, "0", "0", "755", "root", "root")
+    for p in (chroot + "/staging", chroot + "/staging/disk-analyzer"):
+        _seed_stat_override(ws, p, "1000", "1000", "750",
+                            "abdeploy", "abdeploy")
+    rc, out = ws.run("apply")
+    rep.require(sid, "apply-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    created = ws.state_lines("dirs-created")
+    rep.add(sid, "parents-not-reattributed", G,
+            not any(p in created for p in (chroot, chroot + "/staging",
+                                           chroot + "/staging/disk-analyzer")),
+            str(sorted(created)[:8]))
+    rep.add(sid, "traverse-grants-attributed", G,
+            sorted(ws.state_lines("acls-added"))
+            == sorted([chroot + "/staging", chroot + "/staging/disk-analyzer"]),
+            str(sorted(ws.state_lines("acls-added"))))
+    rc, out = ws.run("rollback")
+    rep.require(sid, "rollback-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc == 0:
+        rep.add(sid, "all-parents-survive", G,
+                all(os.path.isdir(p) for p in
+                    (chroot, chroot + "/staging",
+                     chroot + "/staging/disk-analyzer")), "")
+        rep.add(sid, "inventory-empty", G, not ws.inventory(),
+                str(sorted(ws.inventory())[:6]))
+        rep.add(sid, "grant-revoked", G,
+                not _read_acl_store(ws, chroot + "/staging")
+                and not _read_acl_store(ws, chroot + "/staging/disk-analyzer"),
+                "")
+
+
+def s13_incompatible_preexisting(ws, rep):
+    """STEP 69B.2.5 SECTION 1: a pre-existing chroot root with an
+    INCOMPATIBLE shape (0777) -> apply FAILS CLOSED (never silently
+    normalises or loosens); nothing is created under it; rollback is clean."""
+    sid = "S13"
+    ws.build_stage()
+    chroot = (ws.root / "srv/sftp/abdeploy").as_posix()
+    os.makedirs(chroot, exist_ok=True)
+    _seed_stat_override(ws, chroot, "0", "0", "777", "root", "root")
+    rc, out = ws.run("apply")
+    rep.add(sid, "apply-refuses-fail-closed", G, rc != 0, "rc=%d" % rc)
+    rep.add(sid, "refusal-message", G,
+            "refusing to silently normalise" in out, out[-400:])
+    rep.add(sid, "nothing-created-below-root", G,
+            not os.path.exists(chroot + "/staging"), "")
+    rep.add(sid, "root-not-tracked", G,
+            chroot not in ws.state_lines("dirs-created"), "")
+    rc, out = ws.run("rollback")
+    rep.require(sid, "rollback-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc == 0:
+        rep.add(sid, "identity-db-empty", S,
+                not ws.fake_passwd() and not ws.fake_groups(),
+                "%s %s" % (ws.fake_passwd(), ws.fake_groups()))
+
+
+def s14_preexisting_acl_grants_preserved(ws, rep):
+    """STEP 69B.2.5 SECTION 2: the staging parents pre-exist WITH the
+    traverse grant already present -> the grant is PRESERVED (never
+    attributed to acls-added), and rollback restores the exact recorded ACL
+    state (end state equals the original)."""
+    sid = "S14"
+    ws.build_stage()
+    chroot = (ws.root / "srv/sftp/abdeploy").as_posix()
+    os.makedirs(chroot, exist_ok=True)
+    _seed_stat_override(ws, chroot, "0", "0", "755", "root", "root")
+    seeded = ["user::rwx", "group:%s:--x" % ABRELEASE_GROUP]
+    for p in (chroot + "/staging", chroot + "/staging/disk-analyzer"):
+        os.makedirs(p, exist_ok=True)
+        _seed_stat_override(ws, p, "1000", "1000", "750",
+                            "abdeploy", "abdeploy")
+        _seed_acl_store(ws, p, seeded)
+    rc, out = ws.run("apply")
+    rep.require(sid, "apply-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    rep.add(sid, "grant-not-attributed", G,
+            not ws.state_lines("acls-added"),
+            str(ws.state_lines("acls-added")))
+    rep.add(sid, "preservation-logged", G, "PRESERVED" in out, "")
+    rc, out = ws.run("rollback")
+    rep.require(sid, "rollback-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc == 0:
+        rep.add(sid, "original-acl-end-state", G,
+                all(_read_acl_store(ws, p) == seeded for p in
+                    (chroot + "/staging", chroot + "/staging/disk-analyzer")),
+                str([_read_acl_store(ws, p) for p in
+                     (chroot + "/staging", chroot + "/staging/disk-analyzer")]))
+
+
+def s15_restrictive_mask_restoration(ws, rep):
+    """STEP 69B.2.5 SECTION 2: a pre-existing parent carries a restrictive
+    ACL mask -> rollback restores the exact original entry set with the mask
+    applied LAST (two-pass restoration)."""
+    sid = "S15"
+    ws.build_stage()
+    chroot = (ws.root / "srv/sftp/abdeploy").as_posix()
+    os.makedirs(chroot, exist_ok=True)
+    _seed_stat_override(ws, chroot, "0", "0", "755", "root", "root")
+    seeded = ["user::rwx", "group:%s:--x" % ABRELEASE_GROUP,
+              "mask::r-x", "other::---"]
+    want = ["user::rwx", "group:%s:--x" % ABRELEASE_GROUP,
+            "other::---", "mask::r-x"]   # mask applied LAST
+    for p in (chroot + "/staging", chroot + "/staging/disk-analyzer"):
+        os.makedirs(p, exist_ok=True)
+        _seed_stat_override(ws, p, "1000", "1000", "750",
+                            "abdeploy", "abdeploy")
+        _seed_acl_store(ws, p, seeded)
+    rc, out = ws.run("apply")
+    rep.require(sid, "apply-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    rep.add(sid, "grant-not-attributed", G,
+            not ws.state_lines("acls-added"), "")
+    rc, out = ws.run("rollback")
+    rep.require(sid, "rollback-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc == 0:
+        rep.add(sid, "mask-restored-last", G,
+                all(_read_acl_store(ws, p) == want for p in
+                    (chroot + "/staging", chroot + "/staging/disk-analyzer")),
+                str([_read_acl_store(ws, p) for p in
+                     (chroot + "/staging", chroot + "/staging/disk-analyzer")]))
+
+
+def s16_numeric_ownership_restoration(ws, rep):
+    """STEP 69B.2.5 SECTION 3: a replaced file whose numeric ownership is
+    captured at record time (uid/gid columns 7-8). On platforms without
+    os.chown (the Windows harness) ownership restoration is SIMULATED and
+    announced; the content restoration is real and byte-exact."""
+    sid = "S16"
+    ws.build_stage()
+    original = "# original v1 content - ownership 1001:1001 0640\n"
+    seed_preexisting(ws, scripts_files={"ab_server_contract.py": original})
+    fpath = (ws.root / "opt/abservers/scripts/ab_server_contract.py").as_posix()
+    _seed_stat_override(ws, fpath, "1001", "1001", "640", "writer", "writer")
+    rc, out = ws.run("apply")
+    rep.require(sid, "apply-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    recs = [l.split("|", 7) for l in ws.state_lines("preexisting-paths")]
+    frec = [p for p in recs if len(p) >= 8 and p[0] == fpath]
+    rep.add(sid, "numeric-ownership-captured", G,
+            bool(frec) and frec[0][6] == "1001" and frec[0][7] == "1001",
+            str(frec[:1]))
+    rc, out = ws.run("rollback")
+    rep.require(sid, "rollback-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc == 0:
+        chown_note = "ownership restoration is simulated" in out
+        simulated = not hasattr(os, "chown")
+        rep.add(sid, "ownership-note-consistent", G,
+                chown_note == simulated,
+                "note=%s os.chown=%s" % (chown_note, simulated))
+        content = ""
+        if os.path.exists(fpath):
+            with open(fpath, "r", encoding="utf-8") as f:
+                content = f.read()
+        rep.add(sid, "content-restored-byte-exact", G, content == original,
+                "%r" % content[:60])
+
+
+def s17_getfacl_capture_failure(ws, rep):
+    """STEP 69B.2.5 SECTION 4: a required ACL capture failure (getfacl
+    always fails) aborts the apply fail-closed; the subsequent clean rollback
+    fully restores state."""
+    _fail_injection_case(ws, rep, "getfacl:always")
+
+
+def s18_setfacl_failure_after_probe(ws, rep):
+    """STEP 69B.2.5 SECTION 4: setfacl failing after the preflight probe's
+    two calls (the S9 calibration point) aborts the apply fail-closed; the
+    clean rollback still fully restores state."""
+    _fail_injection_case(ws, rep, "setfacl:after:2")
+
+
+def s19_directory_removal_failure(ws, rep):
+    """STEP 69B.2.5 SECTION 4: phase-4 tracked-directory removal failures
+    (every os.rmdir raises) produce durable rollback-failure evidence, a
+    non-zero rollback exit and a cleanup refusal; once the evidence is
+    resolved by a human the clean rollback and cleanup both succeed."""
+    sid = "S19"
+    ws.build_stage()
+    rc, out = ws.run("apply")
+    rep.require(sid, "apply-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    rc, out = ws.run("rollback", fail_rmdir=True)
+    rep.add(sid, "rollback-fails-on-rmdir", G, rc != 0, "rc=%d" % rc)
+    fails = ws.state_lines("rollback-failures")
+    rep.add(sid, "durable-failure-evidence", G,
+            bool(fails) and any("phase 4" in l for l in fails),
+            str(fails[:2]))
+    rep.add(sid, "recovery-evidence-preserved", G, len(ws.evidence()) >= 1,
+            str(ws.evidence()))
+    rc, out = ws.run("cleanup", timeout=300)
+    rep.add(sid, "cleanup-refuses-while-evidence", G, rc != 0, "rc=%d" % rc)
+    # Human resolves the evidence, then the clean path completes.
+    for ev in ws.evidence():
+        os.unlink(str(ws.spath(ev)))
+    fp = ws.spath("rollback-failures")
+    if os.path.exists(fp):
+        os.unlink(fp)
+    rc, out = ws.run("rollback")
+    rep.require(sid, "rollback-after-resolution-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc == 0:
+        rep.add(sid, "failure-log-cleared", G,
+                not ws.state_lines("rollback-failures"), "")
+        rep.add(sid, "tracked-dirs-removed", G,
+                not os.path.exists(
+                    (ws.root / "srv/sftp/abdeploy/staging").as_posix()), "")
+        rc, out = ws.run("cleanup", timeout=300)
+        rep.add(sid, "cleanup-succeeds-after-resolution", G, rc == 0,
+                "rc=%d" % rc)
+
+
+def s20_two_full_cycles(ws, rep):
+    """STEP 69B.2.5 SECTION 6: two complete apply -> rollback cycles on one
+    workspace: every cycle exits clean, leaves an empty user area and an
+    empty rollback-failure log."""
+    sid = "S20"
+    ws.build_stage()
+    for cycle in (1, 2):
+        rc, out = ws.run("apply")
+        rep.require("%s-c%d" % (sid, cycle), "apply-rc0", G, rc == 0,
+                    "rc=%d" % rc)
+        if rc != 0:
+            print(out[-3000:])
+            return
+        rc, out = ws.run("rollback")
+        rep.require("%s-c%d" % (sid, cycle), "rollback-rc0", G, rc == 0,
+                    "rc=%d" % rc)
+        if rc != 0:
+            print(out[-3000:])
+            return
+        rep.add("%s-c%d" % (sid, cycle), "inventory-empty", G,
+                not ws.inventory(), str(sorted(ws.inventory())[:6]))
+        rep.add("%s-c%d" % (sid, cycle), "no-failure-evidence", G,
+                not ws.state_lines("rollback-failures"), "")
+
+
+def s21_unrelated_staged_artifact(ws, rep):
+    """STEP 69B.2.5 SECTION 6: a user-staged artefact under the installer-
+    managed staging directory SURVIVES rollback byte-identical (the
+    non-empty tracked directory is intentionally retained, not a failure),
+    while every installer-managed file is removed."""
+    sid = "S21"
+    ws.build_stage()
+    rc, out = ws.run("apply")
+    rep.require(sid, "apply-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    staging = ws.root / "srv/sftp/abdeploy/staging/disk-analyzer"
+    staging.mkdir(parents=True, exist_ok=True)
+    artifact = staging / "user-staged-artifact.bin"
+    blob = b"UNRELATED-STAGED-ARTEFACT\x00\x01\x02"
+    with open(artifact, "wb") as f:
+        f.write(blob)
+    rc, out = ws.run("rollback")
+    rep.require(sid, "rollback-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    survived = os.path.exists(str(artifact))
+    rep.add(sid, "artifact-survives", G, survived, str(artifact))
+    if survived:
+        with open(str(artifact), "rb") as f:
+            rep.add(sid, "artifact-byte-identical", G, f.read() == blob, "")
+    inv = ws.inventory()
+    rel = "srv/sftp/abdeploy/staging/disk-analyzer/user-staged-artifact.bin"
+    rep.add(sid, "only-artifact-remains", G, sorted(inv) == [rel],
+            str(sorted(inv)[:6]))
+    rep.add(sid, "retention-logged", G, "intentionally retained" in out, "")
+    rep.add(sid, "no-failure-evidence", G,
+            not ws.state_lines("rollback-failures"), "")
+
+
 SCENARIOS = [
     ("S1", "clean install -> rollback -> repeated rollback -> cleanup", s1_clean_lifecycle),
     ("S2", "install over pre-existing files/identities/units", s2_install_over_preexisting),
@@ -1034,6 +1481,17 @@ SCENARIOS = [
     ("S8", "cleanup refuses while recovery evidence exists", s8_cleanup_refusal),
     ("S9", "rollback-time failure injection per required restoration op (5 rules + controls)", s9_rollback_failure_injection),
     ("S10", "original ACL restoration: replaced file + pre-existing directory ACLs", s10_acl_restoration),
+    ("S11", "fresh install with pre-existing chroot root, missing staging parents", s11_fresh_missing_staging_parents),
+    ("S12", "correct pre-existing staging parents validated, never re-attributed", s12_correct_preexisting_parents),
+    ("S13", "incompatible pre-existing permissions -> fail closed, never normalised", s13_incompatible_preexisting),
+    ("S14", "pre-existing traverse ACL grant preserved, exact end-state restored", s14_preexisting_acl_grants_preserved),
+    ("S15", "restrictive ACL mask restored with mask applied LAST", s15_restrictive_mask_restoration),
+    ("S16", "numeric ownership captured at record time; restoration SIMULATED without os.chown", s16_numeric_ownership_restoration),
+    ("S17", "required ACL capture failure (getfacl) aborts apply fail-closed", s17_getfacl_capture_failure),
+    ("S18", "setfacl failure after the preflight probe aborts apply fail-closed", s18_setfacl_failure_after_probe),
+    ("S19", "phase-4 directory removal failure -> durable evidence, cleanup refusal, human resolution", s19_directory_removal_failure),
+    ("S20", "two full apply/rollback cycles on one workspace", s20_two_full_cycles),
+    ("S21", "unrelated user-staged artefact survives rollback byte-identical", s21_unrelated_staged_artifact),
 ]
 
 OUTSTANDING = [

@@ -279,7 +279,11 @@ die() { echo "[bootstrap][FAIL] $*" >&2; echo "[bootstrap] FAIL CLOSED: no succe
 # contents / original unit enabled+active states / membership changes.
 record_state_line() {
     # record_state_line <state-file-name> <line>  (idempotent, append-once)
-    grep -qxF -- "$2" "$STATE_DIR/$1" 2>/dev/null || echo "$2" >> "$STATE_DIR/$1"
+    # STEP 69B.2.5: a failed append to installer state is a REQUIRED failure
+    # (rollback evidence would be incomplete) - it must never be silent.
+    grep -qxF -- "$2" "$STATE_DIR/$1" 2>/dev/null || {
+        echo "$2" >> "$STATE_DIR/$1" || die "cannot persist installer state: $STATE_DIR/$1"
+    }
 }
 
 record_preexisting_attr() {
@@ -287,12 +291,20 @@ record_preexisting_attr() {
     # Record the ORIGINAL owner/group/mode/ACL/content-hash of a managed path
     # that pre-existed BEFORE the installer replaced it. Called only while the
     # path still holds its pre-existing content (i.e. before the write).
+    # STEP 69B.2.5: record extended to 8 pipe-separated columns
+    #   path|owner|group|mode|hash|acl|uid|gid
+    # so numeric ownership is captured at record time (rollback restoration
+    # must not depend on account-name resolution). ACL capture is now
+    # FAIL-CLOSED: a required capture failure aborts installation instead of
+    # silently recording an empty ACL (STEP 69B.2.5 SECTION 4).
     p="$1"
     [ -e "$p" ] || return 0
     grep -qF -- "$p|" "$STATE_DIR/preexisting-paths" 2>/dev/null && return 0
     owner="$(stat -c '%U' "$p" 2>/dev/null || echo '?')"
     grp="$(stat -c '%G' "$p" 2>/dev/null || echo '?')"
     mode="$(stat -c '%a' "$p" 2>/dev/null || echo '?')"
+    ouid="$(stat -c '%u' "$p" 2>/dev/null || echo '?')"
+    ogid="$(stat -c '%g' "$p" 2>/dev/null || echo '?')"
     if [ -f "$p" ]; then
         hash="$(sha256sum "$p" 2>/dev/null | cut -d' ' -f1 || echo '?')"
     else
@@ -300,9 +312,13 @@ record_preexisting_attr() {
     fi
     acl="none"
     if command -v getfacl >/dev/null 2>&1; then
-        acl="$(getfacl -p "$p" 2>/dev/null | grep -v '^#' | tr '\n' ';' || true)"
+        acl_out="$(getfacl -p "$p" 2>/dev/null)"; grc=$?
+        [ "$grc" -eq 0 ] || die "required ACL capture failed (getfacl rc=$grc) for $p"
+        acl="$(printf '%s\n' "$acl_out" | grep -v '^#' | tr '\n' ';' | sed 's/;$//')"
+        [ -n "$acl" ] || acl="none"
     fi
-    echo "$p|$owner|$grp|$mode|$hash|$acl" >> "$STATE_DIR/preexisting-paths"
+    echo "$p|$owner|$grp|$mode|$hash|$acl|$ouid|$ogid" >> "$STATE_DIR/preexisting-paths" \
+        || die "cannot persist installer state: $STATE_DIR/preexisting-paths"
 }
 
 record_installed_hash() {
@@ -312,7 +328,7 @@ record_installed_hash() {
     p="$1"
     [ -f "$p" ] || return 0
     hash="$(sha256sum "$p" 2>/dev/null | cut -d' ' -f1 || echo '?')"
-    echo "$p|$hash" >> "$STATE_DIR/file-hashes"
+    record_state_line file-hashes "$p|$hash"
 }
 
 classify_and_record_file() {
@@ -459,6 +475,10 @@ require_cmd() {
 
 preflight() {
     identify_host
+    # STEP 69B.2.5 SECTION 1/4: the state directory must exist before any state
+    # recording (preflight now records the fresh chroot root in dirs-created).
+    # Idempotent; a failed creation is a REQUIRED failure, never silent.
+    mkdir -p "$STATE_DIR" 2>/dev/null || die "cannot create installer state directory $STATE_DIR"
     for c in python3 openssl setfacl getfacl runuser setpriv systemctl id getent install sha256sum base64 useradd groupadd gpasswd; do
         require_cmd "$c"
     done
@@ -467,11 +487,23 @@ preflight() {
     log "dependency check PASSED (python3, openssl, setfacl, runuser, systemctl, coreutils)"
 
     # Filesystem/ACL support check on the filesystem holding the chroot root.
+    # STEP 69B.2.5 SECTION 1: on a FRESH installation the chroot root does not
+    # exist yet, and the old unconditional `mkdir -p "$CHROOT_ROOT"` here made
+    # create_directories' pristine-tree block skip on fresh installs (the
+    # required staging parents were never explicitly created). The root is now
+    # created with its EXACT required shape (root:root 0755), tracked in
+    # dirs-created for rollback, and the probe itself is unchanged: exactly two
+    # setfacl calls (-m then -b), so the rollback call-count baseline holds.
     probe="$CHROOT_ROOT/.ab-installer-acl-probe.$$"
-    mkdir -p "$CHROOT_ROOT" 2>/dev/null || die "cannot create $CHROOT_ROOT"
+    if [ ! -d "$CHROOT_ROOT" ]; then
+        install -d -m 0755 -o root -g root "$CHROOT_ROOT" \
+            || die "cannot create chroot root $CHROOT_ROOT (required root:root 0755)"
+        record_state_line dirs-created "$CHROOT_ROOT"
+        log "chroot root $CHROOT_ROOT created fresh (root:root 0755, recorded in dirs-created)"
+    fi
     : > "$probe" || die "cannot write into $CHROOT_ROOT"
     if setfacl -m u:root:rw- "$probe" 2>/dev/null; then
-        setfacl -b "$probe" 2>/dev/null || true
+        setfacl -b "$probe" 2>/dev/null || die "required ACL cleanup failed (setfacl -b) on $probe"
         log "POSIX ACL support check PASSED on $CHROOT_ROOT"
     else
         rm -f "$probe"
@@ -577,7 +609,7 @@ create_identities() {
         useradd --uid "$ABRESULTS_UID" --gid "$ABRESULTS_UID" --no-create-home --shell /usr/sbin/nologin \
             --comment "AB Disk Analyzer restricted results writer" "$ABRESULTS_USER" \
             || die "useradd $ABRESULTS_USER failed"
-        echo "$ABRESULTS_USER" >> "$STATE_DIR/accounts-created"
+        record_state_line accounts-created "$ABRESULTS_USER"
         log "created account $ABRESULTS_USER (UID $ABRESULTS_UID, nologin, no sudo)"
     else
         log "account $ABRESULTS_USER pre-exists; adopting (cleanup will NOT delete it)"
@@ -587,7 +619,7 @@ create_identities() {
             die "GID $ABRELEASE_GID is already in use; refusing to create $ABRELEASE_GROUP"
         fi
         groupadd --gid "$ABRELEASE_GID" "$ABRELEASE_GROUP" || die "groupadd $ABRELEASE_GROUP failed"
-        echo "$ABRELEASE_GROUP" >> "$STATE_DIR/groups-created"
+        record_state_line groups-created "$ABRELEASE_GROUP"
         log "created group $ABRELEASE_GROUP (GID $ABRELEASE_GID)"
     else
         log "group $ABRELEASE_GROUP pre-exists; adopting (cleanup will NOT delete it)"
@@ -595,7 +627,7 @@ create_identities() {
     if ! id abdeploy >/dev/null 2>&1; then
         useradd --no-create-home --shell /usr/sbin/nologin --comment "AB Disk Analyzer staging identity" abdeploy \
             || die "useradd abdeploy failed"
-        echo "abdeploy" >> "$STATE_DIR/accounts-created"
+        record_state_line accounts-created "abdeploy"
         log "created account abdeploy (nologin)"
     fi
     # Membership grant (explicit, audited). Recorded so rollback can revoke it.
@@ -604,7 +636,7 @@ create_identities() {
             log "abdeploy is already a member of $ABRELEASE_GROUP"
         else
             gpasswd -a abdeploy "$ABRELEASE_GROUP" || die "gpasswd -a abdeploy $ABRELEASE_GROUP failed"
-            echo "abdeploy:$ABRELEASE_GROUP" >> "$STATE_DIR/memberships-added"
+            record_state_line memberships-added "abdeploy:$ABRELEASE_GROUP"
             log "granted abdeploy membership of $ABRELEASE_GROUP (read access to the protected area, never world bits)"
         fi
     fi
@@ -621,10 +653,46 @@ create_identities() {
             log "$ABRESULTS_USER is already a member of $ABRELEASE_GROUP"
         else
             gpasswd -a "$ABRESULTS_USER" "$ABRELEASE_GROUP" || die "gpasswd -a $ABRESULTS_USER $ABRELEASE_GROUP failed"
-            echo "$ABRESULTS_USER:$ABRELEASE_GROUP" >> "$STATE_DIR/memberships-added"
+            record_state_line memberships-added "$ABRESULTS_USER:$ABRELEASE_GROUP"
             log "granted $ABRESULTS_USER supplementary membership of $ABRELEASE_GROUP (required to read the requests area)"
         fi
     fi
+}
+
+ensure_staging_dir() {
+    # ensure_staging_dir <path> <mode> <owner> <group>
+    # STEP 69B.2.5 SECTION 1: explicitly ensure a REQUIRED staging-parent
+    # directory exists with its exact required shape. Callers invoke this
+    # PARENT-FIRST so the full topology is created and validated in order.
+    #   - missing directory: create with the exact mode/ownership and record it
+    #     in dirs-created for rollback.
+    #   - existing directory already tracked in dirs-created (created by this
+    #     installer family): leave it alone (its shape is installer-owned).
+    #   - existing UNTRACKED directory (pre-existing host state): validate
+    #     ownership/permissions against the required shape and FAIL CLOSED when
+    #     incompatible. Pre-existing staging parents are NEVER silently
+    #     normalised or loosened (STEP 69B.2.5 SECTION 1).
+    d="$1"; want_mode="$2"; want_owner="$3"; want_group="$4"
+    if [ ! -d "$d" ]; then
+        install -d -m "0$want_mode" -o "$want_owner" -g "$want_group" "$d" \
+            || die "cannot create required directory $d (mode $want_mode owner $want_owner group $want_group)"
+        record_state_line dirs-created "$d"
+        log "created required directory $d ($want_mode $want_owner:$want_group, recorded in dirs-created)"
+        return 0
+    fi
+    if grep -qxF -- "$d" "$STATE_DIR/dirs-created" 2>/dev/null; then
+        return 0
+    fi
+    cur_mode="$(stat -c '%a' "$d" 2>/dev/null)" \
+        || die "required attribute query failed for pre-existing directory $d"
+    cur_owner="$(stat -c '%U' "$d" 2>/dev/null)" \
+        || die "required attribute query failed for pre-existing directory $d"
+    cur_group="$(stat -c '%G' "$d" 2>/dev/null)" \
+        || die "required attribute query failed for pre-existing directory $d"
+    if [ "$cur_mode" != "$want_mode" ] || [ "$cur_owner" != "$want_owner" ] || [ "$cur_group" != "$want_group" ]; then
+        die "pre-existing directory $d is $cur_mode $cur_owner:$cur_group but the required shape is $want_mode $want_owner:$want_group - refusing to silently normalise or loosen pre-existing state (resolve manually, then re-run)"
+    fi
+    log "pre-existing required directory $d validated ($cur_mode $cur_owner:$cur_group) - preserved, not re-attributed"
 }
 
 create_directories() {
@@ -645,18 +713,23 @@ create_directories() {
     # reads it through its supplementary abrelease-read membership, never
     # through world bits. Normalised on EVERY run so a re-run heals a directory
     # left in the wrong shape by an earlier installer revision.
-    if [ ! -d "$CHROOT_ROOT" ]; then
-        install -d -m 0755 -o root -g root "$CHROOT_ROOT" || die "cannot create chroot root"
-        if id abdeploy >/dev/null 2>&1; then
-            install -d -m 0750 -o abdeploy -g abdeploy "$STAGING_DIR" || die "cannot create staging dir"
-        fi
-        log "created pristine chroot tree under $CHROOT_ROOT (staging modes 0750 preserved)"
-    fi
+    # STEP 69B.2.5 SECTION 1: the old "pristine tree" block was guarded by
+    # `[ ! -d "$CHROOT_ROOT" ]`, but the preflight ACL probe used to
+    # `mkdir -p "$CHROOT_ROOT"` first - so on a FRESH installation the block
+    # was always skipped and "$CHROOT_ROOT/staging" was never explicitly
+    # created (it only appeared as a side effect of later mkdir -p calls).
+    # Each required directory is now ensured EXPLICITLY, parent-first, with
+    # its exact required shape; untracked pre-existing parents are validated
+    # fail-closed and never silently normalised.
+    ensure_staging_dir "$CHROOT_ROOT" 755 root root
+    ensure_staging_dir "$CHROOT_ROOT/staging" 750 abdeploy abdeploy
+    ensure_staging_dir "$STAGING_DIR" 750 abdeploy abdeploy
+    log "chroot topology ensured parent-first under $CHROOT_ROOT (staging modes 0750 preserved)"
     if id abdeploy >/dev/null 2>&1 && id "$ABRESULTS_USER" >/dev/null 2>&1 \
             && getent group "$ABRELEASE_GROUP" >/dev/null 2>&1; then
         if [ ! -d "$REQUESTS_DIR" ]; then
             install -d -m 2750 -o abdeploy -g "$ABRELEASE_GROUP" "$REQUESTS_DIR" || die "cannot create requests dir"
-            echo "$REQUESTS_DIR" >> "$STATE_DIR/dirs-created"
+            record_state_line dirs-created "$REQUESTS_DIR"
             log "created $REQUESTS_DIR (2750 abdeploy:$ABRELEASE_GROUP setgid)"
         fi
         # STEP 69B.2.4 item 2: the normalisation below DESTROYS any
@@ -671,7 +744,10 @@ create_directories() {
             record_preexisting_attr "$REQUESTS_DIR"
         fi
         # Normalise the directory inode (idempotent; never loosens access):
-        setfacl -b "$REQUESTS_DIR" 2>/dev/null || true
+        # STEP 69B.2.5 SECTION 4: this is a REQUIRED normalisation - a failure
+        # must never become a silent success (the old `|| true` suppressed it).
+        setfacl -b "$REQUESTS_DIR" 2>/dev/null \
+            || die "required ACL normalisation failed (setfacl -b) on $REQUESTS_DIR"
         chown "abdeploy:$ABRELEASE_GROUP" "$REQUESTS_DIR" || die "chown $REQUESTS_DIR failed"
         chmod 2750 "$REQUESTS_DIR" || die "chmod 2750 $REQUESTS_DIR failed"
         setfacl -d -m "g::r--" "$REQUESTS_DIR" || die "cannot set default ACL d:g::r-- on $REQUESTS_DIR"
@@ -689,15 +765,15 @@ create_directories() {
         log "protected results area pre-exists; ownership/mode verified, not re-created"
     else
         install -d -m 2750 -o "$ABRESULTS_USER" -g "$ABRELEASE_GROUP" "$RESULTS_DIR" || die "cannot create results area"
-        echo "$RESULTS_DIR" >> "$STATE_DIR/dirs-created"
+        record_state_line dirs-created "$RESULTS_DIR"
     fi
     if [ ! -d "$REJECTED_DIR" ]; then
         install -d -m 0700 -o "$ABRESULTS_USER" -g "$ABRESULTS_USER" "$REJECTED_DIR" || die "cannot create rejected dir"
-        echo "$REJECTED_DIR" >> "$STATE_DIR/dirs-created"
+        record_state_line dirs-created "$REJECTED_DIR"
     fi
     if [ ! -d "$REHEARSAL_ROOT" ]; then
         install -d -m 0700 -o "$ABRESULTS_USER" -g "$ABRESULTS_USER" "$REHEARSAL_ROOT" || die "cannot create rehearsal root"
-        echo "$REHEARSAL_ROOT" >> "$STATE_DIR/dirs-created"
+        record_state_line dirs-created "$REHEARSAL_ROOT"
     fi
 
     # Traverse-only ACL entries so abresults members can traverse the staging
@@ -707,18 +783,32 @@ create_directories() {
     # execute-only grants the results writer identity cannot reach the request
     # area at all and the watcher-triggered pipeline cannot work.
     for d in "$CHROOT_ROOT/staging" "$STAGING_DIR"; do
-        if [ ! -d "$d" ]; then
-            if id abdeploy >/dev/null 2>&1; then
-                install -d -m 0750 -o abdeploy -g abdeploy "$d" || die "cannot create staging parent $d"
-            else
-                die "staging parent $d missing and abdeploy absent - refusing to guess"
-            fi
+        # STEP 69B.2.5 SECTION 1: required staging parents are ensured
+        # parent-first with exact-shape validation (fail closed on incompatible
+        # pre-existing state; never silently normalised).
+        ensure_staging_dir "$d" 750 abdeploy abdeploy
+        # SECTION 2: capture the COMPLETE original ACL of any UNTRACKED
+        # pre-existing parent BEFORE any modification, so rollback can restore
+        # the exact original state. The old code attributed every directory to
+        # acls-added UNCONDITIONALLY, which would make rollback remove a grant
+        # that pre-dated the installer.
+        if ! grep -qxF -- "$d" "$STATE_DIR/dirs-created" 2>/dev/null; then
+            record_preexisting_attr "$d"
         fi
-        setfacl -m "g:$ABRELEASE_GROUP:--x" "$d" 2>/dev/null \
-            || die "cannot set traverse ACL g:$ABRELEASE_GROUP:--x on $d - the results writer identity could not read the request area; failing closed"
-        grep -qx "$d" "$STATE_DIR/acls-added" 2>/dev/null || echo "$d" >> "$STATE_DIR/acls-added"
+        # Fail-closed grant presence query: the grant is only attributed to
+        # acls-added when THIS installer run added it. Pre-existing entries,
+        # ACL masks and effective permissions are preserved as-is.
+        acl_out="$(getfacl -p "$d" 2>/dev/null)"; grc=$?
+        [ "$grc" -eq 0 ] || die "required ACL query failed (getfacl rc=$grc) on staging parent $d - traverse grant cannot be verified; failing closed"
+        if printf '%s\n' "$acl_out" | grep -q -e "^g:$ABRELEASE_GROUP:" -e "^group:$ABRELEASE_GROUP:"; then
+            log "traverse ACL grant for $ABRELEASE_GROUP already present on $d - PRESERVED (not attributed to acls-added)"
+        else
+            setfacl -m "g:$ABRELEASE_GROUP:--x" "$d" 2>/dev/null \
+                || die "cannot set traverse ACL g:$ABRELEASE_GROUP:--x on $d - the results writer identity could not read the request area; failing closed"
+            record_state_line acls-added "$d"
+        fi
     done
-    log "traverse ACLs applied (fatal dependency verified): staging parents x-only for $ABRELEASE_GROUP"
+    log "traverse ACLs ensured (fatal dependency verified): staging parents x-only for $ABRELEASE_GROUP"
 }
 
 install_components() {
@@ -732,7 +822,7 @@ install_components() {
         classify_and_record_file "$SCRIPTS_DIR/$m.py"
         install -m 0644 -o root -g root "$src" "$SCRIPTS_DIR/$m.py" || die "install failed: $m.py"
         record_installed_hash "$SCRIPTS_DIR/$m.py"
-        echo "$SCRIPTS_DIR/$m.py" >> "$STATE_DIR/files-installed"
+        record_state_line files-installed "$SCRIPTS_DIR/$m.py"
     done
     # The processor is installed under BOTH names: the repository name and the
     # dashed name referenced by the shipped unit template (the rendered unit is
@@ -743,11 +833,12 @@ install_components() {
     classify_and_record_file "$SCRIPTS_DIR/ab_disk_results_process.py"
     install -m 0644 -o root -g root "$src" "$SCRIPTS_DIR/ab_disk_results_process.py" || die "install failed: processor"
     record_installed_hash "$SCRIPTS_DIR/ab_disk_results_process.py"
+    record_state_line files-installed "$SCRIPTS_DIR/ab_disk_results_process.py"
     classify_and_record_file "$SCRIPTS_DIR/ab-disk-results-process.py"
     install -m 0644 -o root -g root "$src" "$SCRIPTS_DIR/ab-disk-results-process.py" || die "install failed: processor (dashed name)"
     record_installed_hash "$SCRIPTS_DIR/ab-disk-results-process.py"
-    echo "$SCRIPTS_DIR/ab_disk_results_process.py" >> "$STATE_DIR/files-installed"
-    echo "$SCRIPTS_DIR/ab-disk-results-process.py" >> "$STATE_DIR/files-installed"
+    record_state_line files-installed "$SCRIPTS_DIR/ab_disk_results_process.py"
+    record_state_line files-installed "$SCRIPTS_DIR/ab-disk-results-process.py"
 
     for t in "$STAGE"/tests/test_*.py; do
         [ -f "$t" ] || continue
@@ -756,7 +847,7 @@ install_components() {
         classify_and_record_file "$SCRIPTS_DIR/tests/$base"
         install -m 0644 -o root -g root "$t" "$SCRIPTS_DIR/tests/$base" || die "install failed: $base"
         record_installed_hash "$SCRIPTS_DIR/tests/$base"
-        echo "$SCRIPTS_DIR/tests/$base" >> "$STATE_DIR/files-installed"
+        record_state_line files-installed "$SCRIPTS_DIR/tests/$base"
     done
     # Unit templates travel alongside the test suites: the on-host e2e suite
     # (test_end_to_end_69b21.py, section E) resolves its unit templates at
@@ -772,7 +863,7 @@ install_components() {
         classify_and_record_file "$SCRIPTS_DIR/systemd/$unit"
         install -m 0644 -o root -g root "$src" "$SCRIPTS_DIR/systemd/$unit" || die "install failed: template $unit"
         record_installed_hash "$SCRIPTS_DIR/systemd/$unit"
-        echo "$SCRIPTS_DIR/systemd/$unit" >> "$STATE_DIR/files-installed"
+        record_state_line files-installed "$SCRIPTS_DIR/systemd/$unit"
     done
 }
 
@@ -786,7 +877,9 @@ generate_test_trust_material() {
     classify_and_record_file "$TESTKEY_XML"
     openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$TESTKEY_PRIV" 2>/dev/null \
         || die "test key generation failed"
-    chmod 0600 "$TESTKEY_PRIV" || true
+    # STEP 69B.2.5 SECTION 4: restricting the private test key is a REQUIRED
+    # operation - never a silent success.
+    chmod 0600 "$TESTKEY_PRIV" || die "cannot restrict permissions on test private key $TESTKEY_PRIV"
     record_installed_hash "$TESTKEY_PRIV"
     openssl pkey -in "$TESTKEY_PRIV" -pubout -outform DER 2>/dev/null | base64 -w0 > "$STATE_DIR/.spki.b64" \
         || die "public key extraction failed"
@@ -794,10 +887,10 @@ generate_test_trust_material() {
     rm -f "$STATE_DIR/.spki.b64"
     printf '<UpdateTrustKey keyOrigin="test"><PublicKey>%s</PublicKey></UpdateTrustKey>\n' "$spki" > "$TESTKEY_XML" \
         || die "cannot write test trust key XML"
-    chmod 0644 "$TESTKEY_XML"
+    chmod 0644 "$TESTKEY_XML" || die "cannot set permissions on test trust key XML $TESTKEY_XML"
     record_installed_hash "$TESTKEY_XML"
-    echo "$TESTKEY_XML" >> "$STATE_DIR/files-installed"
-    echo "$TESTKEY_PRIV" >> "$STATE_DIR/files-installed"
+    record_state_line files-installed "$TESTKEY_XML"
+    record_state_line files-installed "$TESTKEY_PRIV"
     log "disposable TEST trust material generated (keyOrigin=test, RSA-3072/PSS-SHA256)"
 }
 
@@ -818,8 +911,8 @@ render_units() {
         install -m 0644 -o root -g root "$out.tmp" "$out" || die "install failed: $unit"
         record_installed_hash "$out"
         rm -f "$out.tmp"
-        echo "$out" >> "$STATE_DIR/files-installed"
-        echo "$out" >> "$STATE_DIR/units-installed"
+        record_state_line files-installed "$out"
+        record_state_line units-installed "$out"
         log "installed unit $out"
     done
     # The service template hard-codes --require-uid 1002; verify it matches.
@@ -829,8 +922,9 @@ render_units() {
 }
 
 record_unit_enabled() {
-    # Idempotent tracking update (do_rollback reads this list).
-    grep -qx "$1" "$STATE_DIR/units-enabled" 2>/dev/null || echo "$1" >> "$STATE_DIR/units-enabled"
+    # Idempotent tracking update (do_rollback reads this list). STEP 69B.2.5:
+    # the tracking append is now fail-closed (record_state_line).
+    record_state_line units-enabled "$1"
     # Original enabled/active state is recorded ONCE per unit (first apply =
     # the true pre-install baseline); re-installs never overwrite it, so the
     # original service states survive repeated and partial installations.
@@ -841,7 +935,7 @@ record_unit_enabled() {
         # second line), so phase 3 restores exactly what was there before.
         en="$(systemctl is-enabled "$1" 2>/dev/null || true)"
         ac="$(systemctl is-active "$1" 2>/dev/null || true)"
-        echo "$1|$en|$ac" >> "$STATE_DIR/unit-original-state"
+        record_state_line unit-original-state "$1|$en|$ac"
         log "recorded original state of unit $1: enabled='$en' active='$ac'"
     fi
 }
@@ -995,6 +1089,12 @@ PYEOF
 }
 
 do_apply() {
+    # STEP 69B.2.5 SECTION 4: attribution must exist at the moment of ANY
+    # failure - including a preflight abort (preflight now mutates: it creates
+    # the state directory and the fresh chroot root). The initial empty
+    # manifest is written BEFORE anything else mutates, so do_rollback can
+    # always attribute state even when apply dies in preflight.
+    write_manifest || die "cannot write the initial installer manifest"
     preflight
     mkdir -p "$STATE_DIR" && chmod 0700 "$STATE_DIR"
     # Phase-boundary manifest writes (STEP 69B.2.2): a mid-apply failure used
@@ -1074,6 +1174,16 @@ do_rollback() {
     # die anywhere inside it) leaves durable recovery evidence behind and
     # destroys NO installer state.
     trap 'rc=$?; if [ "$rc" -ne 0 ]; then rollback_evidence "$rc"; fi' EXIT
+    # STEP 69B.2.5 SECTION 4: snapshot restoration-record EMPTINESS before
+    # preflight runs - preflight itself records installer-managed state (the
+    # chroot root it creates fresh), which must not be mistaken for state
+    # recorded by apply by the phase-0 baseline gate below.
+    rb_pregate_state=empty
+    for f in accounts-created groups-created memberships-added files-installed \
+             new-files replaced-files preexisting-paths file-hashes dirs-created \
+             acls-added units-installed units-enabled unit-original-state; do
+        if [ -s "$STATE_DIR/$f" ]; then rb_pregate_state=state; break; fi
+    done
     preflight
     [ -f "$MANIFEST" ] || die "no installer manifest found; refusing to roll back state we cannot attribute"
 
@@ -1122,7 +1232,18 @@ do_rollback() {
     # --- Phase 0: verify backup integrity + detect unexpected modifications
     # BEFORE any destructive action (fail closed).
     baseline="$(cat "$STATE_DIR/baseline-backup" 2>/dev/null || cat "$STATE_DIR/last-backup" 2>/dev/null || true)"
-    if [ -z "$baseline" ] || [ ! -d "$BACKUP_ROOT/$baseline" ]; then
+    if [ -z "$baseline" ]; then
+        # STEP 69B.2.5 SECTION 4: an empty baseline means backup_existing never
+        # completed. That is legitimate ONLY when apply died before recording ANY
+        # installer-managed restoration state (checked via the pre-preflight
+        # snapshot): rollback is then a VERIFIED no-op, never a silent success.
+        # Any restoration state recorded by apply while the baseline is missing
+        # means the baseline was lost or destroyed -> fail closed.
+        if [ "$rb_pregate_state" = "state" ]; then
+            die "baseline backup record missing while installer-managed restoration state exists; refusing destructive rollback"
+        fi
+        log "no baseline backup and no apply-recorded restoration state: rollback is a verified no-op"
+    elif [ ! -d "$BACKUP_ROOT/$baseline" ]; then
         die "baseline backup missing or damaged (baseline='$baseline'); refusing destructive rollback"
     fi
     log "verifying baseline backup integrity and checking for unexpected modifications"
@@ -1238,9 +1359,14 @@ print("removed %d installer-created file(s) with no baseline original" % removed
 
 # --- Phase 2: restore replaced files from the VERIFIED baseline backup,
 # re-applying the original ownership and mode recorded at classification time.
+# STEP 69B.2.5 SECTION 3: the preexisting record is now 8 columns
+# (path|owner|group|mode|hash|acl|uid|gid). Ownership restoration is
+# NUMERIC-FIRST: the numeric uid/gid captured at record time wins whenever it
+# is available, so restoration never depends on account-name resolution. Name
+# resolution remains only as a fallback for records captured without numerics.
 attrs = {}
 for line in lines('preexisting-paths'):
-    parts = line.split('|', 5)
+    parts = line.split('|', 7)
     if parts:
         attrs[parts[0]] = parts
 restored = 0
@@ -1249,6 +1375,34 @@ try:
     import grp
 except ImportError:
     pwd = grp = None
+
+def _resolve_uid(numeric_field, name_field):
+    if numeric_field not in ('?', '') and numeric_field.isdigit():
+        return int(numeric_field)
+    if name_field not in ('?', '') and pwd is not None:
+        try:
+            return pwd.getpwnam(name_field).pw_uid
+        except KeyError:
+            return None
+    return None
+
+def _resolve_gid(numeric_field, name_field):
+    if numeric_field not in ('?', '') and numeric_field.isdigit():
+        return int(numeric_field)
+    if name_field not in ('?', '') and grp is not None:
+        try:
+            return grp.getgrnam(name_field).gr_gid
+        except KeyError:
+            return None
+    return None
+
+CHOWN_AVAILABLE = hasattr(os, 'chown')
+if not CHOWN_AVAILABLE:
+    # Platforms without os.chown (e.g. the Windows/MSYS test harness):
+    # ownership restoration is SIMULATED there (documented in the harness);
+    # mode restoration still applies.
+    print("note: platform lacks os.chown - ownership restoration is simulated; "
+          "mode restoration still applies", file=sys.stderr)
 for p in sorted(replaced_files):
     bkp = find_backup(p)
     if bkp is None:
@@ -1258,13 +1412,19 @@ for p in sorted(replaced_files):
     with open(bkp, 'rb') as src, open(p, 'wb') as dst:
         dst.write(src.read())
     rec = attrs.get(p)
-    if rec and pwd is not None and len(rec) >= 4:
+    if rec and len(rec) >= 8:
         try:
-            uid = pwd.getpwnam(rec[1]).pw_uid if rec[1] not in ('?', '') else -1
-            gid = grp.getgrnam(rec[2]).gr_gid if rec[2] not in ('?', '') else -1
-            if uid >= 0 and gid >= 0:
-                os.chown(p, uid, gid)
+            uid = _resolve_uid(rec[6], rec[1])
+            gid = _resolve_gid(rec[7], rec[2])
+            if CHOWN_AVAILABLE:
+                # os.chown(p, -1, x) leaves the corresponding id unchanged, so
+                # an unresolvable id never clobbers a resolvable one.
+                os.chown(p, uid if uid is not None else -1,
+                         gid if gid is not None else -1)
             if rec[3] not in ('?', ''):
+                # MODE restoration runs on every platform (chown first: on
+                # Linux chown can clear special bits, so the recorded mode -
+                # including setgid - is applied AFTER the ownership change).
                 os.chmod(p, int(rec[3], 8))
         except (KeyError, ValueError, OSError) as exc:
             print("could not re-apply original attributes for %s: %s" % (p, exc),
@@ -1272,6 +1432,40 @@ for p in sorted(replaced_files):
             sys.exit(1)
     restored += 1
 print("restored %d replaced file(s) from baseline backup %s" % (restored, baseline))
+
+# --- Phase 0b (STEP 69B.2.5 SECTION 3): restore ownership + mode of
+# PRE-EXISTING DIRECTORIES the installer modified (hash column records "<dir>").
+# The replaced-file loop above never covered directories: apply-time
+# normalisation (chown/chmod/setfacl -b on the requests dir, traverse grants on
+# staging parents) can leave pre-existing directory inodes in the installer's
+# shape, and rollback must restore the ORIGINAL numeric ownership + mode. ACL
+# restoration for these paths is phase 2b's job; installer-CREATED directories
+# are phase 4's job (removed when empty), never restored here. Ordering:
+# ownership first, mode second (chown can clear special bits on Linux).
+dir_restored = 0
+for p in sorted(attrs):
+    rec = attrs[p]
+    if len(rec) < 8 or rec[4] != '<dir>':
+        continue
+    if p in replaced_files:
+        continue  # file record; already restored above
+    if not os.path.isdir(p):
+        print("pre-existing directory absent at rollback (expected absence): %s" % p)
+        continue
+    try:
+        uid = _resolve_uid(rec[6], rec[1])
+        gid = _resolve_gid(rec[7], rec[2])
+        if CHOWN_AVAILABLE:
+            os.chown(p, uid if uid is not None else -1,
+                     gid if gid is not None else -1)
+        if rec[3] not in ('?', ''):
+            os.chmod(p, int(rec[3], 8))
+        dir_restored += 1
+    except (KeyError, ValueError, OSError) as exc:
+        print("could not restore original attributes of pre-existing directory %s: %s"
+              % (p, exc), file=sys.stderr)
+        sys.exit(1)
+print("restored attributes of %d pre-existing directory record(s)" % dir_restored)
 PYEOF
     [ $? -eq 0 ] || die "rollback verification/restoration failed (see messages above)"
 
@@ -1284,12 +1478,17 @@ PYEOF
     # path that no longer exists is an EXPECTED ABSENCE, not a failure. An
     # unrecorded ACL ("none"/empty) means nothing was recorded - there is
     # nothing to restore, which is distinguished from an actual failure.
+    # STEP 69B.2.5 SECTION 3: the record is now 8 columns
+    # (path|owner|group|mode|hash|acl|uid|gid); the ACL field is extracted with
+    # cut -f6 (NOT -f6-) so the trailing uid|gid columns can never pollute the
+    # ACL text. Mask entries are re-applied LAST (two-pass) so that on a real
+    # Linux host the mask never intermediates masking of named entries.
     if [ -f "$STATE_DIR/preexisting-paths" ]; then
         while IFS= read -r line; do
             [ -n "$line" ] || continue
             p="${line%%|*}"
             [ -n "$p" ] || continue
-            acl="$(printf '%s\n' "$line" | cut -d'|' -f6-)"
+            acl="$(printf '%s\n' "$line" | cut -d'|' -f6)"
             case "$acl" in
                 ''|none|none\;*|';') continue ;;
             esac
@@ -1299,18 +1498,36 @@ PYEOF
             fi
             # Clear, then re-apply each recorded entry verbatim. Both the real
             # setfacl and the harness substitute accept getfacl-text entries one
-            # per -m.
+            # per -m. Mask entries are applied in a SECOND pass (last).
             setfacl -b "$p" >/dev/null 2>&1
             if [ $? -ne 0 ]; then
                 rb_fail "setfacl -b $p" "could not clear ACLs before re-applying recorded entries"
             fi
             old_ifs="$IFS"
             IFS=';'
+            # Pass 1: every non-mask recorded entry.
             for entry in $acl; do
                 [ -n "$entry" ] || continue
+                case "$entry" in
+                    mask::*) continue ;;
+                esac
                 setfacl -m "$entry" "$p" >/dev/null 2>&1
                 if [ $? -ne 0 ]; then
                     rb_fail "setfacl -m $entry on $p" "recorded ACL entry could not be re-applied"
+                fi
+            done
+            # Pass 2: mask entries LAST (the mask constrains effective rights
+            # of named entries on a real host; applying it last keeps the
+            # intermediate state from masking entries still being re-applied).
+            for entry in $acl; do
+                [ -n "$entry" ] || continue
+                case "$entry" in
+                    mask::*) ;;
+                    *) continue ;;
+                esac
+                setfacl -m "$entry" "$p" >/dev/null 2>&1
+                if [ $? -ne 0 ]; then
+                    rb_fail "setfacl -m $entry on $p" "recorded ACL mask entry could not be re-applied"
                 fi
             done
             # Verify by end state: every recorded entry must be present.
@@ -1335,21 +1552,47 @@ PYEOF
 
     # --- Phase 4: remove installer-created directories (deepest first, only if
     # empty and tracked). Pre-existing directories are never removed.
+    # STEP 69B.2.5 SECTION 4: a removal ERROR is a REQUIRED operation failure -
+    # it is collected into the durable rollback failure log and the phase exits
+    # non-zero, so the final gate fails the rollback instead of reporting
+    # silent success. An intentionally-retained NON-EMPTY tracked directory (it
+    # may hold user-staged artefacts that must never be destroyed) is a
+    # deliberate outcome and is NOT a failure.
     if [ -f "$MANIFEST" ]; then
-        python3 - "$MANIFEST" <<'PYEOF'
+        python3 - "$MANIFEST" "$RB_FAILLOG" <<'PYEOF'
 import json, os, sys
-with open(sys.argv[1], 'r', encoding='utf-8') as f:
+manifest_path, faillog_path = sys.argv[1:3]
+with open(manifest_path, 'r', encoding='utf-8') as f:
     doc = json.load(f)
+failures = []
 for p in sorted(doc.get("dirsCreated", []), key=len, reverse=True):
     try:
         if os.path.isdir(p) and not os.path.islink(p) and not os.listdir(p):
             os.rmdir(p)
             print("removed empty tracked dir: %s" % p)
         elif os.path.isdir(p):
-            print("tracked dir not empty, left in place: %s" % p)
+            # Intentional retention: a non-empty tracked directory may contain
+            # user-staged artefacts; destroying them is forbidden.
+            print("tracked dir not empty, intentionally retained (may contain "
+                  "user artefacts): %s" % p)
     except OSError as exc:
-        print("could not remove %s: %s" % (p, exc), file=sys.stderr)
+        failures.append("phase 4 tracked-directory removal %s: %s" % (p, exc))
+if failures:
+    with open(faillog_path, 'a', encoding='utf-8') as f:
+        for line in failures:
+            f.write(line + "\n")
+    print("phase 4: %d directory-removal failure(s) recorded in %s"
+          % (len(failures), faillog_path), file=sys.stderr)
+    sys.exit(1)
 PYEOF
+        p4_rc=$?
+        if [ "$p4_rc" -ne 0 ]; then
+            if [ ! -s "$RB_FAILLOG" ]; then
+                rb_fail "phase 4 tracked-directory removal" "python exited $p4_rc without recording details in $RB_FAILLOG"
+            else
+                log "phase 4 recorded directory-removal failure(s) in $RB_FAILLOG (rollback will exit incomplete)"
+            fi
+        fi
     fi
 
     # --- Phase 5: revoke installer-added ACLs on staging parents. The traverse

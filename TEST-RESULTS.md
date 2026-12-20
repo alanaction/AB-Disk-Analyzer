@@ -1,6 +1,67 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
-## STEP 69B.2.4 complete — final pre-installation corrections — 2026-12-19 (CURRENT)
+## STEP 69B.2.5 complete — fresh-installation directory initialization, ACL preservation and failure-suppression corrections — 2026-12-20 (CURRENT)
+
+Application version remains 1.2.1 (no increment); development branch only. NO application
+functionality change (application source untouched); NO production connection; NO test-container
+connection; NO SSH/SFTP execution; NO installation or service activation; NO production signing
+material; NO candidate generation; NO releases or tags; NO main-branch change; NO website change;
+the integration gate stays DISABLED; Step 69B.3 NOT started. The test-only installer
+(tools/Install-IsolatedTestHost.ps1) was executed in OFFLINE PLAN MODE ONLY (EXIT=0) and remains
+NOT APPLIED; its production refusal was re-verified (target 10.0.0.148 → REFUSED, EXIT=1). All
+behavioral testing was confined to disposable temporary directories on Windows; MSYS2/Windows
+permission and ACL behaviour is NOT treated as authoritative evidence of native Debian behaviour.
+
+Corrections implemented this step (all in the test-only installer, the behavioral harness and the
+stub layer — see CHANGELOG.md and PROGRESS.md for detail):
+(1) CRITICAL — fresh installation directory initialization: the installer bootstrap now creates
+the chroot parent chain parent-first (root /srv/sftp/abdeploy root:root 0755; staging parents
+abdeploy:abdeploy 0750 with 2750+default-ACL requests area), validates any PRE-EXISTING parents
+without silently normalising or loosening them, fails closed on incompatible pre-existing state,
+and records every installer-created directory in dirs-created for rollback. (2) Staging-parent
+ACL preservation: the complete original ACL of each staging parent is captured BEFORE modification;
+rollback distinguishes installer-added grants from pre-existing grants and restores the exact
+original state (pre-existing traverse grants preserved, never removed). (3) Directory ownership and
+permission restoration is numeric-UID/GID-first (not name-dependent), so restored ownership survives
+identity-name changes. (4) Failure-suppression corrections: required restoration failures are never
+silent — every phase verifies end state, records durable rollback-failures evidence naming the
+failed operation, and exits nonzero; intentionally retained non-empty installer-created directories
+are distinguished from genuine failures; the phase-0 baseline gate now distinguishes a VERIFIED
+no-op rollback (no baseline AND no apply-recorded restoration state) from a lost/destroyed
+baseline (fail closed). (5) SSH readiness documented in server/linux/INSTALLATION-PLAN.md §16 —
+key-based authentication mandatory, host-key TOFU via accept-new with out-of-band fingerprint
+verification, no production credential involved; no connection was established or authorized.
+
+Recorded results (all runs on the development workstation, 2026-12-20):
+- Behavioral rollback harness tools/test_installer_rollback_behavior.py — scenarios S1–S21
+  (new this step: S11 fresh missing staging parents, S12 correct pre-existing parents, S13
+  incompatible pre-existing fail-closed, S14 pre-existing traverse ACL grants preserved, S15
+  restrictive mask restored mask-last, S16 numeric ownership (restoration SIMULATED — Windows has
+  no os.chown), S17 getfacl capture failure, S18 setfacl failure after probe, S19 phase-4 directory
+  removal failure, S20 two full install/rollback cycles, S21 unrelated staged artefact byte-identical
+  after rollback): TOTAL 255/255 checks passed — GENUINE 227/227, SIMULATED 28/28; EXIT=0.
+  No existing assertion was weakened; the S9 setfacl injection was RE-CALIBRATED (fresh tracked
+  staging parents are removed as expected absence, so the injection now seeds the production M-2
+  shape with pre-existing untracked parents — the exact configuration where phase 5 must revoke an
+  installer-added traverse grant).
+- server/linux/tests/test_watcher_dispatch.py 16/16; test_watcher_cleanup.py 19/19;
+  tests/test_contract.py suite 74 passed/0 failed; test_disk_results_process.py suite 72/0;
+  test_zip_verify.py suite 47/0; test_deployment_rehearsal.py suite 142/0;
+  test_end_to_end_69b21.py 155 passed/0 failed/1 skipped (E06 POSIX-publication-mode is
+  Linux-only by design).
+- Release-automation self-test tools/Test-ReleaseAutomation.ps1 — 184/184 (baseline unchanged).
+- Application suite (tests/ABDiskAnalyzer.Tests) — 61 passed / 1 failed (T08 AccessDenied
+  environmental: elevated session bypasses the deny ACE; unchanged, not weakened).
+- `dotnet build ABDiskAnalyzer.slnx -c Release` — 0 warnings, 0 errors.
+- Installer offline plan mode: EXIT=0. Production-target refusal (10.0.0.148): REFUSED, EXIT=1.
+
+Outstanding native-Linux validation items (never faked here): real POSIX ACL enforcement
+(setfacl stubbed), real identity separation and kernel permission enforcement (fake identity DB),
+real systemd semantics and the watcher functional suite (Linux-only), E06 POSIX check, T08
+non-elevated-session condition, and the native Debian installation of the protected-results
+processor (future human-executed action; INSTALLATION-PLAN.md §12/§15).
+
+## STEP 69B.2.4 complete — final pre-installation corrections — 2026-12-19
 
 Application version remains 1.2.1 (no increment), work on development only. No production
 connection, upload, trigger, signing or publication occurred; no production account or

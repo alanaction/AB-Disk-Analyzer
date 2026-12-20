@@ -681,6 +681,72 @@ never automatically, and never as part of the guided release workflow.
    explicit human action (`Manage-Release.ps1 -Action enable-server-integration`)
    and is NOT part of this test-only procedure.
 
+## 16. SSH readiness assessment (STEP 69B.2.5 section 5 — documented
+## 2026-12-20; CLAUDE has established NO SSH or SFTP connection to ANY host,
+## and weakens NO existing target identity protection)
+
+**Transport shape (as implemented).** `tools/Install-IsolatedTestHost.ps1`
+connects from the Windows workstation using the built-in OpenSSH client
+(`ssh.exe` / `scp.exe`) with `-o BatchMode=yes`. BatchMode never prompts:
+**key-based authentication is mandatory** — a password-only setup fails closed
+with "cannot reach the target host". The installer stages the bootstrap over
+`scp`, executes it over `ssh`, and propagates the bootstrap's exit status.
+
+**Authentication requirements (all owner-executed).**
+1. OpenSSH client present on the workstation (standard on Windows 10/11).
+2. An operator key pair whose PUBLIC half is installed in
+   `root@ABServers-Release-Test (10.0.0.149):/root/.ssh/authorized_keys`
+   (mode 0600). The private key never leaves the workstation.
+3. Host-key trust: the installer uses
+   `StrictHostKeyChecking=accept-new` (trust-on-first-use). The owner should
+   observe the container's host-key fingerprint OUT-OF-BAND (container console:
+   `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`) before or immediately
+   after first contact and confirm it matches the recorded `known_hosts`
+   entry. Never weaken this to `StrictHostKeyChecking=no` or
+   `UserKnownHostsFile=NUL` — that would defeat the target identity protections
+   below, which STEP 69B.2.5 does NOT relax: the installer refuses
+   `Web-Server` and `10.0.0.148` BEFORE any connection, requires the target
+   to be exactly `ABServers-Release-Test` / `10.0.0.149`, and the bootstrap's
+   `identify_host` positively identifies the remote test host.
+4. No production credential, password, token or endpoint is involved at any
+   point in this readiness path.
+
+**Owner-executed readiness checks (Windows PowerShell).** Steps 1–3 involve no
+connection to any host; step 4 is the first contact and is owner-executed:
+
+```powershell
+# 1. OpenSSH client present?
+Get-Command ssh.exe, scp.exe | Format-Table Name, Version, Source
+ssh -V
+
+# 2. Test container SSH port reachable from this workstation?
+Test-NetConnection 10.0.0.149 -Port 22
+
+# 3. Record the container's host-key fingerprint OUT-OF-BAND (via the
+#    container console), e.g.:  ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+
+# 4. Key-based, non-interactive auth works (the exact shape the installer
+#    requires)? Expect: ABServers-Release-Test / root / Linux.
+ssh -o BatchMode=yes -o ConnectTimeout=10 root@10.0.0.149 "hostname; id -un; uname -sr"
+
+#    First contact records the host key (accept-new); verify it against step 3:
+ssh-keygen -F 10.0.0.149
+
+# 5. If no suitable key exists yet (owner-executed; private key never leaves
+#    the workstation):
+ssh-keygen -t ed25519 -f "$HOME\.ssh\abservers_release_test"
+#    then append the .pub half to root@10.0.0.149:/root/.ssh/authorized_keys
+#    via the container console (mode 0600), and re-run step 4.
+```
+
+**Readiness verdict.** The workstation-side prerequisites are verifiable with
+the read-only checks above; the only outstanding prerequisites before a
+HUMAN-EXECUTED installer run are (a) the operator public key installed in the
+test container's `authorized_keys` and (b) out-of-band host-key fingerprint
+confirmation. `-Mode plan` remains usable offline for plan review without any
+connection. No SSH or SFTP connection has been established by CLAUDE for this
+assessment, and this section authorizes none.
+
 ---
 
 *This file is planning material checked into the repository for review. It does

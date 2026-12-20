@@ -21,6 +21,12 @@ entirely inside the harness's disposable state directory (HB_STATE):
                     simulated; MSYS cannot enforce it for this account)
   setfacl/getfacl - fake ACL store (HB_STATE/fakeacls/); the real MSYS ACL
                     implementation does NOT work on this filesystem
+  stat            - ownership/mode reporting (STEP 69B.2.5): per-path override
+                    store (HB_STATE/fakestat/) renders the -c format; unseeded
+                    paths fall through to the REAL stat (env HB_REAL_STAT) so
+                    existing behaviour is preserved. The MSYS stat cannot
+                    express abdeploy:abdeploy 0750, so scenarios that need it
+                    seed overrides.
   chown           - no-op success (ownership simulation)
   runuser/setpriv - passthrough (never used for real work by the bootstrap)
   openssl         - passthrough to the REAL openssl unless a failure rule fires
@@ -548,6 +554,72 @@ def _acl_store(path):
     return os.path.join(state_dir(), "fakeacls", _sanitize(path))
 
 
+def _stat_override_store(path):
+    # STEP 69B.2.5: per-path ownership/mode override store. The REAL MSYS stat
+    # reports owner=Alan group=UNKNOWN mode=755 for EVERY path, so it cannot
+    # express the abdeploy:abdeploy 0750 staging-parent shape a real Linux
+    # host would report. Seeded overrides let scenarios control exactly what
+    # `stat -c` reports for a path; unseeded paths fall through to the real
+    # stat so existing behaviour is preserved byte-for-byte.
+    return os.path.join(state_dir(), "fakestat", _sanitize(path))
+
+
+def _real_stat(args):
+    real = os.environ.get("HB_REAL_STAT") or ""
+    if not real or not os.path.exists(real):
+        sys.stderr.write("stat: no override for this path and HB_REAL_STAT is "
+                         "unavailable - failing closed\n")
+        return 1
+    return subprocess.call([real] + list(args))
+
+
+def cmd_stat(args):
+    """stat substitute: override store first, real-stat fall-through for the
+    rest. Override file holds ONE line: "uid gid mode owner group". The -c
+    format tokens %U %G %u %g %a are rendered from the override when present.
+    Paths without an override are delegated to the real stat (HB_REAL_STAT),
+    preserving existing harness behaviour for unseeded paths exactly."""
+    args = list(args)
+    fmt = None
+    paths = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "-c":
+            if i + 1 < len(args):
+                fmt = args[i + 1]
+                i += 1
+        elif a.startswith("-"):
+            pass
+        else:
+            paths.append(a)
+        i += 1
+    if fmt is None:
+        # No format requested: delegate everything to the real stat.
+        return _real_stat(args)
+    rc = 0
+    for p in paths:
+        ov = _stat_override_store(p)
+        if os.path.exists(ov):
+            with open(ov, "r", encoding="utf-8") as f:
+                toks = f.read().split()
+            if len(toks) != 5:
+                sys.stderr.write("stat override malformed (need 5 tokens: "
+                                 "uid gid mode owner group): %s\n" % p)
+                rc = 1
+                continue
+            uid, gid, mode, owner, grp = toks
+            line = (fmt.replace("%U", owner).replace("%G", grp)
+                        .replace("%u", uid).replace("%g", gid)
+                        .replace("%a", mode))
+            print(line)
+        else:
+            r = _real_stat(["-c", fmt, p])
+            if r != 0:
+                rc = r
+    return rc
+
+
 def cmd_setfacl(args):
     entries = []
     clear = False
@@ -634,6 +706,7 @@ COMMANDS = {
     "install": cmd_install,
     "setfacl": cmd_setfacl,
     "getfacl": cmd_getfacl,
+    "stat": cmd_stat,
     "chown": cmd_passthrough,
     "runuser": cmd_passthrough,
     "setpriv": cmd_passthrough,
