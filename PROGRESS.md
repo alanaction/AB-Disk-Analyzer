@@ -1,6 +1,55 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**Native Debian installation failure corrections — STEP 69B.2.7 (2026-12-20, COMPLETE:
+repository corrections, local testing and documentation only).** Application version stays
+1.2.1 (no increment), NO application source modified, development branch only; NO SSH/SCP/
+SFTP connection of any kind, NO change to ABServers-Release-Test (the interrupted container is
+left completely unchanged for recovery validation), NO production access, NO signing/staging/
+publication/releases/tags, NO website change, integration gate stays DISABLED, Step 69B.3 NOT
+started. This step corrects the failure chain observed when the first native installation attempt
+on the isolated test host was interrupted: a Python `datetime.datetime.utcnow()`
+DeprecationWarning emitted on remote stderr became a terminating NativeCommandError via the
+PowerShell native-command `2>&1` redirection under `$ErrorActionPreference='Stop'`, destroying
+the real remote exit status and losing the evidence of what actually happened. Post-incident state
+on the test host (NOT touched here): nothing installed; residual staging directory
+/var/tmp/ab-di-stage-20261220114028 (root:root 0700); installer state manifest
+/var/lib/ab-disk-analyzer-installer/manifest.json with EMPTY attribution arrays. Corrections:
+(1) deprecated naive UTC timestamps eliminated — every installer timestamp now uses
+datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ') (byte-identical
+output format, backward-compatible manifests); no warning suppression anywhere (harness static
+checks enforce both facts). (2) ALL SSH/SCP/native execution paths in the installer rewired to
+the new tools/NativeCommandCapture.ps1 (Invoke-NativeCapture: System.Diagnostics.Process with
+independently captured and asynchronously drained stdout/stderr, exit code preserved verbatim,
+timeout protection, fail-closed on timeout; benign remote stderr logged as [ssh-stderr] instead of
+aborting; genuine nonzero remote exits still fail; ErrorActionPreference never weakened; SSH host
+identity verification unchanged). New battery tools/Test-NativeProcessHandling.ps1 (16/16).
+(3) installer state directory protection — ensure_state_dir establishes root:root 0700 BEFORE
+the first manifest write, refuses symlink/non-directory substitutes, repairs unsafe pre-existing
+state; the manifest is written atomically via a 0600 temp file + os.replace and chmod 0600 is
+now FATAL on failure (was best-effort). (4) interrupted-installation recovery —
+reconcile_residual_staging removes ONLY staging directories whose ownership AND shape are
+attributable to this installer (name pattern ab-di-stage-<digits>, real directory, numeric uid 0,
+exact bootstrap.sh/modules/tests/systemd shape); anything unattributable is PRESERVED with a
+WARNING and never silently discarded; reconciliation runs before apply, rollback and cleanup and
+is idempotent. New installer mode `-Mode status` (READ-ONLY, no state written) reports a
+verdict of CONSISTENT / INCOMPLETE / UNKNOWN (evidence present, rollback-failure records or
+residuals → INCOMPLETE rc=1; symlink, non-directory or malformed manifest → UNKNOWN rc=1) so an
+interrupted host can be assessed without mutating it. Harness scenarios S28 (recovery of the
+OBSERVED interrupted state incl. bad-name/bad-owner/bad-shape/unrelated residuals preserved),
+S29 (status-mode verdicts incl. no-state-written proof), S30 (state-dir protection: regular
+file at the state path refused, file untouched, symlink refused where the platform allows).
+ALL previous coverage retained. FULL harness run 332/332 checks (274 GENUINE + 58 SIMULATED),
+EXIT=0 (up from 300/300 at 69B.2.6); the previously failing S4 install:always rollback check now
+passes (the ensure_state_dir creation deliberately uses mkdir -p + chown + chmod, NOT the stubbed
+`install` binary, so the attribution root exists even under install:always failure injection).
+Verification on this Windows host: build 0 warnings/0 errors; app suite 61 pass/1 fail (T08
+environmental — elevated session; test NOT weakened); release-automation self-test 184/184 PASS;
+contract 74/0, results-processor 72/0, zip-verify 47/0, deployment-rehearsal 142/0, E2E
+155/0/1-skipped (E06 POSIX-only); watcher dispatch 16/16; watcher cleanup 19/19; native-capture
+battery 16/16; POSIX permission battery and watcher functional test NOT RUN on Windows (exit 2
+by design — owner-run Linux-only on the isolated test host). STOP for owner review after Step
+69B.2.7; do NOT start Step 69B.3 (it is NOT started here).
 **Debian account creation and ACL compatibility corrections — STEP 69B.2.6 (2026-12-20,
 COMPLETE: development and isolated testing only).** Application version stays 1.2.1 (no
 increment), NO application source modified, development branch only; NO SSH/SFTP connections,
@@ -1071,11 +1120,38 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
 - (superseded 1.1.0 builds: exe SHA-256 B3A9FB6E… / zip 413D517F… — treemap-geometry build; exe SHA-256 22E04B7C… / zip 6AC0E419… — location-picker drop-down build; exe SHA-256 E5134338… / zip 7F5E208E… — checkbox-legibility build; exe SHA-256 0D156E3F… / zip 82EE29FE… — padding build; exe SHA-256 8DF56325… / zip 06547247… — bar-track-fix build; exe SHA-256 4897E1ED… / zip F0B49FA8… — folder-deletion build, 42/42 UIA; exe SHA-256 E026671F… / zip BAD0C2C2… — menu-legibility build; exe SHA-256 88D68F16… / zip 3C4D4EE8… — treemap-fix build; exe SHA-256 B0FDD15E… — first 1.1.0 build; v1.0.0 artifacts deleted — all hashes remain recorded in TEST-RESULTS.md history)
 
 ## Last successful build
-- 2026-12-19 — `dotnet build ABDiskAnalyzer.slnx -c Release` — 0 warnings, 0 errors (app + tests)
+- 2026-12-20 — `dotnet build ABDiskAnalyzer.slnx -c Release` — 0 warnings, 0 errors (app + tests)
 - Published with `-p:PublishProfile=win-x64` (mandatory — see CLAUDE.md; the uncompressed
   manual single-file build crashes at startup)
 
 ## Next action
+**Native Debian installation failure corrections — STEP 69B.2.7 (2026-12-20) is COMPLETE
+(repository corrections, local testing and documentation only):** the installer's Windows-side
+native execution now runs through tools/NativeCommandCapture.ps1 (independent stdout/stderr
+capture, exit code preserved, benign stderr logged not fatal, timeout fail-closed, ErrorAction
+Preference never weakened, SSH host identity verification unchanged); deprecated naive utcnow()
+timestamps replaced with timezone-aware UTC in byte-identical format (no warning suppression —
+harness-enforced); installer state directory is established root:root 0700 BEFORE the first
+manifest write (symlink/non-directory refused, atomic 0600 manifest, chmod failure now fatal);
+interrupted-installation recovery reconciles ONLY attributable residual staging dirs (preserves
+anything unattributable with a WARNING) and is idempotent across apply/rollback/cleanup; new
+read-only `-Mode status` reports CONSISTENT/INCOMPLETE/UNKNOWN without writing state. Harness
+332/332 (274 GENUINE + 58 SIMULATED) EXIT=0, up from 300/300; native-capture battery 16/16;
+release-automation 184/184; app suite 61/1 (T08 environmental, not weakened); build 0/0;
+contract 74/0, processor 72/0, zip-verify 47/0, rehearsal 142/0, E2E 155/0/1-skipped, watcher
+dispatch 16/16, watcher cleanup 19/19. Pending version remains 1.2.1; production remains 1.2.0;
+nothing prepared, signed, staged, validated, deployed, tagged, merged or published; the
+integration gate stays DISABLED; no SSH/SCP/SFTP connection occurred and ABServers-Release-Test is
+completely unchanged. Next human action when ready: owner review of this step; then, if approved,
+the human-executed recovery of the interrupted test container — recommended order: (1) run the
+new read-only diagnostic first (installer `-Mode status`, which must NOT be assumed to succeed:
+verdict INCOMPLETE/UNKNOWN means inspect the reported evidence before any mutation), (2) let the
+installer's own reconcile_residual_staging recover attributable residuals during a subsequent
+apply/rollback (never manually delete the residual staging dir before the installer has judged
+it), (3) only then consider restoring the clean container snapshot. The container was intentionally
+left interrupted so this recovery path can be validated; production Web-Server 10.0.0.148 must
+never be targeted, and Step 69B.3 requires its own explicit authorization. STOP after Step
+69B.2.7 and await owner review; do not start Step 69B.3 (it is NOT started here).
 **Debian account creation and ACL compatibility corrections — STEP 69B.2.6 (2026-12-20) is
 COMPLETE (development and isolated testing only):** the test-only installer now creates Debian
 identities in dependency order (abresults primary group GID 1002 before the abresults account

@@ -90,16 +90,18 @@ ABRELEASE_GID = "1003"
 HB_HOST = "ABSERVERS-RELEASE-TEST"
 HB_IP = "10.0.0.149"
 
-# The five managed absolute-path literals embedded in the bootstrap. Each is
+# The managed absolute-path literals embedded in the bootstrap. Each is
 # relocated to <scenario-root><literal> so every managed tree lives inside the
 # disposable temp root. No literal is a prefix of another; substring relocation
-# is therefore unambiguous and complete.
+# is therefore unambiguous and complete. STEP 69B.2.7 added /var/tmp (the
+# bootstrap's STAGE_TMP_ROOT for residual transfer-staging reconciliation).
 LITERALS = [
     "/var/lib/ab-disk-analyzer-installer",
     "/opt/abservers/scripts",
     "/opt/abservers/keys",
     "/srv/sftp/abdeploy",
     "/etc/systemd/system",
+    "/var/tmp",
 ]
 
 STUB_COMMANDS = [
@@ -1712,6 +1714,223 @@ def s27_acl_granting_excessive_access(ws, rep):
     _seed_bad_traverse_acl(ws, rep, "S27", "rwx")
 
 
+# ------------------------------------------------- STEP 69B.2.7 scenarios
+def _empty_attribution_manifest():
+    """The EXACT interrupted-installation state observed on the isolated test
+    host after the first native Debian attempt of STEP 69B.2.x: a manifest
+    whose attribution arrays are ALL empty. Used to seed recovery scenarios."""
+    return {
+        "installer": "Install-IsolatedTestHost.ps1 (STEP 69B.2.3)",
+        "host": HB_HOST,
+        "updatedUtc": "2026-12-20T11:40:28Z",
+        "accountsCreated": [], "groupsCreated": [], "membershipsAdded": [],
+        "filesInstalled": [], "newFiles": [], "replacedFiles": [],
+        "preexistingPaths": [], "fileHashes": [], "dirsCreated": [],
+        "aclsAdded": [], "unitsInstalled": [], "unitsEnabled": [],
+        "unitOriginalState": [],
+        "baselineBackup": "", "lastBackup": "",
+    }
+
+
+def _seed_residual_stage(ws, name, shape=True, stat_uid=None):
+    """Create a residual transfer-staging directory under the relocated
+    STAGE_TMP_ROOT (<root>/var/tmp). shape=False builds a directory that does
+    NOT carry the installer's stage shape (no bootstrap.sh/modules/tests/
+    systemd). stat_uid seeds the stat override store so `stat -c '%u'` reports
+    the given numeric uid (None = leave unseeded -> real MSYS stat)."""
+    d = ws.root / "var" / "tmp" / name
+    d.mkdir(parents=True, exist_ok=True)
+    if shape:
+        write_text(d / "bootstrap.sh", "#!/bin/sh\nexit 0\n")
+        for sub in ("modules", "tests", "systemd"):
+            (d / sub).mkdir(exist_ok=True)
+        write_text(d / "modules" / "ab_server_contract.py", "# residual\n")
+    if stat_uid is not None:
+        _seed_stat_override(ws, d.as_posix(), stat_uid, "0", "700",
+                            "root", "root")
+    return d
+
+
+def s28_interrupted_install_recovery(ws, rep):
+    """STEP 69B.2.7 SECTION 4: recovery of an interrupted installation.
+    Seeds the exact observed post-interruption state (manifest with EMPTY
+    attribution arrays + residual transfer-staging directories) and proves:
+      * an ATTRIBUTABLE residual dir (exact name pattern, root ownership,
+        exact stage shape) is reconciled on apply;
+      * unattributable residuals (bad name / non-root owner / wrong shape)
+        are PRESERVED untouched - never deleted on suspicion;
+      * unrelated contents of the staging tmp root are never touched;
+      * recovery is idempotent (repeated apply runs stay green);
+      * the installer manifest ends parseable with the correct timestamp
+        format and populated attribution (never assumed from the interruption)."""
+    sid = "S28"
+    ws.build_stage()
+    # Seed the interrupted-installation state.
+    state_dir = ws.root / "var" / "lib" / "ab-disk-analyzer-installer"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    write_text(state_dir / "manifest.json",
+               json.dumps(_empty_attribution_manifest(), indent=2,
+                         sort_keys=True))
+    attributable = _seed_residual_stage(
+        ws, "ab-di-stage-20261220114028", shape=True, stat_uid="0")
+    bad_name = _seed_residual_stage(ws, "ab-di-stage-NOTDIGITS",
+                                     shape=True, stat_uid="0")
+    bad_owner = _seed_residual_stage(ws, "ab-di-stage-20261220999999",
+                                      shape=True, stat_uid="1000")
+    bad_shape = _seed_residual_stage(ws, "ab-di-stage-20261220888888",
+                                      shape=False)
+    unrelated = ws.root / "var" / "tmp" / "some-user-dir"
+    unrelated.mkdir(parents=True, exist_ok=True)
+    write_text(unrelated / "keep-me.txt", "UNRELATED CONTENT\n")
+
+    rc, out = ws.run("apply")
+    rep.require(sid, "apply-rc0-after-interruption", G, rc == 0,
+                "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    rep.add(sid, "attributable-residual-removed", G,
+            not attributable.exists(), str(attributable))
+    rep.add(sid, "bad-name-residual-preserved", G, bad_name.exists(),
+            "must NEVER be deleted on suspicion")
+    rep.add(sid, "bad-owner-residual-preserved", G, bad_owner.exists(),
+            "non-root ownership = not attributable")
+    rep.add(sid, "bad-shape-residual-preserved", G, bad_shape.exists(),
+            "missing stage shape = not attributable")
+    rep.add(sid, "unrelated-content-untouched", G,
+            (unrelated / "keep-me.txt").read_text(encoding="utf-8")
+            == "UNRELATED CONTENT\n", "unrelated tmp content preserved")
+    rep.add(sid, "reconciliation-logged", G,
+            "residual transfer-staging reconciliation" in out, "")
+    rep.add(sid, "preservation-warnings-logged", G,
+            "could NOT be attributed" in out, "")
+    # Manifest after recovery: parseable, populated, correct timestamp shape.
+    manifest_path = state_dir / "manifest.json"
+    rep.add(sid, "manifest-parseable", G, manifest_path.exists(), "")
+    if manifest_path.exists():
+        try:
+            doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+            ts_ok = bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z",
+                                      str(doc.get("updatedUtc", ""))))
+            rep.add(sid, "manifest-timestamp-format", G, ts_ok,
+                    str(doc.get("updatedUtc")))
+            filled = sum(1 for k in ("accountsCreated", "groupsCreated",
+                                     "filesInstalled", "newFiles")
+                         if doc.get(k))
+            rep.add(sid, "manifest-attribution-populated", G, filled >= 3,
+                    "filled arrays: %d/4" % filled)
+        except ValueError as exc:
+            rep.add(sid, "manifest-parseable", G, False, str(exc))
+    # Recovery idempotence: a SECOND apply over the recovered state stays green.
+    rc2, out2 = ws.run("apply")
+    rep.add(sid, "second-apply-still-green", G, rc2 == 0, "rc=%d" % rc2)
+    rep.add(sid, "preserved-residuals-still-preserved", G,
+            bad_name.exists() and bad_owner.exists() and bad_shape.exists(),
+            "repeated recovery never deletes unattributable residuals")
+    # status mode after a successful recovery: CONSISTENT (exit 0).
+    rc3, out3 = ws.run("status")
+    rep.add(sid, "status-consistent-after-recovery", G, rc3 == 0
+            and "STATUS: CONSISTENT" in out3, "rc=%d" % rc3)
+
+
+def s29_status_mode_verdicts(ws, rep):
+    """STEP 69B.2.7 SECTION 4: the read-only status diagnostic distinguishes
+    successful / incomplete / unknown states explicitly:
+      * pristine host (no installer state at all)          -> CONSISTENT, exit 0
+      * unresolved recovery evidence present               -> INCOMPLETE, exit 1
+      * malformed/unparseable manifest                     -> UNKNOWN, exit 1
+      * repaired state                                     -> CONSISTENT again
+    Unknown is never reported as success; nothing is mutated by status."""
+    sid = "S29"
+    ws.build_stage()
+    # 1. Pristine: state directory absent.
+    rc, out = ws.run("status")
+    rep.add(sid, "pristine-consistent", G, rc == 0
+            and "STATUS: CONSISTENT" in out, "rc=%d" % rc)
+    rep.add(sid, "pristine-state-absent-reported", G,
+            "installer state directory: ABSENT" in out, "")
+    # 2. Unresolved recovery evidence -> INCOMPLETE.
+    state_dir = ws.root / "var" / "lib" / "ab-disk-analyzer-installer"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    write_text(state_dir / "recovery-evidence-20261220T114028Z.txt",
+               "EVIDENCE\n")
+    rc, out = ws.run("status")
+    rep.add(sid, "evidence-incomplete", G, rc == 1
+            and "STATUS: INCOMPLETE" in out, "rc=%d" % rc)
+    # 3. Malformed manifest -> UNKNOWN (even with evidence present, the
+    #    malformed manifest is the stronger, fail-closed verdict).
+    write_text(state_dir / "manifest.json", "{NOT JSON AT ALL")
+    rc, out = ws.run("status")
+    rep.add(sid, "malformed-manifest-unknown", G, rc == 1
+            and "STATUS: UNKNOWN" in out, "rc=%d" % rc)
+    # 4. Repair: valid manifest, evidence removed -> CONSISTENT again.
+    os.unlink(str(state_dir / "manifest.json"))
+    os.unlink(str(state_dir / "recovery-evidence-20261220T114028Z.txt"))
+    rc, out = ws.run("status")
+    rep.add(sid, "repaired-consistent", G, rc == 0
+            and "STATUS: CONSISTENT" in out, "rc=%d" % rc)
+    # 5. status is READ-ONLY: it must not create installer state of its own.
+    after = sorted(os.listdir(str(state_dir))) if state_dir.is_dir() else []
+    rep.add(sid, "status-created-no-state-files", G,
+            not [f for f in after if f in STATE_FILES], str(after))
+
+
+def s30_state_dir_protection(ws, rep):
+    """STEP 69B.2.7 SECTION 3: the installer state directory's protected shape
+    is enforced BEFORE the first manifest write. An unexpected filesystem
+    object at the state path (a regular file, or a symlink where the platform
+    can express one) is REFUSED fail-closed by apply, and status reports
+    UNKNOWN - never silently replaced or followed."""
+    sid = "S30"
+    ws.build_stage()
+    state_dir = ws.root / "var" / "lib" / "ab-disk-analyzer-installer"
+    state_dir.parent.mkdir(parents=True, exist_ok=True)
+    # 1. A regular file occupies the state path -> apply must refuse.
+    write_text(state_dir, "NOT-A-DIRECTORY\n")
+    rc, out = ws.run("apply")
+    rep.add(sid, "apply-refuses-non-directory-state", G, rc != 0, "rc=%d" % rc)
+    rep.add(sid, "refusal-message", G,
+            "NOT a directory" in out, out[-400:])
+    rep.add(sid, "state-file-untouched", G,
+            state_dir.read_text(encoding="utf-8") == "NOT-A-DIRECTORY\n",
+            "unexpected object is never silently replaced")
+    rc, out = ws.run("status")
+    rep.add(sid, "status-unknown-for-non-directory-state", G, rc == 1
+            and "STATUS: UNKNOWN" in out, "rc=%d" % rc)
+    # 2. A symlink at the state path -> refused (platform-dependent).
+    os.unlink(str(state_dir))
+    link_target = ws.root / "elsewhere"
+    link_target.mkdir(exist_ok=True)
+    symlink_made = False
+    try:
+        os.symlink(str(link_target), str(state_dir))
+        symlink_made = os.path.islink(str(state_dir))
+    except OSError:
+        symlink_made = False
+    if symlink_made:
+        rc, out = ws.run("apply")
+        rep.add(sid, "apply-refuses-symlink-state", G, rc != 0, "rc=%d" % rc)
+        rep.add(sid, "symlink-refusal-message", G, "SYMLINK" in out, out[-400:])
+    else:
+        rep.add(sid, "apply-refuses-symlink-state", S, True,
+                "platform cannot create a symlink here; the [ -L ] guard is "
+                "the same fail-closed branch as the non-directory case")
+    # 3. Removed the obstruction -> apply succeeds and the state directory is
+    #    established in the required shape before any manifest write.
+    if os.path.islink(str(state_dir)):
+        os.unlink(str(state_dir))
+    rc, out = ws.run("apply")
+    rep.require(sid, "apply-rc0-after-removal", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    rep.add(sid, "state-dir-is-real-directory", G, state_dir.is_dir()
+            and not state_dir.is_symlink(), "")
+    manifest = state_dir / "manifest.json"
+    rep.add(sid, "manifest-written-after-shape-enforced", G,
+            manifest.exists(), "")
+
+
 SCENARIOS = [
     ("S1", "clean install -> rollback -> repeated rollback -> cleanup", s1_clean_lifecycle),
     ("S2", "install over pre-existing files/identities/units", s2_install_over_preexisting),
@@ -1740,6 +1959,9 @@ SCENARIOS = [
     ("S25", "primary-group rollback ordering proven by the identity call log", s25_primary_group_rollback_ordering),
     ("S26", "pre-existing ACL entry without effective traversal -> fail closed", s26_acl_without_effective_traversal),
     ("S27", "pre-existing ACL entry granting excessive access -> fail closed", s27_acl_granting_excessive_access),
+    ("S28", "interrupted-installation recovery: empty attribution + residual staging attribution (STEP 69B.2.7)", s28_interrupted_install_recovery),
+    ("S29", "status-mode verdicts: CONSISTENT / INCOMPLETE / UNKNOWN (STEP 69B.2.7)", s29_status_mode_verdicts),
+    ("S30", "installer state directory protection: unexpected objects refused (STEP 69B.2.7)", s30_state_dir_protection),
 ]
 
 OUTSTANDING = [
@@ -1776,6 +1998,22 @@ def main():
 
     rep = Report()
     failed_scenarios = set()
+
+    # STEP 69B.2.7 SECTION 1: static source checks on the extracted bootstrap -
+    # the deprecated naive-UTC call must be GONE and the timezone-aware UTC
+    # equivalent must be present (no warning suppression anywhere).
+    rep.add("STATIC", "no-deprecated-naive-utc-call", G,
+            "utcnow" not in bootstrap_text,
+            "the deprecated call form must not appear anywhere in the bootstrap")
+    rep.add("STATIC", "timezone-aware-utc-timestamp", G,
+            "datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')"
+            in bootstrap_text,
+            "byte-identical '%Y-%m-%dT%H:%M:%SZ' manifest format preserved")
+    rep.add("STATIC", "no-warning-suppression", G,
+            "PYTHONWARNINGS" not in bootstrap_text
+            and "-W ignore" not in bootstrap_text,
+            "warnings are never suppressed; they are eliminated at the source")
+
     for sid, desc, fn in SCENARIOS:
         if only and sid not in only:
             continue

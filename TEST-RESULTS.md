@@ -1,6 +1,84 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
-## STEP 69B.2.6 complete — Debian account creation and ACL compatibility corrections — 2026-12-20 (CURRENT)
+## STEP 69B.2.7 complete — Native Debian installation failure corrections — 2026-12-20 (CURRENT)
+
+Application version remains 1.2.1 (no increment); development branch only. NO application
+functionality change (application source untouched); NO production connection; NO SSH/SCP/SFTP
+execution; the interrupted ABServers-Release-Test container is left COMPLETELY UNCHANGED (it was
+intentionally preserved for recovery validation, which is a future human-executed action); NO
+installation or service activation; NO production signing material; NO candidate generation; NO
+releases or tags; NO main-branch change; NO website change; the integration gate stays DISABLED;
+Step 69B.3 NOT started. All behavioral testing was confined to disposable temporary directories
+on Windows; MSYS2/Windows behaviour is NOT treated as authoritative evidence of native Debian
+behaviour.
+
+Corrections implemented this step (all in the test-only installer, the native-capture library,
+the harness — see CHANGELOG.md and PROGRESS.md for detail):
+(1) Deprecated naive UTC timestamps eliminated: every installer timestamp now uses
+datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ') — byte-identical
+format, backward-compatible manifests; no warning suppression anywhere (harness static checks
+enforce both facts: no `utcnow` call, exact timezone-aware expression present, no PYTHONWARNINGS
+or -W ignore). This removes the DeprecationWarning that contaminated remote stderr.
+(2) ALL SSH/SCP/native execution paths in tools/Install-IsolatedTestHost.ps1 rewired to the new
+tools/NativeCommandCapture.ps1 (Invoke-NativeCapture): System.Diagnostics.Process with
+independently captured and asynchronously drained stdout/stderr, the ACTUAL native exit code
+preserved verbatim, timeout protection (fail-closed on timeout), benign remote stderr logged as
+[ssh-stderr] instead of aborting, genuine nonzero remote exits still fail, $ErrorActionPreference
+never weakened, SSH host identity verification (BatchMode + StrictHostKeyChecking + positive host
+identification) unchanged, no credentials exposed. New battery tools/Test-NativeProcessHandling.ps1
+proves the capture semantics (16/16), including a real CRT argument round-trip through
+powershell.exe.
+(3) Installer state directory protection: ensure_state_dir establishes root:root 0700 BEFORE the
+first manifest write, refuses symlink/non-directory substitutes, repairs unsafe pre-existing state;
+the manifest is written atomically (0600 temp file + os.replace + explicit chmod 0600, now FATAL
+on failure instead of best-effort).
+(4) Interrupted-installation recovery: reconcile_residual_staging removes ONLY staging directories
+whose ownership AND shape are attributable to this installer (name pattern ab-di-stage-<digits>,
+real directory not symlink, numeric uid 0, exact bootstrap.sh/modules/tests/systemd shape);
+anything unattributable is PRESERVED with a WARNING and never silently discarded; reconciliation
+runs before apply, rollback and cleanup and is idempotent. New read-only installer mode `-Mode
+status` reports CONSISTENT / INCOMPLETE / UNKNOWN without writing any state.
+
+Recorded results (all runs on the development workstation, 2026-12-20):
+- Behavioral rollback harness tools/test_installer_rollback_behavior.py — scenarios S1–S30 (new
+  this step: S28 recovery of the OBSERVED interrupted state — empty-attribution manifest seeded
+  exactly as found on the test host, plus bad-name/bad-owner/bad-shape/unrelated residual staging
+  dirs; attributable residuals removed, unattributable preserved with WARNING, unrelated untouched,
+  second apply idempotent, recovered manifest parseable with correct timestamp format and fully
+  populated attribution, status CONSISTENT after recovery; S29 status-mode verdicts — pristine
+  CONSISTENT rc=0, evidence present INCOMPLETE rc=1, malformed manifest UNKNOWN rc=1, repaired
+  CONSISTENT, and status writes no state files; S30 state-dir protection — regular file at the
+  state path refused with "NOT a directory", file untouched, status UNKNOWN, symlink refused where
+  the platform allows, apply succeeds after removal with a real state dir and 0600 manifest) plus
+  three new STATIC checks (no utcnow call, exact timezone-aware expression, no warning
+  suppression). The previously failing S4 check "rollback-after-failed-apply[install:always]
+  :: rc=0" now PASSES (ensure_state_dir uses mkdir -p + chown + chmod rather than the stubbed
+  `install` binary, so the attribution root exists even under install:always failure injection).
+  TOTAL 332/332 checks passed — GENUINE 274/274, SIMULATED 58/58; EXIT=0, un-contended (up from
+  300/300 at 69B.2.6). ALL existing assertions retained; none weakened.
+- Native-process capture battery tools/Test-NativeProcessHandling.ps1 — 16/16 checks, EXIT=0.
+- server/linux/tests/test_watcher_dispatch.py 16/16; test_watcher_cleanup.py 19/19;
+  test_contract.py suite 74 passed/0 failed; test_disk_results_process.py suite 72/0;
+  test_zip_verify.py suite 47/0; test_deployment_rehearsal.py suite 142/0;
+  test_end_to_end_69b21.py 155 passed/0 failed/1 skipped (E06 POSIX-publication-mode is
+  Linux-only by design).
+- Release-automation self-test tools/Test-ReleaseAutomation.ps1 — 184/184 (baseline unchanged).
+- Application suite (tests/ABDiskAnalyzer.Tests) — 61 passed / 1 failed (T08 AccessDenied
+  environmental: elevated session bypasses the deny ACE; unchanged, not weakened).
+- `dotnet build ABDiskAnalyzer.slnx -c Release` — 0 warnings, 0 errors.
+- Installer offline plan mode: EXIT=0 (plan output includes the new read-only post-interruption
+  diagnostic command). NOT APPLIED; no connection was made.
+- POSIX permission battery and watcher functional test NOT RUN on Windows (exit 2 by design —
+  owner-run on the isolated Linux test host).
+
+Outstanding native-Linux validation items (never faked here): real POSIX ownership/mode
+enforcement on the state directory (simulated on Windows), real Debian behaviour of the recovery
+path against the ACTUAL interrupted container (future human-executed action — see PROGRESS.md
+"Next action" for the recommended recovery order), real systemd semantics and the watcher
+functional suite (Linux-only), E06 POSIX check, T08 non-elevated-session condition, and the
+native Debian installation of the protected-results processor (INSTALLATION-PLAN.md §12/§15).
+
+## STEP 69B.2.6 complete — Debian account creation and ACL compatibility corrections — 2026-12-20
 
 Application version remains 1.2.1 (no increment); development branch only. NO application
 functionality change (application source untouched); NO production connection; NO test-container

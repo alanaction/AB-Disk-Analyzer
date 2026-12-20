@@ -57,6 +57,10 @@
                 remove installer state while recovery evidence exists (the
                 failed rollback must be resolved first). Backups are preserved
                 unless -PurgeBackups is given.
+      status    (STEP 69B.2.7) READ-ONLY post-interruption diagnosis: classifies
+                the installer state as CONSISTENT / INCOMPLETE / UNKNOWN (exit 0
+                only for CONSISTENT). Censuses residual staging directories by
+                attribution WITHOUT deleting anything. Never mutates.
 
     SAFETY RULES ENFORCED:
       * Disposable test trust material exclusively (keyOrigin="test").
@@ -71,9 +75,10 @@
         explicitly manage.
 
     This script is GENERATION-ONLY in the current phase: running it with -Mode
-    plan performs no connections. apply/verify/rollback/cleanup connect to the
-    isolated test host over SSH and are intended for a HUMAN-EXECUTED run on the
-    isolated test network. Production SFTP and production HTTPS are never used.
+    plan performs no connections. apply/verify/rollback/cleanup/status connect
+    to the isolated test host over SSH and are intended for a HUMAN-EXECUTED
+    run on the isolated test network. Production SFTP and production HTTPS are
+    never used.
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File tools\Install-IsolatedTestHost.ps1
@@ -89,7 +94,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('plan', 'apply', 'verify', 'rollback', 'cleanup')]
+    [ValidateSet('plan', 'apply', 'verify', 'rollback', 'cleanup', 'status')]
     [string]$Mode = 'plan',
 
     # Target hostname. Only the approved isolated test host is accepted.
@@ -243,7 +248,7 @@ APPROVED_HOST="${2:-}"
 APPROVED_IP="${3:-}"
 
 if [ -z "$MODE" ] || [ -z "$APPROVED_HOST" ] || [ -z "$APPROVED_IP" ]; then
-    echo "usage: bootstrap.sh <plan|preflight|apply|verify|rollback|cleanup> <approved-host> <approved-ip>" >&2
+    echo "usage: bootstrap.sh <status|apply|verify|rollback|cleanup> <approved-host> <approved-ip>" >&2
     exit 2
 fi
 
@@ -268,6 +273,12 @@ ABRESULTS_USER="abresults"
 ABRELEASE_GROUP="abrelease-read"
 ABRESULTS_UID=1002
 ABRELEASE_GID=1003
+# STEP 69B.2.7: root of the Windows wrapper's transfer staging area. The
+# wrapper stages each run under /var/tmp/ab-di-stage-<timestamp>; an
+# interrupted run can leave one behind. Residual dirs are reconciled by
+# ATTRIBUTION only (name pattern + root ownership + exact stage shape);
+# anything unattributable is preserved and logged, never deleted.
+STAGE_TMP_ROOT="/var/tmp"
 
 log() { echo "[bootstrap] $*"; }
 die() { echo "[bootstrap][FAIL] $*" >&2; echo "[bootstrap] FAIL CLOSED: no success established." >&2; exit 1; }
@@ -473,12 +484,113 @@ require_cmd() {
     command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
 }
 
+ensure_state_dir() {
+    # STEP 69B.2.7 SECTION 3: the installer state directory is the root of
+    # attribution for the ENTIRE installation, so its shape is established and
+    # verified BEFORE the first manifest write - never after, never assumed.
+    #   * a SYMLINK or any non-directory object at this path is REFUSED
+    #     fail-closed (an unexpected filesystem object is never silently
+    #     replaced or followed);
+    #   * a missing directory is created root:root 0700;
+    #   * an existing directory is REPAIRED to root:root 0700 (ownership and
+    #     mode are only ever tightened here, never loosened);
+    #   * the end state is verified, not hoped for.
+    # Idempotent: safe to call from every entry point.
+    if [ -L "$STATE_DIR" ]; then
+        die "installer state path $STATE_DIR is a SYMLINK - refusing (unexpected filesystem object; investigate before retrying)"
+    fi
+    if [ -e "$STATE_DIR" ] && [ ! -d "$STATE_DIR" ]; then
+        die "installer state path $STATE_DIR exists but is NOT a directory - refusing (unexpected filesystem object; investigate before retrying)"
+    fi
+    if [ ! -d "$STATE_DIR" ]; then
+        # NOTE: creation deliberately does NOT use `install -d` — the state
+        # directory is the attribution root for the whole installation and must
+        # come into existence even if the `install` binary is broken/absent
+        # (a failure-injection scenario proves this). mkdir + chmod + chown
+        # establish the identical end state (root:root 0700).
+        mkdir -p "$STATE_DIR" \
+            || die "cannot create installer state directory $STATE_DIR (required root:root 0700)"
+        chown root:root "$STATE_DIR" 2>/dev/null \
+            || die "cannot establish root ownership of installer state directory $STATE_DIR"
+        chmod 0700 "$STATE_DIR" 2>/dev/null \
+            || die "cannot establish 0700 mode on installer state directory $STATE_DIR"
+        log "installer state directory created: $STATE_DIR (root:root 0700)"
+    else
+        # Repair ownership/mode to the required shape. As root these always
+        # succeed; any failure is a REQUIRED failure, never silent.
+        chown root:root "$STATE_DIR" 2>/dev/null \
+            || die "cannot establish root ownership of installer state directory $STATE_DIR"
+        chmod 0700 "$STATE_DIR" 2>/dev/null \
+            || die "cannot establish 0700 mode on installer state directory $STATE_DIR"
+    fi
+    # End-state verification: a real directory that is not a symlink.
+    if [ ! -d "$STATE_DIR" ] || [ -L "$STATE_DIR" ]; then
+        die "installer state directory verification FAILED: $STATE_DIR"
+    fi
+}
+
+stage_dir_attributable() {
+    # STEP 69B.2.7: returns 0 ONLY when EVERY attribution rule positively
+    # confirms the directory belongs to this installer's transfer staging:
+    #   1. the name matches the wrapper's exact ab-di-stage-<digits> pattern;
+    #   2. it is a real directory (never a symlink);
+    #   3. it is owned by root (NUMERIC uid 0 - no name resolution);
+    #   4. it carries the exact stage shape the wrapper builds (bootstrap.sh +
+    #      modules/ + tests/ + systemd/ subdirectories).
+    # Any rule unconfirmed = NOT attributable (fail-safe: preserved forever).
+    d="$1"
+    base="$(basename "$d")"
+    suffix="${base#ab-di-stage-}"
+    case "$suffix" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    { [ -d "$d" ] && [ ! -L "$d" ]; } || return 1
+    owner_uid="$(stat -c '%u' "$d" 2>/dev/null || echo '?')"
+    [ "$owner_uid" = "0" ] || return 1
+    { [ -f "$d/bootstrap.sh" ] && [ -d "$d/modules" ] && [ -d "$d/tests" ] && [ -d "$d/systemd" ]; } || return 1
+    return 0
+}
+
+reconcile_residual_staging() {
+    # STEP 69B.2.7 SECTION 4: reconcile residual transfer-staging directories
+    # left behind by INTERRUPTED previous runs (the Windows wrapper stages each
+    # run under $STAGE_TMP_ROOT/ab-di-stage-<timestamp> and removes it only
+    # best-effort after the bootstrap exits; an interruption defeats that).
+    # A residual dir is removed ONLY when stage_dir_attributable positively
+    # confirms ALL attribution rules; anything unattributable is PRESERVED and
+    # logged as a warning - never deleted, never renamed, never "cleaned up"
+    # on suspicion. Unrelated contents of $STAGE_TMP_ROOT are never touched.
+    [ -d "$STAGE_TMP_ROOT" ] || return 0
+    found=0; removed=0; preserved=0
+    for d in "$STAGE_TMP_ROOT"/ab-di-stage-*; do
+        [ -e "$d" ] || continue
+        found=$((found+1))
+        if stage_dir_attributable "$d"; then
+            if rm -rf "$d"; then
+                log "residual transfer-staging directory reconciled (attributable to a previous run): $d"
+                removed=$((removed+1))
+            else
+                log "WARNING: could not remove attributable residual staging directory: $d"
+                preserved=$((preserved+1))
+            fi
+        else
+            log "WARNING: residual directory under $STAGE_TMP_ROOT could NOT be attributed to this installer (name pattern, root ownership or stage shape not confirmed); PRESERVED untouched: $d"
+            preserved=$((preserved+1))
+        fi
+    done
+    if [ "$found" -gt 0 ]; then
+        log "residual transfer-staging reconciliation: $found found, $removed removed (attributable), $preserved preserved (unattributable)"
+    fi
+}
+
 preflight() {
     identify_host
-    # STEP 69B.2.5 SECTION 1/4: the state directory must exist before any state
-    # recording (preflight now records the fresh chroot root in dirs-created).
-    # Idempotent; a failed creation is a REQUIRED failure, never silent.
-    mkdir -p "$STATE_DIR" 2>/dev/null || die "cannot create installer state directory $STATE_DIR"
+    # STEP 69B.2.5 SECTION 1/4 + STEP 69B.2.7 SECTION 3: the state directory
+    # must exist, root:root 0700, and be a real (non-symlink) directory BEFORE
+    # any state recording (preflight now records the fresh chroot root in
+    # dirs-created). ensure_state_dir establishes/repairs the shape and verifies
+    # the end state; a failure is a REQUIRED failure, never silent.
+    ensure_state_dir
     for c in python3 openssl setfacl getfacl runuser setpriv systemctl id getent install sha256sum base64 useradd groupadd gpasswd; do
         require_cmd "$c"
     done
@@ -1199,9 +1311,12 @@ functional_tests() {
 }
 
 write_manifest() {
-    mkdir -p "$STATE_DIR" || die "cannot create state dir"
+    # STEP 69B.2.7 SECTION 3: idempotent re-verification of the protected
+    # state-dir shape before every manifest write (cheap; the first call from
+    # do_apply has already established it).
+    ensure_state_dir
     python3 - "$STATE_DIR" "$MANIFEST" <<'PYEOF'
-import json, os, sys
+import datetime, json, os, sys
 state, out = sys.argv[1], sys.argv[2]
 def lines(name):
     p = os.path.join(state, name)
@@ -1214,10 +1329,19 @@ def lines(name):
             if line and line not in seen:
                 seen.append(line)
     return seen
+# STEP 69B.2.7: timezone-aware UTC timestamp replaces the deprecated naive-UTC
+# call form, which is DEPRECATED on Python 3.12+ (a DeprecationWarning on
+# Debian 13 / Python 3.13) and scheduled for removal; the warning was emitted
+# on remote stderr and, via the Windows wrapper's 2>&1 redirection under
+# ErrorActionPreference=Stop, was turned into a terminating NativeCommandError
+# that LOST the real remote exit status. No warning suppression is used
+# anywhere. The replacement produces a BYTE-IDENTICAL
+# '%Y-%m-%dT%H:%M:%SZ' string, so previously generated manifests remain fully
+# compatible.
 doc = {
     "installer": "Install-IsolatedTestHost.ps1 (STEP 69B.2.3)",
     "host": os.uname().nodename,
-    "updatedUtc": __import__('datetime').datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
+    "updatedUtc": datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
     "accountsCreated": lines("accounts-created"),
     "groupsCreated": lines("groups-created"),
     "membershipsAdded": lines("memberships-added"),
@@ -1236,23 +1360,41 @@ doc = {
     "lastBackup": (open(os.path.join(state, "last-backup")).read().strip()
                    if os.path.exists(os.path.join(state, "last-backup")) else ""),
 }
-with open(out, 'w', encoding='utf-8') as f:
+# STEP 69B.2.7 SECTION 3: ATOMIC manifest write. The manifest is the
+# installer's attribution evidence; an interruption mid-write must never leave
+# a truncated/partial manifest behind. Write to a same-directory temp file
+# (created 0600), then atomically replace the destination.
+tmp = out + '.tmp.%d' % os.getpid()
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, 'w', encoding='utf-8') as f:
     json.dump(doc, f, indent=2, sort_keys=True)
+os.replace(tmp, out)
+os.chmod(out, 0o600)
 print("manifest written:", out)
 PYEOF
     [ -f "$MANIFEST" ] || die "manifest not written"
-    chmod 0600 "$MANIFEST" || true
+    # STEP 69B.2.7: fail-closed mode enforcement (was silently suppressed with
+    # "|| true" - the manifest must be root-restricted 0600, verified not hoped).
+    chmod 0600 "$MANIFEST" || die "cannot enforce 0600 mode on installer manifest $MANIFEST"
 }
 
 do_apply() {
+    # STEP 69B.2.7 SECTION 4: an interrupted previous run may have left a
+    # residual transfer-staging directory behind. Reconcile attributable
+    # residuals FIRST (attribution-verified only); unattributable ones are
+    # preserved and logged, never deleted.
+    reconcile_residual_staging
     # STEP 69B.2.5 SECTION 4: attribution must exist at the moment of ANY
     # failure - including a preflight abort (preflight now mutates: it creates
     # the state directory and the fresh chroot root). The initial empty
     # manifest is written BEFORE anything else mutates, so do_rollback can
     # always attribute state even when apply dies in preflight.
+    # STEP 69B.2.7 SECTION 3: the state directory's protected shape
+    # (root:root 0700, real directory, never a symlink) is established and
+    # verified BEFORE the first manifest write.
+    ensure_state_dir
     write_manifest || die "cannot write the initial installer manifest"
     preflight
-    mkdir -p "$STATE_DIR" && chmod 0700 "$STATE_DIR"
     # Phase-boundary manifest writes (STEP 69B.2.2): a mid-apply failure used
     # to leave NO manifest, and do_rollback then refused to touch state it
     # could not attribute. The manifest is rewritten after every mutating
@@ -1297,6 +1439,118 @@ do_verify() {
     log "service startup check PASSED"
     functional_tests
     log "VERIFY COMPLETE"
+}
+
+do_status() {
+    # STEP 69B.2.7 SECTION 4: READ-ONLY recovery-state diagnostic. This mode
+    # NEVER mutates anything. It classifies the host's installer state and
+    # exits:
+    #   0 = CONSISTENT  - no unresolved recovery evidence; safe to (re-)apply
+    #   1 = INCOMPLETE  - unresolved recovery evidence / rollback failures
+    #   1 = UNKNOWN     - state cannot be established (malformed manifest,
+    #                     symlinked or non-directory state path, ...)
+    # An empty attribution array is NOT by itself a failure: it is consistent
+    # with an installation interrupted before any attribution was recorded, or
+    # with a completed-then-cleaned installation. The verdict distinguishes the
+    # three states explicitly; unknown is never reported as success.
+    identify_host
+    verdict="CONSISTENT"
+    reason=""
+
+    # 1. State-directory shape (symlink / non-directory = UNKNOWN).
+    if [ -L "$STATE_DIR" ]; then
+        verdict="UNKNOWN"
+        reason="installer state path is a SYMLINK: $STATE_DIR"
+    elif [ -e "$STATE_DIR" ] && [ ! -d "$STATE_DIR" ]; then
+        verdict="UNKNOWN"
+        reason="installer state path exists but is NOT a directory: $STATE_DIR"
+    elif [ -d "$STATE_DIR" ]; then
+        st_shape="$(stat -c '%U:%G %a' "$STATE_DIR" 2>/dev/null || echo unknown)"
+        log "installer state directory: $STATE_DIR ($st_shape)"
+    else
+        log "installer state directory: ABSENT (never installed, or fully cleaned up)"
+    fi
+
+    # 2. Manifest parse + attribution census (malformed = UNKNOWN).
+    if [ -f "$MANIFEST" ]; then
+        if ! python3 - "$MANIFEST" <<'PYEOF'
+import json, sys
+try:
+    with open(sys.argv[1], 'r', encoding='utf-8') as f:
+        doc = json.load(f)
+except Exception as exc:
+    print("manifest UNPARSEABLE: %s" % exc)
+    sys.exit(1)
+arrays = ("accountsCreated", "groupsCreated", "membershipsAdded",
+          "filesInstalled", "newFiles", "replacedFiles", "preexistingPaths",
+          "fileHashes", "dirsCreated", "aclsAdded", "unitsInstalled",
+          "unitsEnabled", "unitOriginalState")
+empty = [k for k in arrays if not doc.get(k)]
+filled = {k: len(doc.get(k) or []) for k in arrays if doc.get(k)}
+print("manifest parses: updatedUtc=%s host=%s" % (doc.get("updatedUtc"), doc.get("host")))
+print("attribution arrays EMPTY (%d): %s" % (len(empty), empty))
+print("attribution arrays FILLED: %s" % filled)
+sys.exit(0)
+PYEOF
+        then
+            verdict="UNKNOWN"
+            reason="installer manifest is malformed/unparseable: $MANIFEST"
+        fi
+    fi
+
+    # 3. Durable recovery evidence + rollback-failure log (either = INCOMPLETE).
+    ev_count=0
+    for ev in "$STATE_DIR"/recovery-evidence-*.txt; do
+        [ -e "$ev" ] || continue
+        ev_count=$((ev_count+1))
+    done
+    rf_count=0
+    if [ -s "$RB_FAILLOG" ]; then
+        rf_count="$(wc -l < "$RB_FAILLOG" | tr -d '[:space:]')"
+    fi
+    log "recovery-evidence files: $ev_count; rollback-failure log entries: $rf_count"
+    if { [ "$ev_count" -gt 0 ] || [ "$rf_count" -gt 0 ]; } && [ "$verdict" = "CONSISTENT" ]; then
+        verdict="INCOMPLETE"
+        reason="unresolved recovery evidence ($ev_count file(s)) / rollback failures ($rf_count entr(ies)) present in $STATE_DIR"
+    fi
+
+    # 4. Residual transfer-staging directories (read-only attribution census;
+    #    removal is apply/cleanup's job, NEVER status's).
+    resid_total=0; resid_attr=0
+    if [ -d "$STAGE_TMP_ROOT" ]; then
+        for d in "$STAGE_TMP_ROOT"/ab-di-stage-*; do
+            [ -e "$d" ] || continue
+            resid_total=$((resid_total+1))
+            if stage_dir_attributable "$d"; then
+                resid_attr=$((resid_attr+1))
+            else
+                log "WARNING: residual directory could NOT be attributed; PRESERVED: $d"
+            fi
+        done
+    fi
+    log "residual transfer-staging directories: $resid_total found, $resid_attr attributable (reconciled by apply/cleanup)"
+
+    # 5. Identity / unit presence (informational facts, never verdict inputs:
+    #    adopted pre-existing identities are legitimate).
+    for acct in "$ABRESULTS_USER" abdeploy; do
+        if id "$acct" >/dev/null 2>&1; then
+            log "identity present: $acct"
+        else
+            log "identity absent: $acct"
+        fi
+    done
+    if getent group "$ABRELEASE_GROUP" >/dev/null 2>&1; then
+        log "group present: $ABRELEASE_GROUP"
+    else
+        log "group absent: $ABRELEASE_GROUP"
+    fi
+
+    if [ "$verdict" = "CONSISTENT" ]; then
+        log "STATUS: CONSISTENT - no unresolved recovery evidence; safe to (re-)apply"
+        exit 0
+    fi
+    echo "[bootstrap][FAIL] STATUS: $verdict - $reason" >&2
+    exit 1
 }
 
 rollback_evidence() {
@@ -1853,10 +2107,11 @@ do_cleanup() {
 }
 
 case "$MODE" in
+    status)   do_status ;;
     apply)    do_apply ;;
     verify)   do_verify ;;
-    rollback) do_rollback ;;
-    cleanup)  PURGE_BACKUPS="${PURGE_BACKUPS:-0}" do_cleanup ;;
+    rollback) reconcile_residual_staging; do_rollback ;;
+    cleanup)  reconcile_residual_staging; PURGE_BACKUPS="${PURGE_BACKUPS:-0}" do_cleanup ;;
     *) die "unknown mode: $MODE" ;;
 esac
 exit 0
@@ -1864,7 +2119,20 @@ exit 0
 
 # ---------------------------------------------------------------------------
 # SSH helpers (Windows side)
+#
+# STEP 69B.2.7 NATIVE-CAPTURE CORRECTION (section 2 of the task): every
+# native ssh/scp invocation below runs through Invoke-NativeCapture
+# (tools\NativeCommandCapture.ps1) instead of `& exe ... 2>&1`. The old
+# `2>&1` redirection under $ErrorActionPreference='Stop' converted the first
+# line of REMOTE STDERR into a terminating NativeCommandError, which destroyed
+# the real native exit code and discarded subsequent diagnostics (the exact
+# failure that interrupted the first native Debian installation attempt).
+# Invoke-NativeCapture captures stdout/stderr INDEPENDENTLY, preserves the
+# actual exit code, enforces the timeout and cannot turn benign stderr into an
+# exception. $ErrorActionPreference is NOT weakened anywhere.
 # ---------------------------------------------------------------------------
+. (Join-Path $PSScriptRoot 'NativeCommandCapture.ps1')
+
 function Get-SshExe {
     $cmd = Get-Command ssh.exe -ErrorAction SilentlyContinue
     if (-not $cmd) { Fail-Closed 'ssh.exe (OpenSSH client) not found on PATH' }
@@ -1879,10 +2147,22 @@ function Get-ScpExe {
 function Invoke-Remote {
     param([string]$RemoteCommand, [int]$TimeoutSec = 120)
     $ssh = Get-SshExe
-    $out = & $ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -p $SshPort "$SshUser@$TargetHost" $RemoteCommand 2>&1
-    $code = $LASTEXITCODE
-    foreach ($line in @($out)) { Write-LogLine ([string]$line) }
-    return @{ ExitCode = $code; Output = @($out) }
+    # STEP 69B.2.7: independent stream capture + preserved exit code. The ssh
+    # options are EXACTLY the ones used before (BatchMode=yes disables all
+    # interactive/password prompts; StrictHostKeyChecking=accept-new keeps the
+    # documented host-key pinning behaviour; ConnectTimeout bounds the connect).
+    $r = Invoke-NativeCapture -FilePath $ssh -Arguments @(
+            '-o', 'BatchMode=yes',
+            '-o', 'StrictHostKeyChecking=accept-new',
+            '-o', 'ConnectTimeout=15',
+            '-p', $SshPort,
+            "$SshUser@$TargetHost",
+            $RemoteCommand) -TimeoutSec $TimeoutSec
+    foreach ($line in ($r.StdErr -split "`n")) { if ($line.Trim() -ne '') { Write-LogLine ('[ssh-stderr] ' + $line.Trim()) } }
+    if ($r.TimedOut) {
+        Fail-Closed "remote command timed out after $TimeoutSec s; connection left to ssh itself (no retry performed)"
+    }
+    return @{ ExitCode = $r.ExitCode; Output = @($r.StdOut -split "`n") }
 }
 
 function Test-PositiveHostIdentification {
@@ -1908,7 +2188,16 @@ function Test-PositiveHostIdentification {
 }
 
 function Send-StageAndRun {
-    param([string]$RemoteMode, [switch]$Purge)
+    param(
+        [string]$RemoteMode,
+        [switch]$Purge,
+        # Wall-clock budget for the bootstrap run on the remote host. Generous by
+        # default (60 min): apply mode performs account/group/ACL/systemd work
+        # plus the on-host functional suites. Enforced locally by
+        # Invoke-NativeCapture; on expiry the ssh process is killed and the
+        # run is reported as a failure (fail closed).
+        [int]$TimeoutSec = 3600
+    )
     $ssh = Get-SshExe
     $scp = Get-ScpExe
     $stamp = Get-Date -Format 'yyyyMMddHHmmss'
@@ -1929,21 +2218,55 @@ function Send-StageAndRun {
 
     $remoteStage = "/var/tmp/ab-di-stage-$stamp"
     Write-LogLine "transferring stage to ${TargetHost}:${remoteStage} ..."
-    & $scp -q -o BatchMode=yes -o StrictHostKeyChecking=accept-new -P $SshPort -r $localStage "$SshUser@$TargetHost`:$remoteStage"
-    if ($LASTEXITCODE -ne 0) { Fail-Closed "scp transfer failed (exit $LASTEXITCODE); nothing was installed" }
+    # STEP 69B.2.7: scp through Invoke-NativeCapture - no `2>&1`, the real
+    # scp exit code is preserved in $r.ExitCode (NOT $LASTEXITCODE).
+    $rScp = Invoke-NativeCapture -FilePath $scp -Arguments @(
+            '-q',
+            '-o', 'BatchMode=yes',
+            '-o', 'StrictHostKeyChecking=accept-new',
+            '-P', $SshPort,
+            '-r', $localStage,
+            "$SshUser@$TargetHost`:$remoteStage") -TimeoutSec 1800
+    foreach ($line in ($rScp.StdErr -split "`n")) { if ($line.Trim() -ne '') { Write-LogLine ('[scp-stderr] ' + $line.Trim()) } }
+    if ($rScp.TimedOut -or $rScp.ExitCode -ne 0) {
+        Fail-Closed "scp transfer failed (exit $($rScp.ExitCode); timedOut=$($rScp.TimedOut)); nothing was installed"
+    }
 
     $purgeEnv = if ($Purge) { 'PURGE_BACKUPS=1 ' } else { '' }
     # NOTE: no trailing "; rc=$?" - the remote shell's exit status IS the
-    # bootstrap's exit status, which ssh propagates to $LASTEXITCODE.
+    # bootstrap's exit status, which ssh propagates to the captured exit code.
     $remoteCmd = "${purgeEnv}/bin/sh $remoteStage/bootstrap.sh $RemoteMode $ApprovedHost $ApprovedIp"
     Write-LogLine "running bootstrap (mode=$RemoteMode) on $TargetHost ..."
-    $out = & $ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -p $SshPort "$SshUser@$TargetHost" $remoteCmd 2>&1
-    $code = $LASTEXITCODE
-    foreach ($line in @($out)) { Write-LogLine ([string]$line) }
+    # STEP 69B.2.7: bootstrap stdout AND stderr are captured independently;
+    # benign remote stderr (e.g. Python deprecation warnings) can no longer
+    # become a terminating PowerShell error, and the actual bootstrap exit
+    # code is the one checked below - never a lost $LASTEXITCODE.
+    $rRun = Invoke-NativeCapture -FilePath $ssh -Arguments @(
+            '-o', 'BatchMode=yes',
+            '-o', 'StrictHostKeyChecking=accept-new',
+            '-o', 'ConnectTimeout=15',
+            '-p', $SshPort,
+            "$SshUser@$TargetHost",
+            $remoteCmd) -TimeoutSec $TimeoutSec
+    $code = $rRun.ExitCode
+    foreach ($line in ($rRun.StdOut -split "`n")) { if ($line.Trim() -ne '') { Write-LogLine $line.Trim() } }
+    foreach ($line in ($rRun.StdErr -split "`n")) { if ($line.Trim() -ne '') { Write-LogLine ('[bootstrap-stderr] ' + $line.Trim()) } }
+    if ($rRun.TimedOut) {
+        Fail-Closed "bootstrap run timed out after $TimeoutSec s (mode=$RemoteMode)"
+    }
 
     # Best-effort removal of the stage directory (the bootstrap itself never
-    # deletes anything outside its manifest).
-    & $ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -p $SshPort "$SshUser@$TargetHost" "rm -rf $remoteStage" 2>&1 | Out-Null
+    # deletes anything outside its manifest). Failures here are informational
+    # only and can NEVER change the bootstrap verdict above.
+    $rRm = Invoke-NativeCapture -FilePath $ssh -Arguments @(
+            '-o', 'BatchMode=yes',
+            '-o', 'StrictHostKeyChecking=accept-new',
+            '-p', $SshPort,
+            "$SshUser@$TargetHost",
+            "rm -rf $remoteStage") -TimeoutSec 120
+    if ($rRm.ExitCode -ne 0) {
+        Write-LogLine "NOTE: best-effort remote stage removal reported exit $($rRm.ExitCode); preserved for inspection."
+    }
     Remove-Item -LiteralPath $localStage -Recurse -Force -ErrorAction SilentlyContinue
 
     if ($code -ne 0) { Fail-Closed ("bootstrap exited with code $code (mode=$RemoteMode)") }
@@ -1983,6 +2306,8 @@ function Show-Plan {
     Write-LogLine ''
     Write-LogLine 'To execute (HUMAN, on the isolated test network):'
     Write-LogLine '  powershell -NoProfile -ExecutionPolicy Bypass -File tools\Install-IsolatedTestHost.ps1 -Mode apply'
+    Write-LogLine 'Post-interruption diagnosis (STEP 69B.2.7, READ-ONLY):'
+    Write-LogLine '  powershell -NoProfile -ExecutionPolicy Bypass -File tools\Install-IsolatedTestHost.ps1 -Mode status'
     Write-LogLine 'PLAN COMPLETE (nothing was installed; no connection was made).'
 }
 
@@ -2018,6 +2343,12 @@ switch ($Mode) {
         Test-PositiveHostIdentification
         Send-StageAndRun -RemoteMode 'cleanup' -Purge:$PurgeBackups.IsPresent
         Write-LogLine 'CLEANUP COMPLETE on the isolated test host.'
+        exit 0
+    }
+    'status' {
+        Test-PositiveHostIdentification
+        Send-StageAndRun -RemoteMode 'status'
+        Write-LogLine 'STATUS check COMPLETE on the isolated test host (read-only).'
         exit 0
     }
 }
