@@ -1,6 +1,49 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**Debian account creation and ACL compatibility corrections — STEP 69B.2.6 (2026-12-20,
+COMPLETE: development and isolated testing only).** Application version stays 1.2.1 (no
+increment), NO application source modified, development branch only; NO SSH/SFTP connections,
+NO test-container installation, NO production access or changes, NO signing/staging/
+publication/releases/tags, NO website change, integration gate stays DISABLED, Step 69B.3 NOT
+started. Fixed the two specific Debian compatibility defects identified by independent owner
+review, all in the test-only installer (tools/Install-IsolatedTestHost.ps1) plus harness
+fidelity (tools/rollback_harness_stubs.py, tools/test_installer_rollback_behavior.py):
+(1) CRITICAL — Debian identity creation sequence: useradd requires an explicitly requested
+primary group to PRE-EXIST, so the bootstrap now creates identities in dependency order —
+ensure the abresults primary group GID 1002 BEFORE the abresults account UID 1002/GID 1002;
+ensure the abrelease-read group GID 1003; ensure a valid abdeploy primary group; then configure
+supplementary memberships; validate BOTH numeric identity and names; refuse incompatible
+pre-existing identities, conflicting UIDs/GIDs, wrong primary groups and unsafe adoption;
+track installer-created accounts and groups (accounts-created/groups-created) so rollback
+removes installer-created accounts BEFORE their installer-created primary groups while
+preserving pre-existing identities; every step verified by end-state identity checks.
+(2) HIGH — ACL removal syntax: setfacl -x "g:abrelease-read:--x" → setfacl -x "g:abrelease-read"
+(the Debian-compatible unqualified tag form; removal matches all entries for the group without
+depending on POSIXLY_CORRECT). Audit of every other ACL operation confirmed this was the only
+qualified removal (all other removals use setfacl -b; every setfacl -m named-group call is a
+GRANT where the qualified form is correct). Pre-existing named-group ACL entries are accepted
+only when their EFFECTIVE permissions (entry AND mask) satisfy traverse-only; broader or
+non-traversing grants fail closed. (3) Harness fidelity/coverage: simulated useradd now refuses
+missing explicitly requested primary groups (numeric AND named); simulated groupdel refuses
+removing a primary group in use; simulated setfacl enforces standard Debian removal syntax with
+atomic all-spec validation; stub stdout/stderr forced LF-only (Windows Python text-mode stdout
+emits CRLF when piped and Git Bash $(...) strips only TRAILING newlines — internal CRs had been
+contaminating installer-parsed values, tripping the installer's correct fail-closed shape checks
+on a simulation artifact); identity seeding now keeps the Debian invariant that every passwd
+primary GID has a matching groups row; new identity-call log proves rollback ordering. New
+scenarios S22–S27 (stub fidelity; conflicting primary GID refused; incorrect existing primary
+group — apply AND rollback both fail closed; primary-group rollback ordering; two invalid
+effective-ACL-entry refusals). ALL previous coverage retained. FULL harness run 300/300 checks
+(242 GENUINE + 58 SIMULATED), EXIT=0, un-contended (up from 255/255 at 69B.2.5). Verification
+on this Windows host: build 0 warnings/0 errors; app suite 61 pass/1 fail (T08 environmental —
+elevated session; test NOT weakened); release-automation self-test 184/184 PASS; contract 74/0,
+results-processor 72/0, zip-verify 47/0, deployment-rehearsal 142/0, E2E 155/0/1-skipped
+(E06 POSIX-only); watcher dispatch 16/16; watcher cleanup 19/19; installer offline plan mode
+EXIT=0 with correct refusal of production Web-Server 10.0.0.148 (EXIT=1); POSIX permission
+battery and watcher functional test NOT RUN on Windows (exit 2 by design — owner-run Linux-only
+on the isolated test host). STOP for owner review after Step 69B.2.6; do NOT start Step 69B.3
+(it is NOT started here).
 **Fresh-installation directory initialization, ACL preservation and failure-suppression
 corrections — STEP 69B.2.5 (2026-12-20, COMPLETE: development and isolated testing
 only).** Application version stays 1.2.1 (no increment), NO application source modified,
@@ -1033,6 +1076,33 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
   manual single-file build crashes at startup)
 
 ## Next action
+**Debian account creation and ACL compatibility corrections — STEP 69B.2.6 (2026-12-20) is
+COMPLETE (development and isolated testing only):** the test-only installer now creates Debian
+identities in dependency order (abresults primary group GID 1002 before the abresults account
+UID 1002/GID 1002; abrelease-read GID 1003; valid abdeploy primary group; supplementary
+memberships; numeric identity AND names validated; incompatible pre-existing identities,
+conflicting UID/GID, wrong primary groups and unsafe adoption refused fail-closed; installer-
+created accounts/groups tracked so rollback removes accounts BEFORE their primary groups while
+pre-existing identities survive; end-state identity verification). The ACL removal syntax is now
+the Debian-compatible unqualified setfacl -x "g:name" form (only qualified removal in the
+installer; audit confirmed; effective-permission gate accepts pre-existing named-group entries
+only when entry AND mask satisfy traverse-only). Harness fidelity restored: stubs enforce the
+Debian useradd primary-group requirement, groupdel primary-in-use refusal and setfacl removal
+syntax (atomic); stub output is LF-only (internal CRs from Windows text-mode stdout had been
+contaminating installer-parsed values); identity seeding keeps the Debian passwd/groups GID
+invariant; identity call log proves rollback ordering. New scenarios S22–S27; ALL previous
+coverage retained. Full harness run 300/300 (242 GENUINE + 58 SIMULATED) EXIT=0, un-contended.
+Verification: build 0/0; app suite 61/1 (T08 environmental, not weakened); release-automation
+184/184; contract 74/0, processor 72/0, zip-verify 47/0, rehearsal 142/0, E2E 155/0/1-skipped;
+watcher dispatch 16/16; watcher cleanup 19/19; installer plan mode EXIT=0; production refusal
+(10.0.0.148) EXIT=1. Pending version remains 1.2.1; production remains 1.2.0; nothing prepared,
+signed, staged, validated, deployed, tagged, merged or published; the integration gate stays
+DISABLED; no production or SSH/SFTP access occurred. Next human action when ready: owner review
+of this step; then, if approved, the human-executed isolated test-container installation per
+INSTALLATION-PLAN.md §15 with the §16 SSH readiness prerequisites satisfied — production
+Web-Server 10.0.0.148 must never be targeted, and Step 69B.3 requires its own explicit
+authorization. STOP after Step 69B.2.6 and await owner review; do not start Step 69B.3 (it is
+NOT started here).
 **Fresh-installation directory initialization, ACL preservation and failure-suppression
 corrections — STEP 69B.2.5 (2026-12-20) is COMPLETE (development and isolated testing
 only):** the test-only installer now initializes a fresh chroot parent chain parent-first
@@ -1317,3 +1387,15 @@ clean rollback it creates and records the chroot root), polluting state before t
 baseline gate. The restoration-state EMPTINESS snapshot that distinguishes a verified
 no-op rollback from a lost baseline must therefore be taken BEFORE preflight runs, not at
 gate time.
+Lesson (2026-12-20): Windows Python text-mode stdout translates "\n" to "\r\n" when piped,
+and Git Bash $(...) strips only TRAILING newlines — internal CRs survive command substitution
+and contaminate every installer-parsed value captured from a stub command (e.g. getfacl mask
+fields), so the installer's CORRECT fail-closed shape checks fire on a simulation artifact.
+The stub layer must force LF-only stdout/stderr (reconfigure newline="\n"); never weaken the
+installer's parsing to accommodate a Windows simulation artifact.
+Lesson (2026-12-20): harness identity seeding must keep the Debian invariant that every
+passwd row's primary GID has a matching groups row — a passwd-only seed is an impossible
+state on a real host that the installer's (correct) end-state identity verification refuses.
+And because do_rollback runs preflight FIRST, rollback on a refused identity state correctly
+fails closed; harness expectations must assert that fail-closed behaviour (nonzero exit +
+preserved evidence), never expect rc=0.

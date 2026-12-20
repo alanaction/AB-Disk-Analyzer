@@ -1,6 +1,72 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
-## STEP 69B.2.5 complete — fresh-installation directory initialization, ACL preservation and failure-suppression corrections — 2026-12-20 (CURRENT)
+## STEP 69B.2.6 complete — Debian account creation and ACL compatibility corrections — 2026-12-20 (CURRENT)
+
+Application version remains 1.2.1 (no increment); development branch only. NO application
+functionality change (application source untouched); NO production connection; NO test-container
+connection; NO SSH/SFTP execution; NO installation or service activation; NO production signing
+material; NO candidate generation; NO releases or tags; NO main-branch change; NO website change;
+the integration gate stays DISABLED; Step 69B.3 NOT started. The test-only installer
+(tools/Install-IsolatedTestHost.ps1) was executed in OFFLINE PLAN MODE ONLY (EXIT=0) and remains
+NOT APPLIED; its production refusal was re-verified (target 10.0.0.148 → REFUSED, EXIT=1). All
+behavioral testing was confined to disposable temporary directories on Windows; MSYS2/Windows
+permission and ACL behaviour is NOT treated as authoritative evidence of native Debian behaviour.
+
+Corrections implemented this step (all in the test-only installer, the behavioral harness and the
+stub layer — see CHANGELOG.md and PROGRESS.md for detail):
+(1) CRITICAL — Debian identity creation sequence: Debian's useradd requires an explicitly
+specified primary group to PRE-EXIST (it never creates one implicitly). The bootstrap now creates
+identities in dependency order — ensure the abresults primary group GID 1002 before the abresults
+account UID 1002/GID 1002; ensure the abrelease-read group GID 1003; ensure a valid abdeploy
+primary group; then configure supplementary memberships; validate BOTH numeric identity and names;
+refuse incompatible pre-existing identities, conflicting UID/GID, wrong primary groups and unsafe
+adoption; track installer-created accounts/groups so rollback removes installer-created accounts
+BEFORE their installer-created primary groups while pre-existing identities survive; verify by
+end-state identity checks. (2) HIGH — ACL removal syntax: setfacl -x now uses the Debian-compatible
+unqualified g:name form (the previous qualified g:name:--x form is rejected by Debian's setfacl).
+An audit confirmed this was the only qualified removal operation (all other removals use
+setfacl -b; every setfacl -m named-group call is a grant). No dependence on POSIXLY_CORRECT.
+Pre-existing named-group ACL entries are accepted only when their EFFECTIVE permissions (entry AND
+mask) satisfy traverse-only. (3) Harness fidelity: simulated useradd refuses missing explicitly
+requested primary groups (numeric AND named); simulated groupdel refuses removing a primary group
+in use; simulated setfacl enforces standard Debian removal syntax with atomic all-spec validation;
+stub stdout/stderr forced LF-only (Windows text-mode stdout emits CRLF when piped and Git Bash
+command substitution strips only trailing newlines, so internal CRs contaminated installer-parsed
+values and tripped the installer's CORRECT fail-closed shape checks on a simulation artifact);
+identity seeding now keeps the Debian passwd/groups GID invariant; a new identity call log proves
+rollback ordering.
+
+Recorded results (all runs on the development workstation, 2026-12-20):
+- Behavioral rollback harness tools/test_installer_rollback_behavior.py — scenarios S1–S27
+  (new this step: S22 stub fidelity [useradd primary-group requirement, groupdel primary-in-use
+  refusal, setfacl removal-syntax atomic validation], S23 conflicting primary GID refused, S24
+  incorrect existing primary group — apply AND rollback both fail closed, S25 primary-group
+  rollback ordering proven via the identity call log, S26/S27 invalid effective-ACL entries
+  refused by the effective-permission gate): TOTAL 300/300 checks passed — GENUINE 242/242,
+  SIMULATED 58/58; EXIT=0, un-contended. ALL existing assertions retained; none weakened. The S24
+  rollback expectation was CORRECTED to fail-closed (do_rollback runs preflight first, so refusing
+  an inconsistent identity state with preserved recovery evidence is the only safe outcome).
+- server/linux/tests/test_watcher_dispatch.py 16/16; test_watcher_cleanup.py 19/19;
+  test_contract.py suite 74 passed/0 failed; test_disk_results_process.py suite 72/0;
+  test_zip_verify.py suite 47/0; test_deployment_rehearsal.py suite 142/0;
+  test_end_to_end_69b21.py 155 passed/0 failed/1 skipped (E06 POSIX-publication-mode is
+  Linux-only by design).
+- Release-automation self-test tools/Test-ReleaseAutomation.ps1 — 184/184 (baseline unchanged).
+- Application suite (tests/ABDiskAnalyzer.Tests) — 61 passed / 1 failed (T08 AccessDenied
+  environmental: elevated session bypasses the deny ACE; unchanged, not weakened).
+- `dotnet build ABDiskAnalyzer.slnx -c Release` — 0 warnings, 0 errors.
+- Installer offline plan mode: EXIT=0. Production-target refusal (10.0.0.148): REFUSED, EXIT=1.
+- POSIX permission battery and watcher functional test NOT RUN on Windows (exit 2 by design —
+  owner-run on the isolated Linux test host).
+
+Outstanding native-Linux validation items (never faked here): real POSIX ACL enforcement
+(setfacl stubbed), real identity separation and kernel permission enforcement (fake identity DB —
+including the Debian useradd/groupadd primary-group semantics now simulated by S22), real systemd
+semantics and the watcher functional suite (Linux-only), E06 POSIX check, T08 non-elevated-session
+condition, and the native Debian installation of the protected-results processor (future
+human-executed action; INSTALLATION-PLAN.md §12/§15).
+
+## STEP 69B.2.5 complete — fresh-installation directory initialization, ACL preservation and failure-suppression corrections — 2026-12-20
 
 Application version remains 1.2.1 (no increment); development branch only. NO application
 functionality change (application source untouched); NO production connection; NO test-container

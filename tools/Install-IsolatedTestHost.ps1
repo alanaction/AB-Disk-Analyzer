@@ -515,7 +515,12 @@ preflight() {
     if id "$ABRESULTS_USER" >/dev/null 2>&1; then
         actual_uid="$(id -u "$ABRESULTS_USER")"
         [ "$actual_uid" = "$ABRESULTS_UID" ] || die "account $ABRESULTS_USER exists with UID $actual_uid (expected $ABRESULTS_UID); refusing to reinterpret an existing identity"
-        log "account $ABRESULTS_USER exists (UID $actual_uid) - will be ADOPTED, never deleted by cleanup"
+        # STEP 69B.2.6 SECTION 1: the pre-existing account's PRIMARY group must
+        # resolve to the required GID - an incorrect primary group is refused
+        # fail-closed before any mutation (never silently adopted).
+        actual_pgid="$(id -g "$ABRESULTS_USER")"
+        [ "$actual_pgid" = "$ABRESULTS_UID" ] || die "account $ABRESULTS_USER exists with primary GID $actual_pgid (expected $ABRESULTS_UID); refusing to reinterpret an existing identity"
+        log "account $ABRESULTS_USER exists (UID $actual_uid, primary GID $actual_pgid) - will be ADOPTED, never deleted by cleanup"
     fi
     if getent group "$ABRELEASE_GROUP" >/dev/null 2>&1; then
         actual_gid="$(getent group "$ABRELEASE_GROUP" | cut -d: -f3)"
@@ -601,19 +606,58 @@ EOF
 create_identities() {
     # Accounts and groups: created only when absent; never deleted unless the
     # installer manifest records them as installer-created.
+    #
+    # STEP 69B.2.6 SECTION 1: Debian's useradd REQUIRES an explicitly requested
+    # primary group (--gid) to already exist. The pre-69B.2.6 code passed
+    # --gid "$ABRESULTS_UID" (1002) without ever creating a group with GID 1002,
+    # so creation failed on a genuine fresh Debian host. The complete sequence
+    # below is: (1) ensure the abresults primary group (GID 1002) exists;
+    # (2) ensure the abresults account (UID 1002, primary GID 1002); (3) ensure
+    # abrelease-read (GID 1003); (4) ensure abdeploy has a valid primary group;
+    # (5) configure supplementary memberships; (6) validate the resulting
+    # identity configuration by END STATE. Conflicting UIDs/GIDs, incorrect
+    # existing primary groups and unsafe adoption are refused fail-closed.
+    # Installer-created accounts are removed by rollback BEFORE their
+    # installer-created primary groups (Debian groupdel refuses to remove a
+    # primary group still in use by an account).
+
+    # --- (1)+(2) abresults account with its REQUIRED primary group -----------
     if ! id "$ABRESULTS_USER" >/dev/null 2>&1; then
-        cur_uid="$(id -u 2>/dev/null >/dev/null; echo)"
         if getent passwd "$ABRESULTS_UID" >/dev/null 2>&1; then
             die "UID $ABRESULTS_UID is already in use; refusing to create $ABRESULTS_USER"
+        fi
+        if getent group "$ABRESULTS_USER" >/dev/null 2>&1; then
+            # A group NAMED abresults exists: its GID must be the required one.
+            abres_grp_gid="$(getent group "$ABRESULTS_USER" | cut -d: -f3)"
+            [ "$abres_grp_gid" = "$ABRESULTS_UID" ] \
+                || die "group named $ABRESULTS_USER exists with GID $abres_grp_gid (expected $ABRESULTS_UID); refusing to reinterpret an existing group"
+            log "group named $ABRESULTS_USER exists with required GID $ABRESULTS_UID - used as the $ABRESULTS_USER primary group (pre-existing, never deleted)"
+        elif getent group "$ABRESULTS_UID" >/dev/null 2>&1; then
+            # A group with the required GID exists under a DIFFERENT name: the
+            # account still needs a primary group; --gid <numeric> resolves via
+            # the GID. Verified by end state below; never deleted.
+            log "group with GID $ABRESULTS_UID pre-exists under another name - used as the $ABRESULTS_USER primary group (pre-existing, never deleted)"
+        else
+            groupadd --gid "$ABRESULTS_UID" "$ABRESULTS_USER" \
+                || die "groupadd $ABRESULTS_USER (GID $ABRESULTS_UID) failed"
+            record_state_line groups-created "$ABRESULTS_USER"
+            log "created primary group $ABRESULTS_USER (GID $ABRESULTS_UID) for account $ABRESULTS_USER"
         fi
         useradd --uid "$ABRESULTS_UID" --gid "$ABRESULTS_UID" --no-create-home --shell /usr/sbin/nologin \
             --comment "AB Disk Analyzer restricted results writer" "$ABRESULTS_USER" \
             || die "useradd $ABRESULTS_USER failed"
         record_state_line accounts-created "$ABRESULTS_USER"
-        log "created account $ABRESULTS_USER (UID $ABRESULTS_UID, nologin, no sudo)"
+        log "created account $ABRESULTS_USER (UID $ABRESULTS_UID, primary GID $ABRESULTS_UID, nologin, no sudo)"
     else
-        log "account $ABRESULTS_USER pre-exists; adopting (cleanup will NOT delete it)"
+        # ADOPTION: the pre-existing account's primary group must resolve to the
+        # required GID. Never reinterpreted, never deleted.
+        abres_actual_gid="$(id -g "$ABRESULTS_USER" 2>/dev/null)"
+        [ "$abres_actual_gid" = "$ABRESULTS_UID" ] \
+            || die "account $ABRESULTS_USER pre-exists with primary GID '$abres_actual_gid' (expected $ABRESULTS_UID); refusing to reinterpret an existing identity"
+        log "account $ABRESULTS_USER pre-exists (UID $ABRESULTS_UID, primary GID $ABRESULTS_UID); adopting (cleanup will NOT delete it)"
     fi
+
+    # --- (3) abrelease-read group (GID 1003) --------------------------------
     if ! getent group "$ABRELEASE_GROUP" >/dev/null 2>&1; then
         if getent group "$ABRELEASE_GID" >/dev/null 2>&1; then
             die "GID $ABRELEASE_GID is already in use; refusing to create $ABRELEASE_GROUP"
@@ -624,11 +668,28 @@ create_identities() {
     else
         log "group $ABRELEASE_GROUP pre-exists; adopting (cleanup will NOT delete it)"
     fi
+
+    # --- (4) abdeploy account with a VALID primary group ----------------------
     if ! id abdeploy >/dev/null 2>&1; then
-        useradd --no-create-home --shell /usr/sbin/nologin --comment "AB Disk Analyzer staging identity" abdeploy \
+        if ! getent group abdeploy >/dev/null 2>&1; then
+            groupadd abdeploy || die "groupadd abdeploy failed"
+            record_state_line groups-created "abdeploy"
+            log "created primary group abdeploy for account abdeploy"
+        else
+            log "group named abdeploy pre-exists - used as the abdeploy primary group (pre-existing, never deleted)"
+        fi
+        useradd --no-create-home --shell /usr/sbin/nologin --gid abdeploy \
+            --comment "AB Disk Analyzer staging identity" abdeploy \
             || die "useradd abdeploy failed"
         record_state_line accounts-created "abdeploy"
-        log "created account abdeploy (nologin)"
+        log "created account abdeploy (primary group abdeploy, nologin)"
+    else
+        # ADOPTION: the pre-existing abdeploy account's primary group must
+        # resolve. Never reinterpreted, never deleted.
+        abdep_actual_gid="$(id -g abdeploy 2>/dev/null)"
+        getent group "$abdep_actual_gid" >/dev/null 2>&1 \
+            || die "account abdeploy pre-exists but its primary group does not resolve (GID $abdep_actual_gid); refusing to reinterpret an existing identity"
+        log "account abdeploy pre-exists (primary GID $abdep_actual_gid resolves); adopting (cleanup will NOT delete it)"
     fi
     # Membership grant (explicit, audited). Recorded so rollback can revoke it.
     if id "$ABRESULTS_USER" >/dev/null 2>&1 && id abdeploy >/dev/null 2>&1; then
@@ -657,6 +718,58 @@ create_identities() {
             log "granted $ABRESULTS_USER supplementary membership of $ABRELEASE_GROUP (required to read the requests area)"
         fi
     fi
+
+    # --- (6) END-STATE validation of the resulting identity configuration -----
+    # STEP 69B.2.6 SECTION 1: the identity configuration is verified by end
+    # state, never trusted from command return codes alone. Both numeric
+    # identities and names are cross-checked; both required supplementary
+    # memberships are confirmed present. Fail closed on any inconsistency.
+    if ! id "$ABRESULTS_USER" >/dev/null 2>&1; then
+        die "end-state identity verification failed: account $ABRESULTS_USER is absent after create_identities"
+    fi
+    es_uid="$(id -u "$ABRESULTS_USER" 2>/dev/null)"
+    es_gid="$(id -g "$ABRESULTS_USER" 2>/dev/null)"
+    [ "$es_uid" = "$ABRESULTS_UID" ] \
+        || die "end-state identity verification failed: $ABRESULTS_USER UID is '$es_uid' (expected $ABRESULTS_UID)"
+    [ "$es_gid" = "$ABRESULTS_UID" ] \
+        || die "end-state identity verification failed: $ABRESULTS_USER primary GID is '$es_gid' (expected $ABRESULTS_UID)"
+    getent passwd "$ABRESULTS_UID" >/dev/null 2>&1 \
+        || die "end-state identity verification failed: no passwd entry resolves for UID $ABRESULTS_UID"
+    es_grp_name="$(getent group "$ABRESULTS_UID" | cut -d: -f1)"
+    [ -n "$es_grp_name" ] \
+        || die "end-state identity verification failed: no group entry resolves for GID $ABRESULTS_UID"
+    getent group "$ABRELEASE_GID" >/dev/null 2>&1 \
+        || die "end-state identity verification failed: no group entry resolves for GID $ABRELEASE_GID"
+    if ! id abdeploy >/dev/null 2>&1; then
+        die "end-state identity verification failed: account abdeploy is absent after create_identities"
+    fi
+    es_abdep_gid="$(id -g abdeploy 2>/dev/null)"
+    getent group "$es_abdep_gid" >/dev/null 2>&1 \
+        || die "end-state identity verification failed: abdeploy primary group (GID $es_abdep_gid) does not resolve"
+    id -nG "$ABRESULTS_USER" 2>/dev/null | tr ' ' '\n' | grep -qx "$ABRELEASE_GROUP" \
+        || die "end-state identity verification failed: $ABRESULTS_USER lacks supplementary membership of $ABRELEASE_GROUP"
+    id -nG abdeploy 2>/dev/null | tr ' ' '\n' | grep -qx "$ABRELEASE_GROUP" \
+        || die "end-state identity verification failed: abdeploy lacks supplementary membership of $ABRELEASE_GROUP"
+    log "end-state identity verification PASSED: $ABRESULTS_USER UID $es_uid primary GID $es_gid; abdeploy primary GID $es_abdep_gid resolves; $ABRELEASE_GROUP (GID $ABRELEASE_GID) present; both supplementary memberships confirmed"
+}
+
+acl_perm_and() {
+    # acl_perm_and <entry-perms> <mask-perms> -> effective permissions.
+    # STEP 69B.2.6 SECTION 2: POSIX ACL effective permission = entry AND mask,
+    # position by position (r=1, -=0). Pure shell string logic; no dependency
+    # on POSIXLY_CORRECT or on any external ACL tool.
+    ae="$1"; am="$2"; ao=""; ai=0
+    while [ "$ai" -lt 3 ]; do
+        ace="$(printf '%s' "$ae" | cut -c$((ai + 1)))"
+        acm="$(printf '%s' "$am" | cut -c$((ai + 1)))"
+        if [ "$ace" != "-" ] && [ "$ace" = "$acm" ]; then
+            ao="${ao}${ace}"
+        else
+            ao="${ao}-"
+        fi
+        ai=$((ai + 1))
+    done
+    printf '%s' "$ao"
 }
 
 ensure_staging_dir() {
@@ -801,7 +914,50 @@ create_directories() {
         acl_out="$(getfacl -p "$d" 2>/dev/null)"; grc=$?
         [ "$grc" -eq 0 ] || die "required ACL query failed (getfacl rc=$grc) on staging parent $d - traverse grant cannot be verified; failing closed"
         if printf '%s\n' "$acl_out" | grep -q -e "^g:$ABRELEASE_GROUP:" -e "^group:$ABRELEASE_GROUP:"; then
-            log "traverse ACL grant for $ABRELEASE_GROUP already present on $d - PRESERVED (not attributed to acls-added)"
+            # STEP 69B.2.6 SECTION 2: a pre-existing named-group entry is
+            # ACCEPTED only when its EFFECTIVE permissions satisfy the intended
+            # restricted traverse-only requirement: the entry itself must be
+            # exactly --x AND (entry AND mask) must be exactly --x. Entries
+            # granting broader permissions or lacking effective traversal fail
+            # closed - never silently preserved. Mask parsing does not depend on
+            # POSIXLY_CORRECT: the access mask line is located explicitly; an
+            # absent mask line means an unrestricted mask (rwx).
+            mask_perm="rwx"
+            while IFS= read -r acl_line; do
+                case "$acl_line" in
+                    "mask::"*) mask_perm="${acl_line#mask::}"; break ;;
+                esac
+            done <<EOF
+$acl_out
+EOF
+            case "$mask_perm" in
+                r--|rw-|r-x|rwx|-w-|-wx|--x|---) : ;;
+                *) die "pre-existing ACL mask on staging parent $d is malformed ('$mask_perm'); refusing to preserve; failing closed" ;;
+            esac
+            bad_acl=0
+            while IFS= read -r acl_line; do
+                case "$acl_line" in
+                    "g:$ABRELEASE_GROUP:"*|"group:$ABRELEASE_GROUP:"*)
+                        entry_perm="$(printf '%s' "$acl_line" | cut -d: -f3)"
+                        case "$entry_perm" in
+                            r--|rw-|r-x|rwx|-w-|-wx|--x|---)
+                                eff_perm="$(acl_perm_and "$entry_perm" "$mask_perm")"
+                                if [ "$entry_perm" = "--x" ] && [ "$eff_perm" = "--x" ]; then
+                                    : # effective traverse-only: acceptable
+                                else
+                                    bad_acl=1
+                                fi
+                                ;;
+                            *) bad_acl=1 ;;
+                        esac
+                        ;;
+                esac
+            done <<EOF
+$acl_out
+EOF
+            [ "$bad_acl" -eq 0 ] \
+                || die "pre-existing ACL entry for $ABRELEASE_GROUP on staging parent $d does not provide effective traverse-only access (mask=$mask_perm); refusing to preserve a broader or non-traversing grant; failing closed"
+            log "traverse ACL grant for $ABRELEASE_GROUP already present on $d with effective traverse-only permissions - PRESERVED (not attributed to acls-added)"
         else
             setfacl -m "g:$ABRELEASE_GROUP:--x" "$d" 2>/dev/null \
                 || die "cannot set traverse ACL g:$ABRELEASE_GROUP:--x on $d - the results writer identity could not read the request area; failing closed"
@@ -1604,8 +1760,13 @@ PYEOF
         while read -r d; do
             [ -n "$d" ] || continue
             if [ -d "$d" ]; then
-                setfacl -x "g:$ABRELEASE_GROUP:--x" "$d" >/dev/null 2>&1
-                rb_verify_acl_revoked "setfacl -x g:$ABRELEASE_GROUP:--x" "$d"
+                # STEP 69B.2.6 SECTION 2: Debian-compatible removal syntax.
+                # setfacl -x takes the ENTRY SPEC (g:name), never a third
+                # permissions field; the pre-69B.2.6 qualified form was rejected
+                # by Debian's setfacl. Removal matches all entries with the
+                # tag:qualifier; pre-existing ACL entries and masks are untouched.
+                setfacl -x "g:$ABRELEASE_GROUP" "$d" >/dev/null 2>&1
+                rb_verify_acl_revoked "setfacl -x g:$ABRELEASE_GROUP" "$d"
             else
                 log "ACL target absent (expected absence): $d"
             fi

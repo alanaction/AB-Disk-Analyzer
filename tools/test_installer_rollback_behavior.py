@@ -356,6 +356,24 @@ class Workspace:
         except subprocess.TimeoutExpired:
             return -9, "TIMEOUT after %ds" % timeout
 
+    def stub(self, cmd, *args):
+        """Invoke ONE stub dispatcher command directly in this workspace's
+        environment (STEP 69B.2.6: stub-fidelity scenarios probe the simulated
+        system commands themselves, not the installer)."""
+        try:
+            proc = subprocess.run(["py", "-3", str(STUBS_PY), cmd, *args],
+                                  env=self.env(), cwd=str(self.root),
+                                  capture_output=True, text=True,
+                                  errors="replace", timeout=60)
+            return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+        except subprocess.TimeoutExpired:
+            return -9, "TIMEOUT"
+
+    def identity_calllog(self):
+        """Ordered record of every DISPATCHED identity mutation (useradd,
+        groupadd, userdel, groupdel, gpasswd)."""
+        return read_lines(self.state / "identity-calllog")
+
     # -- inspection helpers
     def spath(self, name):
         return self.root / "var" / "lib" / "ab-disk-analyzer-installer" / name
@@ -445,9 +463,15 @@ def seed_preexisting(ws, scripts_files=None, unit_service_content=None,
         write_text(d / "passwd",
                    "%s:x:%s:%s:seeded writer:/nonexistent:/usr/sbin/nologin\n"
                    % (ABRESULTS_USER, ABRESULTS_UID, ABRESULTS_GID))
+        # Debian-consistent identity seeding: every passwd row's primary GID
+        # must have a matching groups row, exactly as real useradd/groupadd
+        # maintain. The abresults primary group (GID 1002) row is required for
+        # the installer's end-state identity verification to have a consistent
+        # pre-existing state to adopt.
         write_text(d / "groups",
-                   "%s:x:%s:%s\n" % (ABRELEASE_GROUP, ABRELEASE_GID,
-                                     ABRESULTS_USER))
+                   "%s:x:%s:%s\n%s:x:%s:\n"
+                   % (ABRELEASE_GROUP, ABRELEASE_GID, ABRESULTS_USER,
+                      ABRESULTS_USER, ABRESULTS_GID))
     if seed_preserve_only:
         kd = r / "opt" / "abservers" / "keys"
         kd.mkdir(parents=True, exist_ok=True)
@@ -488,8 +512,12 @@ def s1_clean_lifecycle(ws, rep):
     rep.add(sid, "accounts-created", S,
             ws.state_lines("accounts-created") == [ABRESULTS_USER, "abdeploy"],
             str(ws.state_lines("accounts-created")))
+    # STEP 69B.2.6 SECTION 1: a fresh install now also creates the abresults
+    # primary group (GID 1002) and the abdeploy primary group, in addition to
+    # abrelease-read. Creation order follows create_identities: abresults first.
     rep.add(sid, "groups-created", S,
-            ws.state_lines("groups-created") == [ABRELEASE_GROUP],
+            ws.state_lines("groups-created") ==
+            [ABRESULTS_USER, ABRELEASE_GROUP, "abdeploy"],
             str(ws.state_lines("groups-created")))
     mem = sorted(ws.state_lines("memberships-added"))
     rep.add(sid, "memberships-recorded", S,
@@ -595,8 +623,11 @@ def s2_install_over_preexisting(ws, rep):
     rep.add(sid, "adoption-accounts", S,
             ws.state_lines("accounts-created") == ["abdeploy"],
             str(ws.state_lines("accounts-created")))
+    # STEP 69B.2.6 SECTION 1: adoption of the pre-existing abresults account
+    # and abrelease-read group leaves them untouched, but the abdeploy account
+    # is still installer-created together with its NEW primary group abdeploy.
     rep.add(sid, "adoption-groups", S,
-            ws.state_lines("groups-created") == [],
+            ws.state_lines("groups-created") == ["abdeploy"],
             str(ws.state_lines("groups-created")))
     rep.add(sid, "adoption-memberships", S,
             ws.state_lines("memberships-added") == ["abdeploy:" + ABRELEASE_GROUP],
@@ -1470,6 +1501,217 @@ def s21_unrelated_staged_artifact(ws, rep):
             not ws.state_lines("rollback-failures"), "")
 
 
+def s22_stub_fidelity(ws, rep):
+    """STEP 69B.2.6 SECTION 3: the simulated system commands must behave like
+    Debian for the two corrected defects - useradd rejects a missing explicitly
+    requested primary group, and setfacl -x enforces the Debian-compatible
+    unqualified removal syntax. These checks probe the STUBS directly."""
+    sid = "S22"
+    # 1. useradd --gid naming a MISSING group (numeric or by name) is refused.
+    rc, out = ws.stub("useradd", "--uid", "1500", "--gid", "1999",
+                      "--no-create-home", "ghostuser")
+    rep.add(sid, "useradd-rejects-missing-primary-gid", S, rc != 0,
+            "rc=%d %s" % (rc, out.strip()[:120]))
+    rep.add(sid, "useradd-rejection-message", S,
+            "does not exist" in out, out.strip()[:160])
+    rep.add(sid, "useradd-rejection-created-nothing", S,
+            "ghostuser" not in ws.fake_passwd(), str(ws.fake_passwd()))
+    rc, out = ws.stub("useradd", "--uid", "1500", "--gid", "nosuchgroup",
+                      "--no-create-home", "ghostuser2")
+    rep.add(sid, "useradd-rejects-missing-primary-group-name", S, rc != 0,
+            "rc=%d %s" % (rc, out.strip()[:120]))
+    rep.add(sid, "name-rejection-created-nothing", S,
+            "ghostuser2" not in ws.fake_passwd(), str(ws.fake_passwd()))
+    # 2. Once the group EXISTS, useradd accepts it by GID and by name and the
+    #    stored primary GID is normalised to the resolved numeric value.
+    rc, out = ws.stub("groupadd", "--gid", "1999", "readers")
+    rep.add(sid, "groupadd-fixture", S, rc == 0, out.strip()[:120])
+    rc, out = ws.stub("useradd", "--uid", "1500", "--gid", "1999",
+                      "--no-create-home", "ghostuser")
+    rep.add(sid, "useradd-accepts-existing-primary-gid", S, rc == 0,
+            out.strip()[:120])
+    rep.add(sid, "stored-primary-gid-normalized", S,
+            ws.fake_passwd().get("ghostuser", {}).get("gid") == "1999",
+            str(ws.fake_passwd()))
+    rc, out = ws.stub("useradd", "--uid", "1501", "--gid", "readers",
+                      "--no-create-home", "seconduser")
+    rep.add(sid, "useradd-accepts-group-by-name", S, rc == 0,
+            out.strip()[:120])
+    rep.add(sid, "name-spec-normalized-to-gid", S,
+            ws.fake_passwd().get("seconduser", {}).get("gid") == "1999",
+            str(ws.fake_passwd()))
+    # 3. groupdel refuses while the group is an account's PRIMARY group, and
+    #    succeeds once every owning account is gone (rollback ordering).
+    rc, out = ws.stub("groupdel", "readers")
+    rep.add(sid, "groupdel-refuses-primary-in-use", S, rc != 0,
+            "rc=%d %s" % (rc, out.strip()[:120]))
+    rep.add(sid, "groupdel-refusal-message", S,
+            "cannot remove the primary group" in out, out.strip()[:160])
+    rc, _ = ws.stub("userdel", "ghostuser")
+    rep.add(sid, "userdel-fixture", S, rc == 0, "")
+    rc, _ = ws.stub("userdel", "seconduser")
+    rep.add(sid, "userdel-fixture-2", S, rc == 0, "")
+    rc, out = ws.stub("groupdel", "readers")
+    rep.add(sid, "groupdel-succeeds-after-userdel", S, rc == 0,
+            out.strip()[:120])
+    # 4. setfacl -x: the qualified three-field spec is REFUSED (not Debian-
+    #    compatible removal syntax); the unqualified tag:qualifier spec is
+    #    accepted and removes ALL entries of that entity; tag aliases
+    #    (g/group, u/user) are normalised; a mixed valid+invalid invocation
+    #    changes nothing (atomic validation).
+    p = (ws.root / "probe-target").as_posix()
+    _seed_acl_store(ws, p, ["user::rwx",
+                            "group:%s:--x" % ABRELEASE_GROUP,
+                            "mask::rwx", "other::---"])
+    rc, out = ws.stub("setfacl", "-x", "g:%s:--x" % ABRELEASE_GROUP, p)
+    rep.add(sid, "setfacl-rejects-qualified-removal", S, rc != 0,
+            "rc=%d %s" % (rc, out.strip()[:120]))
+    rep.add(sid, "setfacl-rejection-message", S,
+            "invalid ACL removal syntax" in out, out.strip()[:160])
+    rep.add(sid, "failed-removal-changed-nothing", S,
+            len(_read_acl_store(ws, p)) == 4, str(_read_acl_store(ws, p)))
+    rc, out = ws.stub("setfacl", "-x", "g:%s" % ABRELEASE_GROUP,
+                      "-x", "g:%s:--x" % ABRELEASE_GROUP, p)
+    rep.add(sid, "mixed-spec-atomic-refusal", S,
+            rc != 0 and len(_read_acl_store(ws, p)) == 4,
+            str(_read_acl_store(ws, p)))
+    rc, out = ws.stub("setfacl", "-x", "g:%s" % ABRELEASE_GROUP, p)
+    rep.add(sid, "setfacl-accepts-unqualified-removal", S, rc == 0,
+            out.strip()[:120])
+    left = _read_acl_store(ws, p)
+    rep.add(sid, "unqualified-removal-strips-entity", S,
+            not any(ABRELEASE_GROUP in l for l in left), str(left))
+    rep.add(sid, "preexisting-entries-and-mask-preserved", S,
+            "user::rwx" in left and "mask::rwx" in left
+            and "other::---" in left, str(left))
+
+
+def s23_conflicting_primary_gid(ws, rep):
+    """STEP 69B.2.6 SECTION 1: a group NAMED abresults pre-exists with a GID
+    other than the required 1002 -> apply FAILS CLOSED refusing to reinterpret
+    the existing group; no identities are created; rollback is clean."""
+    sid = "S23"
+    ws.build_stage()
+    (ws.state / "fakeid").mkdir(parents=True, exist_ok=True)
+    write_text(ws.state / "fakeid" / "groups",
+               "%s:x:1099:\n" % ABRESULTS_USER)
+    rc, out = ws.run("apply")
+    rep.add(sid, "apply-refuses-fail-closed", G, rc != 0, "rc=%d" % rc)
+    rep.add(sid, "refusal-message", G,
+            "refusing to reinterpret an existing group" in out, out[-400:])
+    rep.add(sid, "no-identities-created", S, not ws.fake_passwd(),
+            str(ws.fake_passwd()))
+    rc, out = ws.run("rollback")
+    rep.require(sid, "rollback-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc == 0:
+        rep.add(sid, "identity-db-untouched", S, not ws.fake_passwd(),
+                str(ws.fake_passwd()))
+
+
+def s24_incorrect_existing_primary_group(ws, rep):
+    """STEP 69B.2.6 SECTION 1: the abresults ACCOUNT pre-exists but its
+    primary GID is wrong (1003, not 1002) -> preflight FAILS CLOSED before
+    any mutation; nothing is created. Rollback ALSO fails closed (it runs
+    preflight first) - on an inconsistent identity state there is no valid
+    installation to restore, and refusing is the only safe outcome."""
+    sid = "S24"
+    ws.build_stage()
+    (ws.state / "fakeid").mkdir(parents=True, exist_ok=True)
+    write_text(ws.state / "fakeid" / "passwd",
+               "%s:x:%s:1003:seeded writer:/nonexistent:"
+               "/usr/sbin/nologin\n" % (ABRESULTS_USER, ABRESULTS_UID))
+    rc, out = ws.run("apply")
+    rep.add(sid, "apply-refuses-fail-closed", G, rc != 0, "rc=%d" % rc)
+    rep.add(sid, "refusal-message", G,
+            "refusing to reinterpret an existing identity" in out, out[-400:])
+    rep.add(sid, "existing-identity-untouched", S,
+            ws.fake_passwd().get(ABRESULTS_USER, {}).get("gid") == "1003",
+            str(ws.fake_passwd()))
+    rc, out = ws.run("rollback")
+    rep.require(sid, "rollback-fails-closed", G, rc != 0, "rc=%d" % rc)
+    rep.require(sid, "rollback-refusal-message", G,
+                "refusing to reinterpret an existing identity" in out,
+                out[-400:])
+    rep.add(sid, "identity-db-still-untouched", S,
+            ws.fake_passwd().get(ABRESULTS_USER, {}).get("gid") == "1003",
+            str(ws.fake_passwd()))
+
+
+def s25_primary_group_rollback_ordering(ws, rep):
+    """STEP 69B.2.6 SECTION 1/3: on a fresh install the rollback identity
+    call log must PROVE the Debian-required ordering - every installer-created
+    account is removed (userdel) before its installer-created primary group is
+    removed (groupdel), and each primary group is created (groupadd) before
+    the account that consumes it. End state: identity DBs empty."""
+    sid = "S25"
+    ws.build_stage()
+    rc, out = ws.run("apply")
+    rep.require(sid, "apply-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    rc, out = ws.run("rollback")
+    rep.require(sid, "rollback-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-2000:])
+        return
+    log = ws.identity_calllog()
+
+    def first_idx(prefix):
+        for i, line in enumerate(log):
+            if line.startswith(prefix):
+                return i
+        return -1
+
+    for acct in (ABRESULTS_USER, "abdeploy"):
+        iu, ig = first_idx("userdel " + acct), first_idx("groupdel " + acct)
+        rep.add(sid, "userdel-before-groupdel[%s]" % acct, S,
+                iu >= 0 and ig >= 0 and iu < ig, "log=%s" % log)
+    ig = first_idx("groupadd --gid 1002 " + ABRESULTS_USER)
+    iu = first_idx("useradd --uid 1002")
+    rep.add(sid, "primary-group-created-before-account", S,
+            ig >= 0 and iu >= 0 and ig < iu, "log=%s" % log)
+    rep.add(sid, "identity-dbs-empty-after-rollback", S,
+            not ws.fake_passwd() and not ws.fake_groups(),
+            "%s %s" % (ws.fake_passwd(), ws.fake_groups()))
+
+
+def _seed_bad_traverse_acl(ws, rep, sid, entry_perm):
+    """Shared S26/S27 setup: pre-existing staging parents carry a named-group
+    ACL entry for abrelease-read whose EFFECTIVE permissions (entry AND mask)
+    are wrong - apply must FAIL CLOSED, never silently accept it."""
+    ws.build_stage()
+    chroot = (ws.root / "srv/sftp/abdeploy").as_posix()
+    os.makedirs(chroot, exist_ok=True)
+    _seed_stat_override(ws, chroot, "0", "0", "755", "root", "root")
+    for p in (chroot + "/staging", chroot + "/staging/disk-analyzer"):
+        os.makedirs(p, exist_ok=True)
+        _seed_stat_override(ws, p, "1000", "1000", "750",
+                            "abdeploy", "abdeploy")
+        _seed_acl_store(ws, p, ["user::rwx",
+                                "group:%s:%s" % (ABRELEASE_GROUP, entry_perm)])
+    rc, out = ws.run("apply")
+    rep.add(sid, "apply-refuses-fail-closed", G, rc != 0, "rc=%d" % rc)
+    rep.add(sid, "refusal-message", G,
+            "does not provide effective traverse-only access" in out,
+            out[-400:])
+    rc, out = ws.run("rollback")
+    rep.require(sid, "rollback-rc0", G, rc == 0, "rc=%d" % rc)
+
+
+def s26_acl_without_effective_traversal(ws, rep):
+    """STEP 69B.2.6 SECTION 2: a pre-existing named-group ACL entry with NO
+    effective traversal (--- under the mask) is refused fail-closed."""
+    _seed_bad_traverse_acl(ws, rep, "S26", "---")
+
+
+def s27_acl_granting_excessive_access(ws, rep):
+    """STEP 69B.2.6 SECTION 2: a pre-existing named-group ACL entry granting
+    BROADER than traverse-only (rwx) is refused fail-closed - the installer
+    never silently accepts a broader grant."""
+    _seed_bad_traverse_acl(ws, rep, "S27", "rwx")
+
+
 SCENARIOS = [
     ("S1", "clean install -> rollback -> repeated rollback -> cleanup", s1_clean_lifecycle),
     ("S2", "install over pre-existing files/identities/units", s2_install_over_preexisting),
@@ -1492,6 +1734,12 @@ SCENARIOS = [
     ("S19", "phase-4 directory removal failure -> durable evidence, cleanup refusal, human resolution", s19_directory_removal_failure),
     ("S20", "two full apply/rollback cycles on one workspace", s20_two_full_cycles),
     ("S21", "unrelated user-staged artefact survives rollback byte-identical", s21_unrelated_staged_artifact),
+    ("S22", "stub fidelity: useradd --gid must pre-exist; setfacl -x Debian syntax; groupdel primary-in-use", s22_stub_fidelity),
+    ("S23", "conflicting primary GID (group named abresults, wrong GID) -> fail closed", s23_conflicting_primary_gid),
+    ("S24", "incorrect existing primary group -> preflight fail closed", s24_incorrect_existing_primary_group),
+    ("S25", "primary-group rollback ordering proven by the identity call log", s25_primary_group_rollback_ordering),
+    ("S26", "pre-existing ACL entry without effective traversal -> fail closed", s26_acl_without_effective_traversal),
+    ("S27", "pre-existing ACL entry granting excessive access -> fail closed", s27_acl_granting_excessive_access),
 ]
 
 OUTSTANDING = [

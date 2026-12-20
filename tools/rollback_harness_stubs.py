@@ -50,6 +50,19 @@ import shutil
 import subprocess
 import sys
 
+# Windows fidelity: every stub must emit LF-only newlines on stdout/stderr,
+# exactly like the real POSIX commands they substitute. Python's text-mode
+# stdout on Windows translates "\n" -> "\r\n" when piped, and Git Bash
+# command substitution only strips TRAILING newlines from $(...) output -
+# internal CRs would then contaminate every captured value the installer
+# parses (e.g. getfacl mask fields), making correct fail-closed shape
+# checks fire on a simulation artifact. Guarded for exotic stream objects.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(newline="\n")
+    except (AttributeError, ValueError):
+        pass
+
 
 # ---------------------------------------------------------------- utilities
 def state_dir():
@@ -339,7 +352,20 @@ def cmd_useradd(args):
         while candidate in used:
             candidate += 1
         uid = str(candidate)
-    if gid is None:
+    if gid is not None:
+        # Debian shadow useradd fidelity (STEP 69B.2.6): an EXPLICITLY
+        # requested primary group must already exist; useradd never creates it
+        # implicitly. A missing --gid target is a hard error, never silently
+        # accepted. Numeric specs resolve by GID; name specs by group name.
+        if gid.isdigit():
+            grp = find_group_by_gid(gid)
+        else:
+            grp = find_group_by_name(gid)
+        if grp is None:
+            sys.stderr.write("stub[useradd]: group '%s' does not exist\n" % gid)
+            return 1
+        gid = str(grp["gid"])  # normalise to the resolved numeric GID
+    else:
         gid = uid
     rows.append({"name": name, "uid": str(uid), "gid": str(gid),
                  "comment": comment, "home": "/nonexistent", "shell": shell})
@@ -400,6 +426,18 @@ def cmd_groupdel(args):
     if name is None or not any(r["name"] == name for r in rows):
         sys.stderr.write("stub[groupdel]: no such group: %s\n" % name)
         return 1
+    # Debian groupdel fidelity (STEP 69B.2.6): refuses to remove a primary
+    # group still in use by an account ("cannot remove the primary group of
+    # user ..."). This makes rollback ordering observable and fail-closed:
+    # installer-created accounts MUST be removed before their installer-
+    # created primary groups.
+    target = find_group_by_name(name)
+    for r in load_passwd():
+        if r["gid"] == target["gid"]:
+            sys.stderr.write(
+                "stub[groupdel]: cannot remove the primary group of user "
+                "'%s'\n" % r["name"])
+            return 1
     save_groups([r for r in rows if r["name"] != name])
     return 0
 
@@ -620,6 +658,21 @@ def cmd_stat(args):
     return rc
 
 
+def _acl_entry_key(line):
+    """(tag, qualifier) key for a stored ACL line with the g/group and u/user
+    tag aliases normalised, so removal specs match regardless of spelling.
+    Returns None for lines that are not at least tag:qualifier."""
+    parts = line.split(":")
+    if len(parts) < 2 or not parts[0]:
+        return None
+    tag = parts[0].strip().lower()
+    if tag in ("g", "group"):
+        tag = "group"
+    elif tag in ("u", "user"):
+        tag = "user"
+    return (tag, parts[1].strip())
+
+
 def cmd_setfacl(args):
     entries = []
     clear = False
@@ -647,6 +700,23 @@ def cmd_setfacl(args):
         else:
             paths.append(a)
         i += 1
+    # STEP 69B.2.6 fidelity: the Debian-compatible removal syntax is the
+    # UNQUALIFIED tag:qualifier form (setfacl -x "g:group"); a permissioned
+    # three-field spec is not what the bootstrap may rely on. Validate every
+    # removal spec BEFORE mutating any store (atomic: a bad spec changes
+    # nothing). Removal then deletes ALL stored entries whose normalised
+    # (tag, qualifier) key matches, exactly like the real tool removing the
+    # entity's entries; tag aliases g/group and u/user are normalised so both
+    # spellings of an existing entry are removed by the unqualified spec.
+    remove_keys = []
+    for e in remove:
+        parts = e.split(":")
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            sys.stderr.write(
+                "stub[setfacl]: invalid ACL removal syntax: '%s' (expected the "
+                "unqualified tag:qualifier form, e.g. 'g:group')\n" % e)
+            return 1
+        remove_keys.append(_acl_entry_key(e))
     # A `-d -m entry` pair: mark the entry default when -d preceded -m.
     if is_default:
         entries = [(e, True) for e, _ in entries]
@@ -658,8 +728,8 @@ def cmd_setfacl(args):
         for e, _default in entries:
             if e not in lines:
                 lines.append(e)
-        for e in remove:
-            lines = [l for l in lines if l != e]
+        if remove_keys:
+            lines = [l for l in lines if _acl_entry_key(l) not in remove_keys]
         _write_lines(store, lines)
     return 0
 
@@ -715,12 +785,32 @@ COMMANDS = {
 }
 
 
+IDENTITY_LOG_COMMANDS = ("useradd", "groupadd", "userdel", "groupdel",
+                         "gpasswd")
+
+
+def _log_identity_call(name, args):
+    """Append every DISPATCHED identity mutation to HB_STATE/identity-calllog,
+    one command line per entry. Only commands that pass failure injection are
+    logged, so the log is a faithful record of what the simulated system
+    actually accepted - the ordering evidence for rollback correctness."""
+    p = os.path.join(state_dir(), "identity-calllog")
+    try:
+        os.makedirs(state_dir(), exist_ok=True)
+        with open(p, "a", encoding="utf-8", newline="\n") as f:
+            f.write(" ".join([name] + list(args)) + "\n")
+    except KeyError:
+        pass  # no HB_STATE in this context: logging is best-effort
+
+
 def main(argv):
     if len(argv) < 2 or argv[1] not in COMMANDS:
         sys.stderr.write("stub dispatcher: unknown command\n")
         return 2
     name = argv[1]
     check_failure_rule(name)
+    if name in IDENTITY_LOG_COMMANDS:
+        _log_identity_call(name, argv[2:])
     return COMMANDS[name](argv[2:])
 
 
