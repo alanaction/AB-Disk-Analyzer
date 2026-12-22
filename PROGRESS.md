@@ -1125,6 +1125,77 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
   manual single-file build crashes at startup)
 
 ## Next action
+**Native diagnostic findings, legacy manifest compatibility and apply validation — STEP
+69B.2.9.1 (2026-12-22) is COMPLETE (repository corrections, local testing and documentation
+only):** the owner executed the first native READ-ONLY diagnostic against the isolated test host
+ABServers-Release-Test (10.0.0.149, Debian 13, Python 3.13.5) and reported the findings that
+drove this step: installer state directory /var/lib/ab-disk-analyzer-installer is root:root
+0755; an existing manifest.json originates from the ORIGINAL interrupted installer commit
+e06541f; recovery evidence 0; rollback-failure entries 0; residual staging directories 1 found /
+0 attributable; the preserved legacy staging directory /var/tmp/ab-di-stage-20261220114028;
+identities abresults/abdeploy/group abrelease-read all absent; STATUS-AXIS-A: CLEAN;
+STATUS-AXIS-B: UNKNOWN with "manifest validation: structure INVALID: installationComplete
+missing or not a boolean"; bootstrap exit 1. Three root causes CONFIRMED against the actual code
+and git history: (1) the pre-69B.2.9.1 structural validator REQUIRED installationComplete, so
+the genuine e06541f 18-key legacy manifest was rejected as invalid (axis-B UNKNOWN) — the legacy
+schema was verified directly from git history (e06541f write_manifest: exactly 18 keys — 5 scalar
+strings installer/host/updatedUtc/baselineBackup/lastBackup + 13 attribution arrays, no
+installationComplete, no schemaVersion; json.dump indent=2 sort_keys=True). (2) e06541f created
+the state directory with mkdir -p and NO chmod 0700, explaining the observed root:root 0755.
+(3) classify_installation categorized ANY existing manifest as REINSTALL without structural
+validation — an independent-review finding, now fixed. Corrections: (a) ONE shared validator
+(manifest_validation_line in the embedded bootstrap) now serves BOTH -Mode status and apply: it
+verifies regular-file/non-symlink, JSON parse, exact key set (legacy 18-key e06541f shape OR
+current 18+installationComplete+schemaVersion shape), string types, updatedUtc format, all 13
+attribution arrays as string lists, schemaVersion discipline (int 2 only; presence requires
+boolean installationComplete) and host identity; it prints the machine line
+schema= host= complete= arrays_empty= arrays_filled= marker= problems= and exits 0 only when the
+schema is valid AND the host matches; malformed/foreign/ambiguous manifests are always refused —
+a missing field never establishes legitimacy by assumption. (b) do_apply now runs
+classify_installation FIRST — before residual reconciliation, manifest preservation or any
+permission change (apart from the necessary concurrency lock) — so UNKNOWN/malformed/host-
+mismatch/unresolved recovery evidence blocks apply with ZERO mutation (residual survival through
+refusal proves the ordering in S37); positively-verified empty-attribution legacy enters
+controlled recovery (LEGACY-RECOVERY); legacy partial attribution is preserved, never discarded;
+rollback capability is unchanged. (c) write_manifest now emits "schemaVersion": 2 for all future
+installations (explicit schema version for forward compatibility). (d)
+preserve_existing_manifest is create-once: manifest-preapply.json 0600 FROM CREATION (umask-077
+subshell + chmod enforcement + cmp -s byte-identity verification); an existing archive is
+PRESERVED UNTOUCHED across repeated recovery attempts — the only preserved original manifest is
+never overwritten. (e) do_status reports the observed state accurately: legacy 18-key manifest
+with all 13 attribution arrays empty and no marker → STATUS-AXIS-B: INTERRUPTED-BEFORE-
+ATTRIBUTION (recognition explicitly reported); the 0755 state-directory shape is REPORTED as a
+WARNING and never changed by a read-only diagnostic; a current-format manifest reaches
+INSTALLED-VERIFIED only when complete=yes AND marker=yes. (f) the marker-less legacy residual
+staging directory /var/tmp/ab-di-stage-20261220114028 stays PRESERVED (attribution never
+weakened); its presence no longer blocks validated recovery; post-recovery handling documented in
+server/linux/INSTALLATION-PLAN.md §17 (removal is a human-operator-only action after independent
+confirmation). Harness fidelity is now bound to the real historical generator: the static check
+"legacy-fixture-fidelity-to-e06541f" extracts the actual e06541f key set via git show (GENUINE;
+fails closed to SIMULATED if git is unavailable). New scenarios S36 (legacy status semantics:
+recognition, INTERRUPTED-BEFORE-ATTRIBUTION, partial attribution, foreign host / malformed array /
+contradictory marker / unknown schemaVersion all UNKNOWN, 0755 shape reported-only, byte-identical
+manifest after status, no state files created), S37 (shared validation gate: malformed/foreign-
+host/unknown-schemaVersion refusals with residual survival proving validation precedes
+reconciliation; positive legacy recovery rc=0 with LEGACY-RECOVERY classification, residual
+reconciled, preapply archive byte-identical, final manifest current schema; create-once archive
+across repeated recovery; partial attribution preserved; status consistency), S38 (marker-less
+legacy residual preserved through status AND apply, contents byte-identical, repeated apply green).
+Results: FULL harness 434/434 checks (375 GENUINE + 59 SIMULATED) EXIT=0, up from 386/386 at
+69B.2.8; build 0 warnings/0 errors; app suite 61 pass/1 fail (T08 environmental — elevated
+session; test NOT weakened); release-automation self-test 184/184 PASS; installer plan mode
+EXIT=0 with production-IP refusal EXIT=1 (fail-closed); POSIX permission battery and watcher
+functional suite NOT RUN on Windows by design (exit 2 — owner-run Linux-only). NO connection of
+any kind was made; ABServers-Release-Test is completely unchanged; the interrupted container is
+left for the owner's next read-only diagnostic; integration gate stays DISABLED; version stays
+1.2.1; nothing prepared/signed/staged/published/tagged; Step 69B.3 NOT started. Expected next
+read-only diagnostic on the actual container: STATUS-AXIS-A: CLEAN; STATUS-AXIS-B:
+INTERRUPTED-BEFORE-ATTRIBUTION; exit 1 (axis B is not INSTALLED-VERIFIED — correct: the
+installation is not complete); plus the report-only 0755 state-directory WARNING and the preserved
+legacy residual. Next human action when ready: owner review of this step, then the owner may re-
+run `powershell -NoProfile -ExecutionPolicy Bypass -File tools\Install-IsolatedTestHost.ps1 -Mode
+status`. STOP after Step 69B.2.9.1 and await owner review; do not start Step 69B.3 (it is NOT
+started here).
 **Active staging protection and recovery diagnostic correctness — STEP 69B.2.8 (2026-12-20) is
 COMPLETE (repository corrections, local testing and documentation only):** an independent review
 of 69B.2.7 found five defects, ALL five independently CONFIRMED against the actual code at

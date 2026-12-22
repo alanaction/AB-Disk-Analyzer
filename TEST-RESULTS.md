@@ -1,5 +1,69 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
+## STEP 69B.2.9.1 complete — Native diagnostic findings, legacy manifest compatibility and apply validation — 2026-12-22 (CURRENT)
+
+Application version remains 1.2.1 (no increment); development branch only. NO application
+functionality change (application source untouched); NO production connection; NO SSH/SCP/SFTP
+execution of any kind; the interrupted ABServers-Release-Test container is left COMPLETELY
+UNCHANGED (its manifest, permissions and legacy staging directory are untouched — the owner's
+native read-only diagnostic was the ONLY remote contact and it was owner-executed); NO
+installation or service activation; NO production signing material; NO candidate generation; NO
+releases or tags; NO main-branch change; NO website change; the integration gate stays DISABLED;
+Step 69B.3 NOT started. All behavioral testing was confined to disposable temporary directories
+on Windows; MSYS2/Windows behaviour is NOT treated as authoritative evidence of native Debian
+behaviour.
+
+Owner-reported native diagnostic findings that drove this step (read-only, owner-executed against
+ABServers-Release-Test 10.0.0.149, Debian 13, Python 3.13.5): state directory root:root 0755;
+existing manifest.json from the ORIGINAL interrupted installer commit e06541f; recovery evidence
+0; rollback-failure entries 0; residual staging 1 found / 0 attributable; preserved legacy staging
+directory /var/tmp/ab-di-stage-20261220114028; identities abresults/abdeploy/abrelease-read all
+absent; STATUS-AXIS-A: CLEAN; STATUS-AXIS-B: UNKNOWN ("manifest validation: structure INVALID:
+installationComplete missing or not a boolean"); bootstrap exit 1. Root causes confirmed against
+the actual code and git history: the pre-fix structural validator required installationComplete
+(the genuine e06541f 18-key legacy manifest was therefore rejected); e06541f created the state
+directory without chmod 0700; classify_installation accepted any existing manifest as REINSTALL
+without structural validation.
+
+Recorded results (all runs on the development workstation, 2026-12-22):
+- Behavioral rollback harness tools/test_installer_rollback_behavior.py — scenarios S1–S38 (new
+  this step: S36 legacy 18-key e06541f manifest status semantics — recognition reported,
+  INTERRUPTED-BEFORE-ATTRIBUTION verdict, partial attribution PARTIALLY-INSTALLED, foreign host /
+  malformed array / contradictory marker / unknown schemaVersion all UNKNOWN, 0755 state-directory
+  shape WARNING reported-only, manifest byte-identical after status, no state files created; S37
+  shared validation gate — apply REFUSES malformed / foreign-host / unknown-schemaVersion manifests
+  BEFORE any mutation with residual staging survival proving validation precedes reconciliation,
+  positive legacy empty-attribution recovery rc=0 with LEGACY-RECOVERY classification, residual
+  reconciled, manifest-preapply.json byte-identical and create-once across repeated recovery,
+  final manifest current schema with schemaVersion 2, partial attribution preserved, status
+  consistency; S38 marker-less legacy residual staging directory preserved through status AND
+  apply, contents byte-identical, attribution never weakened, validated recovery succeeds around
+  it, repeated apply green) plus the new static check "legacy-fixture-fidelity-to-e06541f" —
+  extracts the actual historical key set from commit e06541f via git and proves the harness legacy
+  fixture matches it exactly (GENUINE; fails closed to SIMULATED if git is unavailable). TOTAL
+  434/434 checks passed — GENUINE 375/375, SIMULATED 59/59; EXIT=0 (up from 386/386 at 69B.2.8).
+  ALL existing assertions retained; none weakened. tools/_69b291_behavior_full.out.
+- Installer offline plan mode tools/Install-IsolatedTestHost.ps1 -Mode plan — EXIT=0, no network
+  connection opened (tools/_69b291_installer_plan.out); production-IP refusal -Mode plan
+  -TargetIp 10.0.0.148 — EXIT=1 fail-closed (tools/_69b291_prodrefuse.out).
+- Release-automation self-test tools/Test-ReleaseAutomation.ps1 — 184/184 PASS, EXIT=0
+  (tools/_69b291_release_auto.out; baseline unchanged).
+- App suite `dotnet run --project tests/ABDiskAnalyzer.Tests -c Release` — 61 passed / 1 failed /
+  0 skipped (T08 environmental: elevated session cannot produce access-denied; test NOT weakened;
+  unchanged known condition) (tools/_69b291_app_tests.out).
+- `dotnet build ABDiskAnalyzer.slnx -c Release` — 0 warnings, 0 errors (tools/_69b291_build.out).
+- Python syntax validation py_compile — OK for the harness; PowerShell tokenizer parse of the
+  installer — OK (2132 tokens).
+- NOT RUN on Windows by design (exit 2): POSIX permission battery and watcher functional suite —
+  owner-run Linux-only on the isolated test host. Skipped/failed counts are reported separately:
+  1 known environmental app failure (T08), 0 harness failures, 0 release-automation failures.
+
+Expected diagnostic output for the actual container after this correction (owner-executed, next
+read-only action): STATUS-AXIS-A: CLEAN; STATUS-AXIS-B: INTERRUPTED-BEFORE-ATTRIBUTION; exit 1
+(nonzero remains appropriate — the installation is NOT complete); the 0755 state-directory shape
+WARNING (reported only, never changed by a read-only diagnostic); the legacy residual staging
+directory /var/tmp/ab-di-stage-20261220114028 preserved with an explicit report.
+
 ## STEP 69B.2.8 complete — Active staging protection and recovery diagnostic correctness — 2026-12-20 (CURRENT)
 
 Application version remains 1.2.1 (no increment); development branch only. NO application

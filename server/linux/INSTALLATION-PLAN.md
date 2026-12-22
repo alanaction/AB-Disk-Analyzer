@@ -749,6 +749,46 @@ assessment, and this section authorizes none.
 
 ---
 
+## 17. Legacy residual staging directory and post-recovery handling
+## (STEP 69B.2.9.1 — documented 2026-12-20 from the owner's first native
+## read-only diagnostic; no remote change is made by this section)
+
+**Observed fact (owner-executed native read-only diagnostic, 2026-12-20).**
+The interrupted installation on ABServers-Release-Test left exactly one residual
+staging directory: `/var/tmp/ab-di-stage-20261220114028`. It was created by the
+ORIGINAL interrupted installer commit **e06541f**, which predates the identity
+marker (`.ab-stage-marker`) introduced in later corrections. The directory
+therefore carries NO attribution marker by construction — this is expected, not
+evidence of tampering.
+
+**Handling policy (unchanged, never weakened).**
+1. Attribution requires ALL of: name pattern `ab-di-stage-<digits>`, real
+   directory, numeric uid 0, and the exact bootstrap.sh/modules/tests/systemd
+   shape PLUS the identity marker where the generating installer version would
+   have written one. The attribution requirements are NEVER relaxed to make this
+   directory automatically eligible for removal.
+2. Because it predates the marker, the marker-less directory is UNATTRIBUTABLE
+   under the current rules and is therefore PRESERVED with a WARNING by
+   reconcile_residual_staging during apply, rollback and cleanup. It survives
+   every recovery attempt byte-identical (proven by harness scenarios S38).
+3. Its presence does NOT block recovery: apply refuses only on an
+   UNKNOWN/malformed manifest, an unexpected host identity, or unresolved
+   recovery evidence — not on the existence of a preserved unattributable
+   residual. A positively-verified legacy empty-attribution manifest is the
+   authorized entry into controlled recovery even while the residual remains.
+
+**Post-recovery handling (owner-executed, future).** After a successfully
+completed recovery (status axes verified, functional tests green), the directory
+may be removed ONLY by a human operator who has independently confirmed it is
+stale content from the interrupted e06541f attempt (e.g. via the container
+console: contents listing, creation time, absence of any running installer).
+The installer itself never removes it automatically, and no step of this task
+removed it. If the directory is instead deliberately retained as evidence, that
+is equally acceptable — preservation is the safe default and removal is the
+human decision.
+
+---
+
 *This file is planning material checked into the repository for review. It does
 not execute anything, does not connect to the production server, and does not
 modify production services.*
