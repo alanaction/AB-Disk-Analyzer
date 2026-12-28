@@ -1,6 +1,39 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**v1.2.2 Full Updater Verification + unsigned release candidate — STEP 71.1 (2026-12-28,
+development branch; COMPLETE through unsigned candidate preparation — STOPPED as instructed:
+no signing, no staging/upload, no publication, no website change, no tag/GitHub release,
+server-integration gate remains DISABLED, no production keys touched).** End-to-end updater
+verification PASSED twice consecutively (tools/Test-EndToEndUpdate.ps1; evidence
+tools/_711_e2e_update_ui.out and tools/_711_e2e_update_ui_confirm.out — 47 PASS / 0 FAIL per
+run, final line "E2E RESULT: all checks passed."): headless channel scenarios A–D, real-WPF
+install scenarios F (all 16 contract steps now have discrete checks, including the new Step 10
+installation-helper check proved via the helper-only "Helper:" lines in the update log — the
+.helper-verified marker cannot be used because the updater deletes it after the handshake), and
+skip/remind-later suppression scenarios G/H (G2 observe-only suppression passed in both runs;
+an earlier single observation of G2 empty-capture never recurred, root cause not statically
+identified — permanent diagnostics embedded in the failure branches should it recur). Command
+behavior verified in-process by T64–T70 (suite 75/75) and through the real WPF command path by
+scenarios G/H; "View release notes" is NOT RUN (it launches the default browser against the
+production website — exact human-executable procedure recorded in TEST-RESULTS.md); CanSkip /
+CanRemindLater confirmed dead code (never assigned, no XAML binding) and left unchanged per
+instruction. CHANGELOG.md finalized: the documented Update-Changelog.ps1 -Release splice defect
+reproduced exactly (empty version section, bullets stranded in the fresh pending block) and
+repaired by direct section editing to `## 1.2.2 — released 2026-12-28` (1.2.1 precedent; fix
+of the tool itself remains a DEFERRED finding). Prepare-Release 1.2.2: first attempt failed
+exit 4 (Compress-Archive file-lock race immediately after the smoke test — transient; tool
+cleaned all temp artifacts, no candidate created); retry passed every gate (branch/remote,
+version consistency 1.2.2 across csproj/app.manifest/pending-release.json, cryptographically
+authenticated production baseline 1.2.1, changelog 3 entries, full test suite 75/0/0, win-x64
+profile publish 66,146,789 bytes, FileVersion 1.2.2.0, PE x64, embedded production trust key,
+smoke test, ZIP byte-identity, checksums) → **unsigned candidate READY at
+E:\ABServers\Deployment\DiskAnalyzer\1.2.2\ (7 files)**; EXE SHA-256
+D1527536EA7F33A9C0F159ACFBA361D9C571903ABDDE4C15D822557AB9C5664D, ZIP SHA-256
+67D7812C151091670323114EEF03FC02090AA554A2C5E2E262847FAFA707302D — independently
+recomputed and matching the .sha256 files, latest.json and RELEASE-SUMMARY.json. Next actions
+require separate explicit human authorization: Sign-PreparedRelease.ps1 (HUMAN OPERATOR ONLY),
+Stage-Release.ps1, independent server-validation confirmation, rehearsal, publication.
 **v1.2.2 Critical Updater UI Hotfix — STEP 71 (2026-12-28, development branch; STOPPED before
 release-candidate preparation).** Real-world v1.2.0→v1.2.1 update testing exposed
 `System.InvalidOperationException: A TwoWay or OneWayToSource binding cannot work on the read-only

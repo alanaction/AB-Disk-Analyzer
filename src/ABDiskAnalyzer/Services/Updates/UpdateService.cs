@@ -157,11 +157,13 @@ public sealed class UpdateService
             throw new InvalidOperationException($"Refusing to fetch untrusted URL: {url}");
 
         // An injected handler (tests) is owned by the caller and must not be disposed here;
-        // a handler created for real network use is disposed with the request.
-        using var ownedHandler = _handler is null
+        // a handler created for real network use is disposed with the request. The static
+        // UpdateHttpTransport.Override is the test-only E2E seam (null in production).
+        var effectiveHandler = _handler ?? UpdateHttpTransport.Override;
+        using var ownedHandler = effectiveHandler is null
             ? new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseDefaultCredentials = false }
             : null;
-        using var http = new HttpClient(_handler ?? ownedHandler!);
+        using var http = new HttpClient(effectiveHandler ?? ownedHandler!);
         http.Timeout = _config.MetadataTimeout;
         http.DefaultRequestHeaders.UserAgent.ParseAdd("AB-Disk-Ana updater");
 

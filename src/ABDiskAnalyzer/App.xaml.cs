@@ -4,6 +4,7 @@ using ABDiskAnalyzer.Infrastructure;
 using ABDiskAnalyzer.Services.Settings;
 using ABDiskAnalyzer.Services.Updates;
 using ABDiskAnalyzer.ViewModels;
+using ABDiskAnalyzer.Views;
 
 namespace ABDiskAnalyzer;
 
@@ -58,6 +59,32 @@ public partial class App : Application
             return;
         }
 
+        // ----- E2E update UI driver (disposable TEST-key builds only) -----
+        // Drives the REAL WPF update notification window end-to-end against a
+        // local feed (STEP 71.1). Exactly the same gate as the headless channel
+        // above: production builds embed the production trust key, so the gate
+        // is closed and the unknown argument falls through to CLI handling —
+        // which refuses it with exit code 1. The transport override is installed
+        // synchronously here (before any window is shown and before the
+        // dispatcher pumps the post-render auto-check) so no update request can
+        // escape to the real network from a test build in this mode.
+        bool e2eUiMode = false;
+        if (UpdateE2EChannel.IsUiRequested(e.Args))
+        {
+            var verification = new UpdateVerificationService();
+            if (!UpdateE2EChannel.IsEnabled(verification))
+            {
+                Console.Error.WriteLine("AB Disk Analyzer: update E2E UI mode is disabled in this build (no disposable test trust key embedded).");
+                Environment.Exit(1);
+                return;
+            }
+            // Load the portable settings explicitly (the UI flow persists update
+            // state through the settings facade; an unloaded service would
+            // clobber the seeded settings file with defaults).
+            AppServices.Settings.Load();
+            e2eUiMode = true;
+        }
+
         // Centralised exception handling: never crash silently on a background thread.
         DispatcherUnhandledException += (_, args) =>
         {
@@ -107,8 +134,12 @@ public partial class App : Application
             AppServices.PendingStartupNotice = rollback.Message;
 
         // CLI / headless mode: --scan, --export, --snapshot, --help.
-        // No update checks ever run in CLI/headless mode (spec §4).
-        if (Cli.CliRunner.TryRunHeadless(e.Args))
+        // No update checks ever run in CLI/headless mode (spec §4). The E2E UI
+        // driver mode must NOT fall through here: the CLI runner treats any
+        // "--" argument as a CLI invocation and refuses the unknown E2E argument
+        // with exit code 1, which would shut the application down before the
+        // driver ever starts.
+        if (!e2eUiMode && Cli.CliRunner.TryRunHeadless(e.Args))
         {
             Shutdown();
             return;
@@ -119,6 +150,10 @@ public partial class App : Application
         var window = new MainWindow { DataContext = _mainViewModel };
         MainWindow = window;
         window.Show();
+
+        // ----- E2E UI driver (test builds only; see the gate above) -----
+        if (e2eUiMode)
+            UpdateE2EUiDriver.Start(e.Args);
 
         // ----- Post-render update tasks (spec §4/§12) -----
         // Runs after the main window has rendered; never blocks startup.

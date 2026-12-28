@@ -23,6 +23,7 @@ Tests.RunTreemap();
 Tests.RunUpdates();
 Tests.RunHierarchy();
 Tests.RunVersionBanner();
+Tests.RunUpdateCommands(); // shares the WPF runtime with RunUpdateUi, which shuts it down last
 Tests.RunUpdateUi();
 
 TestData.Wipe(); // final cleanup; individual tests recreate what they need

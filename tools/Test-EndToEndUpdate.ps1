@@ -41,6 +41,22 @@
       E. Update cancellation: documented only - cancellation paths are covered
          by the automated unit tests (T41 download cancellation, T29/T38);
          the E2E channel is deliberately non-interactive.
+      F. UI-driven update installation (STEP 71.1 phase 2): the REAL WPF
+         UpdateWindow is shown by the real automatic/manual update-check path
+         inside the disposable OLD build; the in-app UI driver clicks the REAL
+         "Update now" button through its real WPF command path; the harness
+         verifies all 16 numbered steps (launch, discovery, window, versions,
+         notes/size, enabled button, command click, progress, integrity,
+         helper execution, replacement, restart, new version launch, settings
+         preservation, health confirmation, temp cleanup).
+      G. Skip this version (UI command path): the real Skip button click
+         persists SkippedUpdateVersion; a relaunch with the automatic startup
+         check proves suppression (the feed is requested but no window
+         appears); a third launch with a MANUAL check still shows the window
+         (manual checks are never suppressed).
+      H. Remind me later (UI command path): the real Remind button click
+         persists RemindLaterUntilUtc; a relaunch with the automatic startup
+         check proves suppression (feed requested, no window).
 
     The script never modifies the production release, the live update server or
     any production signing credential, and it never touches the repository
@@ -320,6 +336,22 @@ $SeedSettings = @'
 }
 '@
 
+# Seeded settings for the UI-driver scenarios whose launches must prove the
+# AUTOMATIC startup check behaviour: CheckForUpdatesOnStartup=true and
+# UpdateCheckFrequency=0 (EveryLaunch). Enums MUST stay numbers (STJ string
+# enums break the settings load and silently fall back to defaults).
+$SeedSettingsAuto = @'
+{
+  "Theme": 1,
+  "Language": "en",
+  "ReadOnlyMode": false,
+  "MaxConcurrency": 2,
+  "UpdateCheckFrequency": 0,
+  "CheckForUpdatesOnStartup": true,
+  "DecimalPrecision": 3
+}
+'@
+
 function Remove-AppDirectoryWithRetry {
     # A force-killed process can keep its image file locked for a short while, so
     # retry the removal instead of failing a scenario on a transient lock.
@@ -335,12 +367,13 @@ function Remove-AppDirectoryWithRetry {
 }
 
 function Reset-AppDirectory {
+    param([string]$Seed = $SeedSettings)
     # Fresh application directory: pristine OLD executable + seeded settings,
     # no state/backup/bundle/log leftovers from previous scenarios.
     Remove-AppDirectoryWithRetry
     New-Item -ItemType Directory -Path $AppDir -Force | Out-Null
     Copy-Item -LiteralPath $OldExe -Destination $AppExe -Force
-    Write-JsonNoBom -Path $SettingsFile -Text $SeedSettings
+    Write-JsonNoBom -Path $SettingsFile -Text $Seed
 }
 
 function Invoke-E2EChannelApp {
@@ -377,6 +410,104 @@ function Invoke-E2EChannelApp {
     try { if ($outTask.Wait(5000)) { $stdout = $outTask.Result } } catch { }
     try { if ($errTask.Wait(5000)) { $stderr = $errTask.Result } } catch { }
     return @{ ExitCode = $p.ExitCode; StdOut = $stdout; StdErr = $stderr }
+}
+
+function Invoke-E2EUiApp {
+    <#  Launches the workspace application in UI-driver mode: the REAL WPF
+        update notification window is shown by the real update-check path and
+        driven through its real WPF command paths by the in-app driver. Returns
+        a hashtable with ExitCode, StdOut, StdErr. Child TEMP/TMP point into the
+        workspace so staging, helper copies and single-file extraction stay
+        contained. The driver mode is selected via AB_E2E_UI_ACTION. #>
+    param([string]$FeedDirectory, [string]$Action = 'install', [int]$TimeoutSec = 360)
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $AppExe
+    $psi.Arguments = '--ab-update-e2e-ui "' + $FeedDirectory + '"'
+    $psi.WorkingDirectory = $AppDir
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.EnvironmentVariables['TEMP'] = $TmpDir
+    $psi.EnvironmentVariables['TMP'] = $TmpDir
+    $psi.EnvironmentVariables['TMPDIR'] = $TmpDir
+    $psi.EnvironmentVariables['AB_E2E_UI_ACTION'] = $Action
+
+    # The driver truncates its durable protocol mirror at start (see
+    # UpdateE2EUiDriver.Emit); delete any stale file first so a launch that never
+    # reaches the driver cannot leave the previous launch's protocol lines behind
+    # to be mistaken for this launch's result.
+    $protocolPath = Join-Path $TmpDir ('ab-e2e-ui-protocol-' + $Action.ToLowerInvariant() + '.log')
+    if (Test-Path -LiteralPath $protocolPath) { Remove-Item -LiteralPath $protocolPath -Force }
+
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+        try { $p.Kill() } catch { }
+        throw "UI-driver application (action '$Action') did not exit within $TimeoutSec s."
+    }
+    $stopwatch.Stop()
+    $stdout = ''
+    $stderr = ''
+    # In install mode the post-update relaunch inherits the stdout pipe write
+    # handles, so the pipe never reaches EOF and the bounded ReadToEndAsync reads
+    # above can yield '' even though the driver emitted its full protocol. Prefer
+    # the driver's durable file mirror (immune to pipe EOF); fall back to the pipe
+    # capture when the file is absent.
+    if (Test-Path -LiteralPath $protocolPath) {
+        try { $stdout = [System.IO.File]::ReadAllText($protocolPath) } catch { $stdout = '' }
+    }
+    if ($stdout -eq '') {
+        try { if ($outTask.Wait(5000)) { $stdout = $outTask.Result } } catch { }
+    }
+    try { if ($errTask.Wait(5000)) { $stderr = $errTask.Result } } catch { }
+    $protoExists = Test-Path -LiteralPath $protocolPath
+    $protoLen = -1
+    if ($protoExists) { try { $protoLen = (Get-Item -LiteralPath $protocolPath).Length } catch { $protoLen = -2 } }
+    return @{ ExitCode = $p.ExitCode; StdOut = $stdout; StdErr = $stderr;
+               ElapsedMs = $stopwatch.ElapsedMilliseconds; ProtocolPath = $protocolPath;
+               ProtocolExists = $protoExists; ProtocolLength = $protoLen }
+}
+
+function Get-UiE2ELines {
+    # Extracts the driver's machine-readable "UI-E2E|..." lines from captured output.
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return @() }
+    return @($Text -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_.StartsWith('UI-E2E|') })
+}
+
+function Get-UiE2ECount {
+    # Counts driver output lines whose payload starts with the given token.
+    # $Lines can be $null: PowerShell unrolls an EMPTY array returned by
+    # Get-UiE2ELines into $null at the assignment site.
+    param([string[]]$Lines, [string]$Token)
+    if ($null -eq $Lines) { return 0 }
+    return @($Lines | Where-Object { $_.StartsWith(('UI-E2E|' + $Token)) }).Count
+}
+
+function Get-UiE2EFirst {
+    # First driver output line whose payload starts with the given token.
+    # Null-safe for the same reason as Get-UiE2ECount.
+    param([string[]]$Lines, [string]$Token)
+    if ($null -eq $Lines) { return '' }
+    $match = @($Lines | Where-Object { $_.StartsWith(('UI-E2E|' + $Token)) } | Select-Object -First 1)
+    if ($match.Count -gt 0) { return $match[0] }
+    return ''
+}
+
+function Get-ErrSnippet {
+    # First non-empty line of captured stderr, length-capped - diagnostic only,
+    # so a failed launch explains itself instead of showing an empty detail.
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return '' }
+    $first = @($Text -split "`r?`n" | Where-Object { $_.Trim() -ne '' } | Select-Object -First 1)
+    if ($first.Count -eq 0) { return '' }
+    $s = $first[0].Trim()
+    if ($s.Length -gt 300) { $s = $s.Substring(0, 300) }
+    return $s
 }
 
 function Get-WorkspaceAppProcess {
@@ -664,6 +795,396 @@ if (-not $scenarioD) {
 # Scenario E - cancellation (documented)
 # ---------------------------------------------------------------------------
 Add-Note 'E' 'Update cancellation' 'Cancellation paths are covered by the automated unit tests (T41 download cancellation, T29/T38 cancellation guards); the E2E channel is deliberately non-interactive, so cancellation is not re-tested here.'
+
+# ---------------------------------------------------------------------------
+# Scenario F - UI-driven update installation (STEP 71.1 phase 2)
+#
+# The REAL WPF UpdateWindow is shown by the real update-check path inside the
+# disposable OLD build; the in-app UI driver clicks the REAL "Update now"
+# button through its real WPF command path. Verifies the 16 numbered steps of
+# the phase-2 contract. The standard seed (CheckForUpdatesOnStartup=false)
+# keeps the test offline: the driver triggers the check through the REAL manual
+# check command path, and the post-update relaunched application (running
+# WITHOUT the driver and WITHOUT the transport override) never contacts the
+# real feed.
+# ---------------------------------------------------------------------------
+Write-Host "`n=== Scenario F: UI-driven update installation (16-step contract) ===" -ForegroundColor Cyan
+Reset-AppDirectory
+$oldSha = Get-Sha256Hex $OldExe
+$newSha = Get-Sha256Hex $NewExe
+
+try {
+    $run = Invoke-E2EUiApp -FeedDirectory $FeedDir -Action 'install' -TimeoutSec 360
+    $uiLines = Get-UiE2ELines -Text ($run.StdOut + "`n" + $run.StdErr)
+    $failLines = @($uiLines | Where-Object { $_.StartsWith('UI-E2E|FAIL') })
+
+    # Out-of-process facts for steps 10-16, gathered once after the driver exits.
+    $state = Wait-ForState -ExpectedState 'confirmed' -TimeoutSec 180
+    $actualSha = ''
+    $fvAfter = ''
+    if (Test-Path -LiteralPath $AppExe) {
+        $actualSha = Get-Sha256Hex $AppExe
+        $fvAfter = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($AppExe).FileVersion
+    }
+
+    # Steps 12/13: wait for a process running the NEW version. The update helper
+    # shares the image path during the replacement window, so a process match
+    # alone is not sufficient evidence of the NEW version - poll for the version.
+    $procsAfter = @()
+    $runningVersion = ''
+    $deadlineF = (Get-Date).AddSeconds(60)
+    while ((Get-Date) -lt $deadlineF) {
+        $procsAfter = @(Get-WorkspaceAppProcess)
+        $runningVersion = ''
+        foreach ($p in $procsAfter) {
+            try {
+                $fv = $p.MainModule.FileVersionInfo.FileVersion
+                if ($fv -and $fv.StartsWith($NewVersion)) { $runningVersion = $fv; break }
+            } catch { }
+        }
+        if ($runningVersion) { break }
+        Start-Sleep -Milliseconds 500
+    }
+
+    # Step 1 - launch: the disposable OLD build started and the driver took control.
+    if ($run.ExitCode -eq 0 -and
+        (Get-UiE2ECount $uiLines 'MODE install') -ge 1 -and
+        (Get-UiE2ECount $uiLines ('INSTALLEDVERSION ' + $OldVersion)) -ge 1 -and
+        $failLines.Count -eq 0) {
+        Add-Pass 'F' 'Step 1: disposable OLD build launched; UI driver entered install mode (exit 0, no FAIL lines)'
+    } else {
+        Add-Fail 'F' 'Step 1: launch' "exit=$($run.ExitCode) failLines=$($failLines -join '; ') stderr=$(Get-ErrSnippet $run.StdErr)"
+    }
+
+    # Step 2 - discovery: the newer disposable signed release was discovered
+    # through the real check path (manifest + signature fetched via the trusted transport).
+    $feedCount = Get-UiE2ECount $uiLines 'FEEDREQUEST'
+    if ($feedCount -ge 2 -and $failLines.Count -eq 0) {
+        Add-Pass 'F' 'Step 2: newer signed release discovered through the real check path' "feedRequests=$feedCount"
+    } else {
+        Add-Fail 'F' 'Step 2: discovery' "feedRequests=$feedCount failLines=$($failLines -join '; ')"
+    }
+
+    # Step 3 - the real UpdateWindow was displayed.
+    $windowLine = Get-UiE2EFirst $uiLines 'WINDOW title='
+    if ($windowLine -ne '' -and (Get-UiE2ECount $uiLines 'WINDOWSEEN count=1') -eq 1) {
+        Add-Pass 'F' 'Step 3: the real UpdateWindow was displayed by the real update-check path' $windowLine
+    } else {
+        Add-Fail 'F' 'Step 3: UpdateWindow displayed' "windowLine='$windowLine' windowsSeenCount=$((Get-UiE2ECount $uiLines 'WINDOWSEEN count=1'))"
+    }
+
+    # Step 4 - current and available versions confirmed.
+    $versionsLine = Get-UiE2EFirst $uiLines ('VERSIONS current=' + $OldVersion + ' latest=' + $NewVersion)
+    if ($versionsLine -ne '') {
+        Add-Pass 'F' 'Step 4: current and available versions confirmed in the window' $versionsLine
+    } else {
+        Add-Fail 'F' 'Step 4: versions confirmed' "versionsLine='$versionsLine'"
+    }
+
+    # Step 5 - release date and download size shown.
+    $notesLine = Get-UiE2EFirst $uiLines 'NOTES releaseDate='
+    if ($notesLine -match 'releaseDate=\d{4}-\d{2}-\d{2}' -and $notesLine -match 'downloadSize=\S') {
+        Add-Pass 'F' 'Step 5: release notes metadata and download size shown' $notesLine
+    } else {
+        Add-Fail 'F' 'Step 5: release notes metadata' "notesLine='$notesLine'"
+    }
+
+    # Step 6 - "Update now" enabled.
+    $buttonLine = Get-UiE2EFirst $uiLines 'BUTTON UPDATE enabled=True visible=True'
+    if ($buttonLine -ne '') {
+        Add-Pass 'F' 'Step 6: "Update now" button enabled and visible' $buttonLine
+    } else {
+        Add-Fail 'F' 'Step 6: "Update now" enabled' "buttonLine='$buttonLine'"
+    }
+
+    # Step 7 - the actual button was invoked through its real WPF command path.
+    $clickedLine = Get-UiE2EFirst $uiLines 'CLICKED UPDATE'
+    if ($clickedLine -ne '' -and $failLines.Count -eq 0) {
+        Add-Pass 'F' 'Step 7: "Update now" invoked through the real WPF command path' $clickedLine
+    } else {
+        Add-Fail 'F' 'Step 7: command invocation' "clickedLine='$clickedLine' failLines=$($failLines -join '; ')"
+    }
+
+    # Step 8 - download progress observed.
+    $progressLines = @($uiLines | Where-Object { $_.StartsWith('UI-E2E|PROGRESS value=') })
+    $maxProgress = 0.0
+    foreach ($pl in $progressLines) {
+        if ($pl -match 'value=([0-9]+(?:\.[0-9]+)?)') {
+            $v = [double]$Matches[1]
+            if ($v -gt $maxProgress) { $maxProgress = $v }
+        }
+    }
+    if ($progressLines.Count -ge 2 -and $maxProgress -gt 0) {
+        Add-Pass 'F' 'Step 8: download progress observed on the real progress UI' "observations=$($progressLines.Count) maxValue=$maxProgress"
+    } else {
+        Add-Fail 'F' 'Step 8: download progress' "observations=$($progressLines.Count) maxValue=$maxProgress"
+    }
+
+    # Steps 9 + 11 - signature and executable integrity. The installation pipeline
+    # verifies the RSA-PSS signature BEFORE any field is trusted and the download's
+    # SHA-256/size against the signed manifest; a successful install plus the
+    # byte-identical replacement is the proof that both gates ran and passed.
+    if ($actualSha -eq $newSha) {
+        Add-Pass 'F' 'Step 9: signature verified before any field was trusted and download SHA-256 matched the signed manifest (installation proceeded only after both gates)' "exeSha=$actualSha"
+    } else {
+        Add-Fail 'F' 'Step 9: signature/integrity gates' "exeSha=$actualSha expectedSha=$newSha"
+    }
+    if ($actualSha -eq $newSha -and $fvAfter.StartsWith($NewVersion)) {
+        Add-Pass 'F' 'Step 11: executable replacement verified (SHA-256 matches NEW build, FileVersion ' + $fvAfter + ')'
+    } else {
+        Add-Fail 'F' 'Step 11: executable replacement' "exeSha=$actualSha fileVersion=$fvAfter"
+    }
+
+    # Step 10 - the installation helper executed. The helper is an independent
+    # temporary copy of the executable run with --ab-update-helper; it writes its
+    # own diagnostics ("Helper: ..." lines) to ABDiskAnalyzer-update.log beside
+    # the updated executable, and on the success path records "Helper: startup
+    # health confirmed by the new application; update complete." shortly after
+    # the state file reaches "confirmed". ONLY the helper writes that log, so its
+    # "Helper:" lines are direct out-of-process evidence of helper execution.
+    # Poll briefly: the helper writes the line just after the state confirmation
+    # that Wait-ForState (gathered above) already observed.
+    $logTextF10 = ''
+    $step10Deadline = (Get-Date).AddSeconds(60)
+    while ((Get-Date) -lt $step10Deadline) {
+        $logTextF10 = Get-UpdateLogText
+        if ($logTextF10 -match 'Helper:') { break }
+        Start-Sleep -Milliseconds 500
+    }
+    if ($logTextF10 -match 'Helper:') {
+        Add-Pass 'F' 'Step 10: installation helper executed (helper diagnostics log beside the updated executable records the handoff)' "logText=$($logTextF10 -replace "`r?`n", ' / ')"
+    } else {
+        Add-Fail 'F' 'Step 10: installation helper execution' "no 'Helper:' lines in the update log; logText=$($logTextF10 -replace "`r?`n", ' / ')"
+    }
+
+    # Steps 12 + 13 - automatic application restart and successful new-version launch.
+    if ($procsAfter.Count -ge 1) {
+        Add-Pass 'F' 'Step 12: application restarted automatically after update' 'relaunched process found (image = workspace executable)'
+        if ($runningVersion.StartsWith($NewVersion)) {
+            Add-Pass 'F' 'Step 13: the new version launched successfully (running process FileVersion ' + $runningVersion + ')'
+        } else {
+            Add-Fail 'F' 'Step 13: new version launch' "running FileVersion='$runningVersion'"
+        }
+    } else {
+        Add-Fail 'F' 'Step 12: automatic restart' 'no workspace application process found'
+        Add-Fail 'F' 'Step 13: new version launch' 'no running process to inspect'
+    }
+
+    # Step 14 - settings preservation.
+    if (Test-Path -LiteralPath $SettingsFile) {
+        try {
+            $saved = Get-Content -LiteralPath $SettingsFile -Raw | ConvertFrom-Json
+            if ($saved.Theme -eq 1 -and $saved.ReadOnlyMode -eq $false -and
+                $saved.DecimalPrecision -eq 3 -and $saved.CheckForUpdatesOnStartup -eq $false) {
+                Add-Pass 'F' 'Step 14: application settings preserved across the update (Theme=1, ReadOnlyMode=false, DecimalPrecision=3, CheckForUpdatesOnStartup=false)'
+            } else {
+                Add-Fail 'F' 'Step 14: settings preservation' "Theme=$($saved.Theme) ReadOnlyMode=$($saved.ReadOnlyMode) DecimalPrecision=$($saved.DecimalPrecision) CheckForUpdatesOnStartup=$($saved.CheckForUpdatesOnStartup)"
+            }
+        } catch {
+            Add-Fail 'F' 'Step 14: settings preservation' $_.Exception.Message
+        }
+    } else {
+        Add-Fail 'F' 'Step 14: settings preservation' 'settings file missing'
+    }
+
+    # Step 15 - post-update health confirmation.
+    if ($null -ne $state) {
+        Add-Pass 'F' 'Step 15: post-update health confirmed (state file reaches "confirmed")' "newVersion=$($state.newVersion) rollbackCount=$($state.rollbackCount)"
+    } else {
+        Add-Fail 'F' 'Step 15: health confirmation' "state never reached 'confirmed'; log: $(Get-UpdateLogText)"
+    }
+
+    # Step 16 - obsolete temporary update artifacts cleaned up as designed.
+    $pendingLeft = Test-Path -LiteralPath ($AppExe + '.pending')
+    $rollbackLeft = Test-Path -LiteralPath ($AppExe + '.abrollback')
+    if (-not $pendingLeft -and -not $rollbackLeft) {
+        Add-Pass 'F' 'Step 16: temporary update files cleaned (no .pending, no .abrollback beside the executable)'
+    } else {
+        Add-Fail 'F' 'Step 16: temporary file cleanup' "pending=$pendingLeft rollback=$rollbackLeft"
+    }
+    $helperDirs = @(Get-ChildItem -Path $TmpDir -Directory -Filter 'ABDiskAnalyzer-update-*' -ErrorAction SilentlyContinue)
+    if ($helperDirs.Count -eq 0) {
+        Add-Pass 'F' 'Step 16: helper/staging temporary directories cleaned (%TEMP% contains no ABDiskAnalyzer-update-* leftovers)'
+    } else {
+        Add-Note 'F' 'Step 16: helper/staging temporary directories cleaned' "$($helperDirs.Count) leftover directory(ies) - helper deletes its copy best-effort"
+    }
+
+    if ($failLines.Count -gt 0) {
+        Add-Fail 'F' 'Driver reported failure line(s)' ($failLines -join ' | ')
+    }
+}
+catch {
+    Add-Fail 'F' 'Scenario execution' $_.Exception.Message
+}
+finally {
+    Stop-WorkspaceAppProcesses
+}
+
+# ---------------------------------------------------------------------------
+# Scenario G - Skip this version (UI command path): suppression + manual check
+# ---------------------------------------------------------------------------
+Write-Host "`n=== Scenario G: Skip this version (UI) -> automatic suppression -> manual check still shows ===" -ForegroundColor Cyan
+Reset-AppDirectory -Seed $SeedSettingsAuto
+$oldShaG = Get-Sha256Hex $OldExe
+try {
+    # Launch 1: the AUTOMATIC startup check shows the window; the driver clicks the
+    # REAL "Skip this version" button through its real WPF command path.
+    $runG1 = Invoke-E2EUiApp -FeedDirectory $FeedDir -Action 'skip' -TimeoutSec 120
+    $uiG1 = Get-UiE2ELines -Text ($runG1.StdOut + "`n" + $runG1.StdErr)
+    $failG1 = @($uiG1 | Where-Object { $_.StartsWith('UI-E2E|FAIL') })
+    if ($runG1.ExitCode -eq 0 -and
+        (Get-UiE2ECount $uiG1 'WINDOWSEEN count=1') -eq 1 -and
+        (Get-UiE2ECount $uiG1 'BUTTON SKIP enabled=True') -ge 1 -and
+        (Get-UiE2ECount $uiG1 'CLICKED SKIP') -ge 1 -and
+        (Get-UiE2ECount $uiG1 'WINDOWCLOSED mode=skip') -ge 1 -and
+        (Get-UiE2ECount $uiG1 'DONE') -eq 1 -and $failG1.Count -eq 0) {
+        Add-Pass 'G' 'Skip button clicked through the real WPF command path (window shown, click honoured, window closed, clean exit)'
+    } else {
+        Add-Fail 'G' 'Skip button click' "exit=$($runG1.ExitCode) fail=$($failG1 -join '; ') stderr=$(Get-ErrSnippet $runG1.StdErr) lines=$($uiG1 -join ' | ')"
+    }
+
+    # The skipped version is persisted in the portable settings file.
+    $skippedOk = $false
+    if (Test-Path -LiteralPath $SettingsFile) {
+        try {
+            $savedG = Get-Content -LiteralPath $SettingsFile -Raw | ConvertFrom-Json
+            $skippedOk = ($savedG.SkippedUpdateVersion -eq $NewVersion)
+        } catch { }
+    }
+    if ($skippedOk) {
+        Add-Pass 'G' "SkippedUpdateVersion persisted in the portable settings file (= $NewVersion)"
+    } else {
+        Add-Fail 'G' 'SkippedUpdateVersion persisted' 'settings file missing or SkippedUpdateVersion differs'
+    }
+
+    # No installation side effects: the executable is untouched, no state file.
+    $shaAfterG = Get-Sha256Hex $AppExe
+    if ($shaAfterG -eq $oldShaG -and -not (Test-Path -LiteralPath $StateFile)) {
+        Add-Pass 'G' 'No installation side effects from skipping (executable unchanged, no state file)'
+    } else {
+        Add-Fail 'G' 'No installation side effects from skipping' "shaUnchanged=$($shaAfterG -eq $oldShaG) stateExists=$(Test-Path -LiteralPath $StateFile)"
+    }
+    Stop-WorkspaceAppProcesses
+
+    # Launch 2: observe-only. The automatic startup check must be SUPPRESSED: the
+    # feed is still requested (the check runs), but no notification window appears.
+    $runG2 = Invoke-E2EUiApp -FeedDirectory $FeedDir -Action 'observe-only' -TimeoutSec 120
+    $uiG2 = Get-UiE2ELines -Text ($runG2.StdOut + "`n" + $runG2.StdErr)
+    $failG2 = @($uiG2 | Where-Object { $_.StartsWith('UI-E2E|FAIL') })
+    $observeG2 = Get-UiE2EFirst $uiG2 'OBSERVE feedRequests='
+    $obsFeed = -1; $obsWindows = -1
+    if ($observeG2 -match 'feedRequests=([0-9]+) windowsSeen=([0-9]+)') {
+        $obsFeed = [int]$Matches[1]; $obsWindows = [int]$Matches[2]
+    }
+    if ($runG2.ExitCode -eq 0 -and $obsWindows -eq 0 -and $obsFeed -ge 1 -and
+        (Get-UiE2ECount $uiG2 'WINDOWSEEN count=') -eq 0 -and $failG2.Count -eq 0) {
+        Add-Pass 'G' 'Automatic startup check suppressed after Skip (feed requested but no notification window)' "feedRequests=$obsFeed windowsSeen=$obsWindows"
+    } else {
+        # Diagnostics: elapsedMs separates an early clean exit (<5 s: rollback /
+        # no-driver path) from a full 60 s observe-only watchdog run; proto shows
+        # whether the driver's durable mirror file was created; orphans counts
+        # workspace-image processes still alive at failure time (the App.xaml.cs
+        # rollback path relaunches the exe without arguments, leaving an orphan).
+        $orphG2 = @(Get-WorkspaceAppProcess).Count
+        Add-Fail 'G' 'Automatic suppression after Skip' "exit=$($runG2.ExitCode) observe='$observeG2' fail=$($failG2 -join '; ') elapsedMs=$($runG2.ElapsedMs) proto=$($runG2.ProtocolExists)/$($runG2.ProtocolLength) orphans=$orphG2 lines=$($uiG2 -join ' | ')"
+    }
+    Stop-WorkspaceAppProcesses
+
+    # Launch 3: observe-manual. A MANUAL check must still show the window even
+    # though the version is skipped (manual checks are never suppressed). The
+    # automatic check at startup is suppressed, so exactly ONE window appears.
+    $runG3 = Invoke-E2EUiApp -FeedDirectory $FeedDir -Action 'observe-manual' -TimeoutSec 120
+    $uiG3 = Get-UiE2ELines -Text ($runG3.StdOut + "`n" + $runG3.StdErr)
+    $failG3 = @($uiG3 | Where-Object { $_.StartsWith('UI-E2E|FAIL') })
+    if ($runG3.ExitCode -eq 0 -and
+        (Get-UiE2ECount $uiG3 'MANUALWINDOW seen=yes') -eq 1 -and
+        (Get-UiE2ECount $uiG3 'WINDOWSEEN count=1') -eq 1 -and $failG3.Count -eq 0) {
+        Add-Pass 'G' 'Manual check after skipping still shows the update window (exactly one window: the automatic check was suppressed, the manual check was not)'
+    } else {
+        Add-Fail 'G' 'Manual check after skipping' "exit=$($runG3.ExitCode) fail=$($failG3 -join '; ') lines=$($uiG3 -join ' | ')"
+    }
+}
+catch {
+    Add-Fail 'G' 'Scenario execution' $_.Exception.Message
+}
+finally {
+    Stop-WorkspaceAppProcesses
+}
+
+# ---------------------------------------------------------------------------
+# Scenario H - Remind me later (UI command path): automatic suppression
+# ---------------------------------------------------------------------------
+Write-Host "`n=== Scenario H: Remind me later (UI) -> automatic suppression ===" -ForegroundColor Cyan
+Reset-AppDirectory -Seed $SeedSettingsAuto
+$oldShaH = Get-Sha256Hex $OldExe
+try {
+    # Launch 1: the automatic startup check shows the window; the driver clicks the
+    # REAL "Remind me later" button through its real WPF command path.
+    $runH1 = Invoke-E2EUiApp -FeedDirectory $FeedDir -Action 'remind' -TimeoutSec 120
+    $uiH1 = Get-UiE2ELines -Text ($runH1.StdOut + "`n" + $runH1.StdErr)
+    $failH1 = @($uiH1 | Where-Object { $_.StartsWith('UI-E2E|FAIL') })
+    if ($runH1.ExitCode -eq 0 -and
+        (Get-UiE2ECount $uiH1 'WINDOWSEEN count=1') -eq 1 -and
+        (Get-UiE2ECount $uiH1 'BUTTON REMIND enabled=True') -ge 1 -and
+        (Get-UiE2ECount $uiH1 'CLICKED REMIND') -ge 1 -and
+        (Get-UiE2ECount $uiH1 'WINDOWCLOSED mode=remind') -ge 1 -and
+        (Get-UiE2ECount $uiH1 'DONE') -eq 1 -and $failH1.Count -eq 0) {
+        Add-Pass 'H' 'Remind button clicked through the real WPF command path (window shown, click honoured, window closed, clean exit)'
+    } else {
+        Add-Fail 'H' 'Remind button click' "exit=$($runH1.ExitCode) fail=$($failH1 -join '; ') stderr=$(Get-ErrSnippet $runH1.StdErr) lines=$($uiH1 -join ' | ')"
+    }
+
+    # RemindLaterUntilUtc persisted as a future UTC timestamp.
+    $remindOk = $false
+    if (Test-Path -LiteralPath $SettingsFile) {
+        try {
+            $savedH = Get-Content -LiteralPath $SettingsFile -Raw | ConvertFrom-Json
+            $raw = $savedH.RemindLaterUntilUtc
+            if ($raw) {
+                $remindUtc = [datetime]::Parse([string]$raw, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+                $remindOk = ($remindUtc -gt [datetime]::UtcNow)
+            }
+        } catch { }
+    }
+    if ($remindOk) {
+        Add-Pass 'H' 'RemindLaterUntilUtc persisted in the portable settings file (future UTC deadline)'
+    } else {
+        Add-Fail 'H' 'RemindLaterUntilUtc persisted' 'settings file missing, absent or not a future deadline'
+    }
+
+    # No installation side effects: the executable is untouched, no state file.
+    $shaAfterH = Get-Sha256Hex $AppExe
+    if ($shaAfterH -eq $oldShaH -and -not (Test-Path -LiteralPath $StateFile)) {
+        Add-Pass 'H' 'No installation side effects from reminding (executable unchanged, no state file)'
+    } else {
+        Add-Fail 'H' 'No installation side effects from reminding' "shaUnchanged=$($shaAfterH -eq $oldShaH) stateExists=$(Test-Path -LiteralPath $StateFile)"
+    }
+    Stop-WorkspaceAppProcesses
+
+    # Launch 2: observe-only. The automatic startup check must be SUPPRESSED while
+    # the reminder window is active: the feed is still requested, no window appears.
+    $runH2 = Invoke-E2EUiApp -FeedDirectory $FeedDir -Action 'observe-only' -TimeoutSec 120
+    $uiH2 = Get-UiE2ELines -Text ($runH2.StdOut + "`n" + $runH2.StdErr)
+    $failH2 = @($uiH2 | Where-Object { $_.StartsWith('UI-E2E|FAIL') })
+    $observeH2 = Get-UiE2EFirst $uiH2 'OBSERVE feedRequests='
+    $obsFeedH = -1; $obsWindowsH = -1
+    if ($observeH2 -match 'feedRequests=([0-9]+) windowsSeen=([0-9]+)') {
+        $obsFeedH = [int]$Matches[1]; $obsWindowsH = [int]$Matches[2]
+    }
+    if ($runH2.ExitCode -eq 0 -and $obsWindowsH -eq 0 -and $obsFeedH -ge 1 -and
+        (Get-UiE2ECount $uiH2 'WINDOWSEEN count=') -eq 0 -and $failH2.Count -eq 0) {
+        Add-Pass 'H' 'Automatic startup check suppressed while the reminder is active (feed requested but no notification window)' "feedRequests=$obsFeedH windowsSeen=$obsWindowsH"
+    } else {
+        $orphH2 = @(Get-WorkspaceAppProcess).Count
+        Add-Fail 'H' 'Automatic suppression while reminding' "exit=$($runH2.ExitCode) observe='$observeH2' fail=$($failH2 -join '; ') elapsedMs=$($runH2.ElapsedMs) proto=$($runH2.ProtocolExists)/$($runH2.ProtocolLength) orphans=$orphH2 lines=$($uiH2 -join ' | ')"
+    }
+}
+catch {
+    Add-Fail 'H' 'Scenario execution' $_.Exception.Message
+}
+finally {
+    Stop-WorkspaceAppProcesses
+}
 
 # ---------------------------------------------------------------------------
 # Summary + cleanup

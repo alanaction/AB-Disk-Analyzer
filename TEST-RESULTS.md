@@ -1,6 +1,102 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
-## STEP 71 — v1.2.2 critical updater UI hotfix — 2026-12-28 (CURRENT)
+## STEP 71.1 — v1.2.2 full updater verification + unsigned release candidate — 2026-12-28 (CURRENT)
+
+All runs on the development workstation (Windows 11 Pro), 2026-12-28, branch development
+(HEAD dc3fff6 + uncommitted STEP 71.1 changes). Isolated disposable infrastructure only:
+in-memory disposable RSA-3072 test keys (ABUPRK2, AllowTestUpdateTrust=true builds), local
+file-based E2E feed, per-run %TEMP% workspace, synthetic 99.0.0→99.0.1 versions. No production
+signing keys, no production staging/downloads, no real user application data were used for any
+simulated update installation. Production signature verification, trust boundaries and update
+eligibility checks were NOT weakened or modified.
+
+### E2E updater harness — tools\Test-EndToEndUpdate.ps1 (TWO consecutive fully green runs)
+
+Run 1: tools/_711_e2e_update_ui.out — 47 PASS / 0 FAIL, exit 0, "E2E RESULT: all checks
+passed." Run 2 (confirmation): tools/_711_e2e_update_ui_confirm.out — 47 PASS / 0 FAIL, exit 0,
+same result; publish folder restored and workspace (incl. private key) removed after each run.
+A single earlier pre-instrumentation run showed one transient G2 observation capture (empty
+stdout, exit 0); it did NOT recur in either instrumented run — root cause not statically
+identified; permanent diagnostics (elapsedMs/protocol-file state/orphan-process count/raw UI
+lines) are embedded in the G2/H2 failure branches should it recur.
+
+The 16-step Phase-2 contract, each with a discrete check (scenario F, real WPF UI):
+1. Disposable test build launched — PASS (99.0.0 old build, seeded portable settings)
+2. Newer disposable signed release discovered — PASS (signed local feed, feedRequests recorded)
+3. Real UpdateWindow displayed — PASS (actual WPF window, title observed via UI protocol)
+4. Current and available versions confirmed — PASS (99.0.0 → 99.0.1)
+5. Release notes and download size confirmed — PASS (releaseDate=2026-12-28 recorded as NOTE)
+6. Update Now enabled — PASS
+7. Update Now invoked through the real WPF command path — PASS
+8. Download progress verified — PASS (2 progress observations, maxValue=100)
+9. Signature and executable integrity verified — PASS (SHA-256 matches the NEW build)
+10. Installation helper execution verified — PASS (new discrete check: helper-only "Helper:"
+    lines in ABDiskAnalyzer-update.log; the .helper-verified marker is deleted by the updater
+    after the handshake and cannot serve as evidence)
+11. Executable replacement verified — PASS (SHA-256 + FileVersion)
+12. Automatic application restart verified — PASS
+13. New version launches successfully — PASS (newVersion=99.0.1 reported post-restart)
+14. Settings preservation verified — PASS
+15. Post-update health confirmation verified — PASS (rollbackCount=0)
+16. Obsolete temporary update artifacts cleaned — PASS with NOTE (helper deletes its copy
+    best-effort; leftover directory counts recorded honestly: 1 in scenario A, 3 in scenario F)
+
+Headless channel scenarios A–D: PASS. Skip-this-version suppression (G) and Remind-me-later
+suppression (H): PASS through the real WPF command path (suppression proven: feed requested,
+zero notification windows; SkippedUpdateVersion / RemindLaterUntilUtc persisted in the portable
+settings file). E2E cancellation: NOT RUN — the E2E channel is deliberately non-interactive;
+cancellation paths are covered by unit tests T41 (download cancellation) and T29/T38
+(cancellation guards). "View release notes": NOT RUN — it launches the default browser against
+the production website (UpdateViewModel.OpenReleaseNotes → Process.Start UseShellExecute on the
+validated trusted HTTPS ReleaseNotesUrl); in-process command wiring is covered by T64–T70.
+Human-executable procedure once 1.2.2 is published: (a) launch an installed 1.2.1 build, wait
+for the update notification window, click the "View release notes" hyperlink, confirm the
+default browser opens https://abservers.com/tools/disk-analyzer/ and shows the 1.2.2 notes;
+(b) Settings → Updates → View release notes button (uses LastReleaseNotesUrl saved by a prior
+check) — same expectation. CanSkip / CanRemindLater (UpdateViewModel): confirmed dead code —
+never assigned anywhere and no XAML binding references them; left unchanged per instruction
+(no functional defect).
+
+### Application test suite
+
+`dotnet run --project tests/ABDiskAnalyzer.Tests -c Release` — **75 passed / 0 failed / 0
+skipped** (run twice: interactive PowerShell context and again as the Prepare-Release gate;
+T08 deny-ACE test passes in the PowerShell context, environment-dependent in the Bash sandbox).
+
+### Prepare-Release 1.2.2 (unsigned candidate)
+
+First attempt: exit 4 — artifact verification failure at ZIP creation: Compress-Archive hit a
+file lock on the freshly published 66 MB executable ("being used by another process") immediately
+after the smoke test stopped it; transient lock race (Defender scan suspected, not proven). The
+tool cleaned all its temp artifacts; no candidate directory was created; no state changed.
+Retry (tools/_711_prepare_release_122_retry.out): ALL gates PASS — version consistency 1.2.2
+(csproj/app.manifest/pending-release.json), git branch development + remote, production trust
+key keyOrigin=prod (SPKI SHA-256 ffa87ea1…40e6, signature verified over the exact manifest
+bytes BEFORE any field was trusted), authenticated production baseline 1.2.1, target strictly
+newer, changelog section 3 entries, test suite 75/0/0, win-x64 profile publish (66,146,789
+bytes; FileVersion 1.2.2.0; ProductVersion 1.2.2+dc3fff6…; PE x64; embedded production trust
+key), smoke test (launched, stayed alive, stopped by process id), ZIP byte-identity (single
+entry), checksums, manifest contract (version/checksum/size/downloadUrl correct; mandatory=false).
+
+**Unsigned candidate READY at E:\ABServers\Deployment\DiskAnalyzer\1.2.2\ (7 files):**
+- ABDiskAnalyzer-1.2.2.exe — 66,146,789 bytes — SHA-256
+  D1527536EA7F33A9C0F159ACFBA361D9C571903ABDDE4C15D822557AB9C5664D
+- ABDiskAnalyzer-1.2.2-win-x64.zip — 60,569,890 bytes — SHA-256
+  67D7812C151091670323114EEF03FC02090AA554A2C5E2E262847FAFA707302D
+- *.sha256 (2), latest.json (1,065 bytes), RELEASE-NOTES.md (1,063), RELEASE-SUMMARY.json (1,645)
+
+All SHA-256 values independently recomputed with Get-FileHash after preparation — matching the
+.sha256 files, latest.json and RELEASE-SUMMARY.json exactly. Changelog finalisation: the
+documented Update-Changelog.ps1 -Release splice defect REPRODUCED exactly as recorded (empty
+`## 1.2.2 - <date>` section; the 3 bullets stranded in the fresh pending block; tool-created
+headings carried trailing spaces) and repaired by direct section editing to the em-dash format
+`## 1.2.2 — released 2026-12-28` (1.2.1 precedent). Fixing the tool remains a DEFERRED finding.
+
+STOPPED at the unsigned candidate per task restrictions: no production signing (Sign-Prepared-
+Release.ps1 is HUMAN-OPERATOR ONLY), no uploads/staging/publication, no website modification,
+no tag/GitHub release, no production key changes, server-integration gate remains disabled.
+
+## STEP 71 — v1.2.2 critical updater UI hotfix — 2026-12-28
 
 Real-world v1.2.0→v1.2.1 update testing exposed a production crash in the update notification
 path: `System.InvalidOperationException: A TwoWay or OneWayToSource binding cannot work on the

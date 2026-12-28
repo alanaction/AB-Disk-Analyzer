@@ -22,9 +22,20 @@ public static class UpdateE2EChannel
 {
     public const string Argument = "--ab-update-e2e";
 
+    /// <summary>
+    /// The UI-driver argument (STEP 71.1): launches the REAL WPF update
+    /// notification window in a disposable test build and drives it through its
+    /// real command paths. Guarded by exactly the same gate as <see cref="Argument"/>.
+    /// </summary>
+    public const string UiArgument = "--ab-update-e2e-ui";
+
     /// <summary>True when the process was started with the E2E channel argument.</summary>
     public static bool IsRequested(string[] args) =>
         args.Length == 2 && args[0] == Argument && !string.IsNullOrWhiteSpace(args[1]);
+
+    /// <summary>True when the process was started with the E2E UI-driver argument.</summary>
+    public static bool IsUiRequested(string[] args) =>
+        args.Length == 2 && args[0] == UiArgument && !string.IsNullOrWhiteSpace(args[1]);
 
     /// <summary>
     /// The channel is enabled only for builds embedding a NON-EMPTY, STRUCTURALLY VALID
@@ -87,13 +98,22 @@ public static class UpdateE2EChannel
     }
 
     /// <summary>
+    /// Creates the local feed transport (test-only). Used by the headless channel
+    /// and by the UI driver's counting wrapper. Internal: never reachable from
+    /// production builds, whose gate refuses the E2E arguments before any of
+    /// this runs.
+    /// </summary>
+    internal static HttpMessageHandler CreateLocalFeedHandler(string feedDir, UpdateConfiguration config) =>
+        new LocalFeedHandler(feedDir, config);
+
+    /// <summary>
     /// Local transport that serves the configured trusted URLs from feed files:
     ///   manifest URL leaf  → &lt;feedDir&gt;\latest.json
     ///   signature URL leaf → &lt;feedDir&gt;\latest.json.sig
     ///   /downloads/...     → &lt;feedDir&gt;\downloads\&lt;file name&gt;
     /// Anything else is refused (404), exactly as an update server would refuse it.
     /// </summary>
-    private sealed class LocalFeedHandler : HttpMessageHandler
+    internal sealed class LocalFeedHandler : HttpMessageHandler
     {
         private readonly string _feedDir;
         private readonly UpdateConfiguration _config;
@@ -103,6 +123,14 @@ public static class UpdateE2EChannel
             _feedDir = feedDir;
             _config = config;
         }
+
+        /// <summary>
+        /// Test seam: exposes the handler for assembly-local wrapping (the UI E2E
+        /// driver counts requests through it). Production builds never reach the
+        /// handler at all — the E2E gate is closed there.
+        /// </summary>
+        internal Task<HttpResponseMessage> SendForWrapping(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            SendAsync(request, cancellationToken);
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {

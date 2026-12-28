@@ -7,15 +7,19 @@
 ### Changed
 
 ### Fixed
-- Note: users on 1.2.0 or 1.2.1 may require a one-time manual upgrade to 1.2.2, because the update notification window cannot open in those versions.
-- Fixed the Update now button in the update notification being permanently disabled, which prevented installing an available update from the notification window.
-- Fixed an issue that could prevent the update notification window from opening when a newer version was available.
 
 ### Security
 
 ### Performance
 
 ### Removed
+
+## 1.2.2 — released 2026-12-28
+
+### Fixed
+- Note: users on 1.2.0 or 1.2.1 may require a one-time manual upgrade to 1.2.2, because the update notification window cannot open in those versions.
+- Fixed the Update now button in the update notification being permanently disabled, which prevented installing an available update from the notification window.
+- Fixed an issue that could prevent the update notification window from opening when a newer version was available.
 
 ## 1.2.1 — released 2026-12-28
 
