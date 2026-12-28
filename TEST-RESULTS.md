@@ -1,6 +1,77 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
-## STEP 71.1 — v1.2.2 full updater verification + unsigned release candidate — 2026-12-28 (CURRENT)
+## STEP 71.1.1 — final release candidate reconciliation (unsigned v1.2.2) — 2026-12-28 (CURRENT)
+
+Reconciliation of the STEP 71.1 unsigned candidate, which reported ProductVersion
+`1.2.2+dc3fff640d10771cf1e523c6814d829547845bf5`: it was built while the tree still carried
+uncommitted STEP 71.1 source changes, so its embedded revision matched no committed state. The
+final Step 71.1 commit is aa11ae9c00af37b541e56ed43a571299af46b525 on development. No
+application source was modified in this step; no version increment; the two green E2E harness runs
+were NOT repeated (per instruction — no application source change and no verification
+discrepancy once reconciled).
+
+### Reconciliation steps and results (all verified on 2026-12-28)
+
+1. Working state confirmed: branch development, HEAD aa11ae9c00af37b541e56ed43a571299af46b525,
+   tracked tree clean (only untracked tools/_ scratch evidence files).
+2. Superseded candidate preserved: all 7 files moved (not deleted) to
+   `E:\ABServers\Deployment\DiskAnalyzer\Archive\1.2.2-superseded-dc3fff6-20261228-135739\`
+   (old EXE SHA-256 D1527536EA7F33A9C0F159ACFBA361D9C571903ABDDE4C15D822557AB9C5664D,
+   old ZIP SHA-256 67D7812C151091670323114EEF03FC02090AA554A2C5E2E262847FAFA707302D — both
+   recorded in STEP 71.1 below; the archived EXE remains un-runnable as an update path).
+3. Disposable E2E functionality confirmed inaccessible in production builds: the fresh candidate
+   EXE was probed with both entry points — `--ab-update-e2e` exit 1 and `--ab-update-e2e-ui`
+   exit 1 with the "disabled in this build" refusal; no settings file created beside the exe.
+   (Same empirical result as on the archived candidate; the gate is closed because production
+   builds embed keyOrigin="prod" and UpdateE2EChannel.IsEnabled requires a test-origin key.)
+4. Fresh unsigned candidate prepared from the clean committed tree via
+   tools\Prepare-Release.ps1 -Version 1.2.2. Attempt 1 failed exit 4 — the same transient
+   Compress-Archive/ZipArchiveHelper file-lock race on the freshly published 66 MB single-file
+   exe immediately after the smoke test (3rd occurrence overall: STEP 71.1 ×1, STEP 71.1.1 ×1;
+   the tool cleaned all temp artifacts both times, no candidate created, no state change).
+   Attempt 2 succeeded after a 90-second pause; ALL gates PASS including "[PASS] Test suite - 75
+   passed / 0 failed / 0 skipped", executable metadata (product 'AB Disk Analyzer', company
+   'ABServers', file version 1.2.2.0), production trust key, authenticated production baseline
+   1.2.1, ZIP byte-identity (single entry ABDiskAnalyzer.exe), manifest contract, 7 artifacts.
+   Evidence: tools/_7111_prepare_release_122.out (failed attempt) and
+   tools/_7111_prepare_release_122_retry2.out (successful preparation).
+5. Revision reconciliation VERIFIED: fresh EXE ProductVersion =
+   `1.2.2+aa11ae9c00af37b541e56ed43a571299af46b525`, exactly equal to `git rev-parse HEAD`;
+   RELEASE-SUMMARY.json gitCommit = aa11ae9c00af37b541e56ed43a571299af46b525, gitBranch =
+   development, signed = false.
+6. Integrity independently re-verified: recomputed SHA-256 EXE
+   45378C1DC082EE0EABDB03AF53E73C1A78E73F3B2FC643F7AFE8135BDA332922 and ZIP
+   7680B689E25B31517C8651365FF5445B45108C7F786B99A2198D18EFFA470B9D — both match the
+   .sha256 sidecars, latest.json and RELEASE-SUMMARY.json byte counts/hashes exactly (EXE
+   66,146,818 bytes; ZIP 60,569,931 bytes). NOTE (honest observation): the fresh EXE is 29
+   bytes larger than the archived superseded candidate (66,146,818 vs 66,146,789) even though
+   both embedded revision strings are the same 40-hex-char length; the difference is consistent
+   with the changed embedded revision-string content affecting the compressed single-file
+   bundle output. All metadata content matches the committed HEAD and every hash chain is
+   self-consistent; nothing indicates a content difference beyond build metadata.
+7. Application tests: 75 passed / 0 failed / 0 skipped, executed by the Prepare-Release gate on
+   the committed source (evidence above). Production trust configuration verified by the gate
+   (keyOrigin="prod", SPKI SHA-256 ffa87ea1…40e6, signature verified before any field trusted)
+   and empirically by the closed E2E gate probe in step 3.
+
+### DEFERRED findings (recorded, not fixed — no unnecessary infrastructure changes in this step)
+
+- Prepare-Release.ps1 Compress-Archive file-lock race (exit 4): 3 total occurrences across two
+  preparation days, always at the same point (ZIP creation immediately after the smoke test stops
+  the 66 MB single-file exe); retry always succeeds. Candidate fix (deferred): retry the ZIP step
+  in-tool, or hold the exe handle open until after compression.
+- Update-Changelog.ps1 -Release splice defect: reproduced exactly as documented in STEP 71.1
+  (empty finalized version section, bullets stranded in the fresh pending block); repaired by
+  direct section editing to the `## 1.2.2 — released 2026-12-28` em-dash format. Tool fix
+  remains deferred.
+
+Outcome: reconciled UNSIGNED v1.2.2 candidate READY at
+E:\ABServers\Deployment\DiskAnalyzer\1.2.2\ (7 files), fully consistent with committed source
+aa11ae9c00af37b541e56ed43a571299af46b525. Production signing remains HUMAN-OPERATOR ONLY
+(tools\Sign-PreparedRelease.ps1 -Version 1.2.2); no signing, staging, publication or production
+modification was performed. STOPPED as instructed.
+
+## STEP 71.1 — v1.2.2 full updater verification + unsigned release candidate — 2026-12-28 (candidate superseded by STEP 71.1.1)
 
 All runs on the development workstation (Windows 11 Pro), 2026-12-28, branch development
 (HEAD dc3fff6 + uncommitted STEP 71.1 changes). Isolated disposable infrastructure only:

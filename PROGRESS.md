@@ -1,6 +1,29 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**v1.2.2 Final Release Candidate Reconciliation — STEP 71.1.1 (2026-12-28, development branch;
+COMPLETE — STOPPED as instructed: no signing, no staging/upload, no publication, no production
+modification; server-integration gate remains DISABLED).** The STEP 71.1 unsigned candidate
+reported ProductVersion `1.2.2+dc3fff6…` because it was built before commit aa11ae9 existed
+(dirty tree); reconciled: confirmed branch development / HEAD aa11ae9c00af37b541e56ed43a571299af46b525 /
+clean tracked tree; preserved the superseded candidate (all 7 files) at
+E:\ABServers\Deployment\DiskAnalyzer\Archive\1.2.2-superseded-dc3fff6-20261228-135739\;
+empirically proved disposable E2E entry points are inaccessible in production builds (both
+`--ab-update-e2e` and `--ab-update-e2e-ui` exit 1 with refusal, no settings side effect); prepared
+a FRESH unsigned candidate from the clean committed tree via Prepare-Release (attempt 1 failed
+exit 4 — the known transient Compress-Archive file-lock race, DEFERRED finding; attempt 2 passed
+every gate incl. test suite 75/0/0). Reconciliation VERIFIED: fresh EXE ProductVersion =
+`1.2.2+aa11ae9c00af37b541e56ed43a571299af46b525` (exact `git rev-parse HEAD`),
+RELEASE-SUMMARY.json gitCommit identical, signed=false; independent hash recomputation matches all
+sidecars/manifest — EXE SHA-256
+45378C1DC082EE0EABDB03AF53E73C1A78E73F3B2FC643F7AFE8135BDA332922 (66,146,818 bytes), ZIP
+SHA-256 7680B689E25B31517C8651365FF5445B45108C7F786B99A2198D18EFFA470B9D (60,569,931
+bytes); the +29-byte EXE delta vs the archived candidate is consistent with the changed embedded
+revision-string content in the compressed bundle (honest note in TEST-RESULTS.md). Full record:
+TEST-RESULTS.md "STEP 71.1.1" section. Next actions require separate explicit human authorization:
+Sign-PreparedRelease.ps1 -Version 1.2.2 (HUMAN OPERATOR ONLY), Stage-Release.ps1,
+independent server-validation confirmation, rehearsal, publication.
+
 **v1.2.2 Full Updater Verification + unsigned release candidate — STEP 71.1 (2026-12-28,
 development branch; COMPLETE through unsigned candidate preparation — STOPPED as instructed:
 no signing, no staging/upload, no publication, no website change, no tag/GitHub release,
@@ -28,7 +51,9 @@ version consistency 1.2.2 across csproj/app.manifest/pending-release.json, crypt
 authenticated production baseline 1.2.1, changelog 3 entries, full test suite 75/0/0, win-x64
 profile publish 66,146,789 bytes, FileVersion 1.2.2.0, PE x64, embedded production trust key,
 smoke test, ZIP byte-identity, checksums) → **unsigned candidate READY at
-E:\ABServers\Deployment\DiskAnalyzer\1.2.2\ (7 files)**; EXE SHA-256
+E:\ABServers\Deployment\DiskAnalyzer\1.2.2\ (7 files)** (this candidate was subsequently
+SUPERSEDED by STEP 71.1.1 — moved to the Archive directory above; hashes retained for history);
+EXE SHA-256
 D1527536EA7F33A9C0F159ACFBA361D9C571903ABDDE4C15D822557AB9C5664D, ZIP SHA-256
 67D7812C151091670323114EEF03FC02090AA554A2C5E2E262847FAFA707302D — independently
 recomputed and matching the .sha256 files, latest.json and RELEASE-SUMMARY.json. Next actions
