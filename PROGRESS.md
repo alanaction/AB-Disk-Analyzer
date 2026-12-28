@@ -1151,6 +1151,42 @@ installer rollback harness is NOT restarted; all existing tests and safety mecha
 The 135 untracked tools/_*.out evidence files remain untracked per the established convention (no
 such file is tracked in git). No application source modified; version stays 1.2.1; integration gate
 stays DISABLED; no production access in this phase.
+Phase 2 (release readiness) VERIFIED: version consistency (csproj / app.manifest /
+tools/pending-release.json all 1.2.1); production baseline cryptographically ATTESTED with
+tools/Test-ProductionRelease.ps1 -ExpectedVersion 1.2.0 — 22 checks, 0 FAIL (signature verified
+before any field was trusted; production EXE SHA-256
+911A520769B6FE657F505AFA9AA28778042983CD2FBA413CA40A2FF8550205B2, size 66,135,098; portable ZIP
+byte-identical to the EXE; the legacy production manifest lacks zipSha256/zipSize — reported as
+observed, never claimed); embedded trust key keyOrigin="prod" with SPKI SHA-256
+ffa87ea1d68d21f9ff3a1fe2b653b357ba59eac7a6a9f127372c845c9dcc40e6 = the approved production
+fingerprint (unchanged); all application update URLs are production abservers.com; tools/test-keys
+empty and git-ignored; no development endpoints, test keys or credentials anywhere in the app.
+Phase 3 (customer-facing release notes) COMPLETE: CHANGELOG.md rewritten — the mixed pending block
+was replaced with an empty canonical `## [Unreleased]` pending block plus the finalised
+customer-facing `## 1.2.1 — released 2026-12-28` section (7 bullet entries: 2 Added, 2 Changed,
+2 Fixed, 1 Performance) covering exactly the owner-listed changes (hierarchy-preserving sorting,
+tree connector lines, keyboard navigation, About-window Check-for-updates restoration, friendly
+update-frequency labels, date-sentinel fix, virtualization-friendly rebuilds). Internal Step 69B.x /
+harness / server-engineering content is EXCLUDED from the customer changelog per scope (the full
+engineering history remains in PROGRESS.md and git history). Manifest pipeline verified by reading
+the code: Prepare-Release preflight 4 extracts ONLY the bullet entries of the `## 1.2.1` section
+and passes them to New-UpdateManifest -ChangelogFile, so the update-manifest changelog array is
+exactly those 7 bullets (no prose paragraph is added to the 1.2.1 section, unlike 1.2.0, because
+preflight 4 would fold prose into the manifest entries). Encoding preserved: UTF-8 no-BOM, CRLF.
+FINDING recorded (DEFERRED — tooling not modified this session per STEP 70.1 scope):
+tools/Update-Changelog.ps1 -Release has a splice defect — the finalised version section can end up
+EMPTY with the bullets pushed into the fresh pending block (empirically confirmed on a copy), which
+would fail Prepare-Release preflight 4; battery test C5 does not cover it (it asserts only the
+heading exists and duplicate increments are refused). Workaround used for 1.2.1: direct
+section editing, matching the documented 1.2.0 precedent. Fix belongs to a future
+release-infrastructure phase.
+Phase 4 (application verification) COMPLETE: `dotnet build ABDiskAnalyzer.slnx -c Release` —
+0 warnings, 0 errors; application suite via the Windows PowerShell tool context — 62 passed /
+0 failed / 0 skipped (T08 PASSED in this context; T08's deny-ACE premise is the documented
+context-dependent condition recorded in TEST-RESULTS.md — the preparation session's earlier run
+reported 61/1 with the same single environmental T08; the test was NOT weakened, modified or
+skipped). Launch smoke test of the published executable is performed by Prepare-Release's
+artifact verification (Phase 5).
 **Native diagnostic findings, legacy manifest compatibility and apply validation — STEP
 69B.2.9.1 (2026-12-22) is COMPLETE (repository corrections, local testing and documentation
 only):** the owner executed the first native READ-ONLY diagnostic against the isolated test host

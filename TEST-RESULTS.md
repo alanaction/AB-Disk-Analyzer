@@ -1,5 +1,45 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
+## STEP 70.1 — v1.2.1 production release preparation — 2026-12-28 (CURRENT)
+
+Application version remains 1.2.1 (no increment); development branch only. NO application source
+modified in this phase (repository reconciliation, release readiness, customer-facing release
+notes and release preparation only); NO production signing; NO staging/upload; NO production
+website change; NO GitHub release/tag; the server-integration gate stays DISABLED; no connection to
+the isolated Debian test host; the previous session's uncommitted 69B.2.9.3 corrections were
+preserved and committed (1c6814a), not discarded. The full installer rollback harness was NOT
+restarted (deferred per STEP 70.1 scope); all existing tests and safety mechanisms retained.
+
+Recorded results (all runs on the development workstation, 2026-12-28):
+- `dotnet build ABDiskAnalyzer.slnx -c Release` — **0 warnings, 0 errors** (tools/_701_build.out).
+- Application suite `dotnet run --project tests/ABDiskAnalyzer.Tests -c Release` —
+  **Passed: 62 / Failed: 0 / Skipped: 0 — Elapsed: 8.4 s** (tools/_701_app_tests.out), run in the
+  Windows PowerShell tool context. T08 (Access-denied directory) PASSED in this context; T08's
+  deny-ACE premise is the documented context-dependent condition recorded throughout this file
+  (the preparation session's earlier run reported 61/1 with the same single environmental T08).
+  The test was NOT weakened, modified or skipped; the premise is unchanged.
+- Production baseline attestation (READ-ONLY HTTPS)
+  `tools/Test-ProductionRelease.ps1 -ExpectedVersion 1.2.0` — **22 checks, 0 FAIL, EXIT=0**
+  (tools/_701_prod_baseline.out): signature verified over the exact manifest bytes BEFORE any
+  field was trusted; production EXE SHA-256
+  911A520769B6FE657F505AFA9AA28778042983CD2FBA413CA40A2FF8550205B2, size 66,135,098; portable
+  ZIP byte-identical to the authenticated standalone executable; the legacy production manifest
+  carries no zipSha256/zipSize pair — reported as PENDING, never claimed.
+- Embedded production trust key verified unchanged: keyOrigin="prod", RSA-3072, SPKI SHA-256
+  ffa87ea1d68d21f9ff3a1fe2b653b357ba59eac7a6a9f127372c845c9dcc40e6 = the approved production
+  fingerprint in tools/ReleaseConfiguration.ps1.
+- CHANGELOG.md customer-facing 1.2.1 section: 7 bullet entries authored (2 Added, 2 Changed,
+  2 Fixed, 1 Performance); Prepare-Release preflight 4 extraction contract confirmed by code
+  reading (the update-manifest changelog array will be exactly these bullets).
+
+Finding recorded (DEFERRED — release tooling intentionally NOT modified in this phase):
+tools/Update-Changelog.ps1 `-Release` splice defect — the finalised version section can end up
+EMPTY with its bullets pushed into the fresh pending block (empirically confirmed on a copy in the
+preparation session), which would fail Prepare-Release preflight 4; battery test C5 does not cover
+it (it asserts only that the heading exists and that duplicate increments are refused). Worked
+around for 1.2.1 by direct section editing (the documented 1.2.0 precedent). Fix belongs to a
+future release-infrastructure phase.
+
 ## STEP 69B.2.9.1 complete — Native diagnostic findings, legacy manifest compatibility and apply validation — 2026-12-22 (CURRENT)
 
 Application version remains 1.2.1 (no increment); development branch only. NO application
