@@ -1187,6 +1187,21 @@ context-dependent condition recorded in TEST-RESULTS.md — the preparation sess
 reported 61/1 with the same single environmental T08; the test was NOT weakened, modified or
 skipped). Launch smoke test of the published executable is performed by Prepare-Release's
 artifact verification (Phase 5).
+Phase 5 (candidate preparation) COMPLETE: `tools\Prepare-Release.ps1 -Version 1.2.1` EXIT=0
+(evidence tools/_701_prepare.out), run via the PowerShell tool so the preflight-6 suite child
+inherits the deny-ACE-enforcing context. All preflights passed (version consistency; git branch/
+remote; production trust key; authenticated baseline 1.2.0 strictly older than target; changelog
+7 entries; free space); test-suite gate 62/0/0; mandatory win-x64 profile publish; executable
+metadata 1.2.1.0 / x64 PE / embedded production trust configuration; launch smoke test PASSED;
+ZIP byte-identity (single entry). Candidate UNSIGNED at
+E:\ABServers\Deployment\DiskAnalyzer\1.2.1 — 7 files: EXE 66,141,667 bytes SHA-256
+9FC2E0FB…8550E9; ZIP 60,565,665 bytes SHA-256 80332847…127D6; latest.json (UTF-8 no-BOM,
+changelog = exactly the 7 customer bullets, production URLs only, mandatory=false); .sha256
+sidecars; RELEASE-NOTES.md; RELEASE-SUMMARY.json (signed=false staged=false published=false,
+testSuite 62/0/0, gitCommit cb1852b). All hashes independently recomputed and matched. No
+overwriting (fresh candidate directory). STOP boundaries honoured: no signing, no upload, no
+server trigger, no website change, no GitHub release/tag, no gate enablement. Signing is the
+next human-operator action (tools\Sign-PreparedRelease.ps1 -Version 1.2.1, interactive).
 **Native diagnostic findings, legacy manifest compatibility and apply validation — STEP
 69B.2.9.1 (2026-12-22) is COMPLETE (repository corrections, local testing and documentation
 only):** the owner executed the first native READ-ONLY diagnostic against the isolated test host

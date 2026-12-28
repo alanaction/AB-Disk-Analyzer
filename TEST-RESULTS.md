@@ -40,6 +40,39 @@ it (it asserts only that the heading exists and that duplicate increments are re
 around for 1.2.1 by direct section editing (the documented 1.2.0 precedent). Fix belongs to a
 future release-infrastructure phase.
 
+Phase 5 (candidate preparation) COMPLETE — `tools\Prepare-Release.ps1 -Version 1.2.1` **EXIT=0**
+(evidence: tools/_701_prepare.out), run in the Windows PowerShell tool context so the preflight-6
+test-suite child process inherits the deny-ACE-enforcing context:
+- All preflights PASSED: version consistency (1.2.1); git branch development + remote verified;
+  embedded production trust key keyOrigin="prod" fingerprint ffa87ea1…40e6; production baseline
+  1.2.0 cryptographically authenticated and the target strictly newer; changelog section yielded
+  exactly 7 entries; 666,790,277,120 bytes free on the deployment drive.
+- Test-suite gate: **62 passed / 0 failed / 0 skipped**.
+- Publish used the MANDATORY win-x64 profile: ABDiskAnalyzer.exe 66,141,667 bytes; metadata
+  product='AB Disk Analyzer' company='ABServers' file version 1.2.1.0; PE machine x64 (0x8664);
+  embedded production trust configuration present; launch smoke test PASSED (executable launched,
+  stayed alive, stopped by process id); ZIP byte-identity verified — single entry
+  ABDiskAnalyzer.exe (66,141,667 bytes).
+- Candidate assembled at E:\ABServers\Deployment\DiskAnalyzer\1.2.1 — **7 files, UNSIGNED**:
+  - ABDiskAnalyzer-1.2.1.exe — 66,141,667 bytes, SHA-256
+    9FC2E0FB8ED3847362B311F6E7202A9E69E6C137F39FD3CA605EAD04308550E9 (independently
+    recomputed and matched against the sidecar).
+  - ABDiskAnalyzer-1.2.1-win-x64.zip — 60,565,665 bytes, SHA-256
+    8033284786BE509FCB518EBC78FCF98654BE37778A8F292925CCFEE1745127D6 (independently
+    recomputed; entry count 1).
+  - latest.json — 2,409 bytes, SHA-256
+    f4A178E55BAD7CB93383550287A2F751626C95E75D8202C27F5307826B1D3F96 (per RELEASE-SUMMARY);
+    UTF-8 no-BOM, strict-decode OK; changelog array = exactly the 7 customer bullets; production
+    URLs only (https://abservers.com/downloads/disk-analyzer/… and
+    https://abservers.com/tools/disk-analyzer/); mandatory=false.
+  - *.sha256 sidecars (shasum format: lowercase hex + two spaces + exact child name).
+  - RELEASE-NOTES.md — customer-facing; includes the 1.1.0-and-earlier manual-installation note.
+  - RELEASE-SUMMARY.json — signed=false, staged=false, published=false,
+    testSuite="62 passed / 0 failed / 0 skipped", gitCommit cb1852b…, baselineAuthenticated=true.
+No overwriting occurred (the candidate directory did not exist before this run; the tool assembles
+in a hidden staging directory and moves into place only after all validation). Signing, staging and
+publication remain separate, explicitly authorized human-operator steps.
+
 ## STEP 69B.2.9.1 complete — Native diagnostic findings, legacy manifest compatibility and apply validation — 2026-12-22 (CURRENT)
 
 Application version remains 1.2.1 (no increment); development branch only. NO application
