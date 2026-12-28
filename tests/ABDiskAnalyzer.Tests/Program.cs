@@ -23,6 +23,7 @@ Tests.RunTreemap();
 Tests.RunUpdates();
 Tests.RunHierarchy();
 Tests.RunVersionBanner();
+Tests.RunUpdateUi();
 
 TestData.Wipe(); // final cleanup; individual tests recreate what they need
 

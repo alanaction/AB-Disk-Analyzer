@@ -1,6 +1,40 @@
 # PROGRESS.md — AB Disk Analyzer
 
 ## Current phase
+**v1.2.2 Critical Updater UI Hotfix — STEP 71 (2026-12-28, development branch; STOPPED before
+release-candidate preparation).** Real-world v1.2.0→v1.2.1 update testing exposed
+`System.InvalidOperationException: A TwoWay or OneWayToSource binding cannot work on the read-only
+property 'ProgressValue'` at MainViewModel.NotifyUpdateAvailable (UpdateWindow.ShowDialog). Root
+cause: UpdateWindow.xaml bound `ProgressBar.Value="{Binding ProgressValue}"` with no explicit mode;
+WPF defaults ProgressBar.Value to TwoWay and ProgressValue has a private setter (MainWindow.xaml:431
+already carried the precedent fix comment; the XAML binding audit found this was the ONLY instance of
+the defect in the app). Fixes applied: (1) `Value="{Binding ProgressValue, Mode=OneWay}"` — private
+setter and view-model design preserved, no unrelated refactoring. (2) SECOND CRITICAL DEFECT found by
+the new runtime regression test T60 and fixed: `UpdateViewModel.CanUpdateNow` was declared but never
+assigned anywhere in the repository, so `UpdateNowCommand.CanExecute` (CanUpdateNow && !IsBusy) was
+permanently false and the "Update now" button was permanently disabled in 1.2.0/1.2.1 — the whole
+notification→install path was unusable even if the window had opened; the setter now raises command
+states and ShowResult drives CanUpdateNow from the actual outcome. (3) Phase-3 layout defect confirmed
+by measurement and fixed: the horizontal actions row measured 592 px (then 482 px after moving the
+"View release notes" hyperlink into the changelog header row) against 480 px of usable content width
+in the fixed 560 px window — buttons were clipped; the row is now a WrapPanel with trimmed MinWidths,
+so no clipping is possible at any width/state. New permanent runtime regression coverage
+tests/ABDiskAnalyzer.Tests/TestsUpdateUi.cs (T59–T63, 6 tests): real WPF window on a dedicated STA
+thread with production resources — notification opens without binding exception, all four action
+buttons accessible/enabled/unclipped (measured), progress changes render on the real ProgressBar
+through the private setter, dialog closes cleanly, both DarkTheme and LightTheme render. BEFORE-fix
+evidence: tools/_step71_before_fix.out — all six new tests FAIL with the exact production exception;
+AFTER-fix: 68/0 (PowerShell context; T08 environmental in the Bash sandbox only). Version
+1.2.1→1.2.2 applied via tools/Update-Version.ps1 (owner-authorized PATCH; authenticated production
+baseline 1.2.1, signature verified before any field trusted; tools/_step71_prod_baseline.out 24
+checks 0 FAIL). CHANGELOG.md: 3 Fixed entries via tools/Update-Changelog.ps1 (owner-specified
+notification-window line, Update-now-button line, one-time manual upgrade note for 1.2.0/1.2.1
+users). Launch smoke test: window realised "AB Disk Analyzer 1.2.2 — ABServers". Display scaling
+beyond 100% NOT verifiable on this host (recorded honestly; layout is DIP-based and the WrapPanel
+removes the clipping mechanism). Server-integration gate stays DISABLED; the deferred isolated
+Debian installer rollback harness was NOT restarted; no production infrastructure, signing keys,
+signature verification or update trust configuration changed; published 1.2.1 artifacts untouched.
+STOPPED before release-candidate preparation, signing, staging, publication or website change.
 **Native Debian installation failure corrections — STEP 69B.2.7 (2026-12-20, COMPLETE:
 repository corrections, local testing and documentation only).** Application version stays
 1.2.1 (no increment), NO application source modified, development branch only; NO SSH/SCP/

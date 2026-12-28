@@ -1,6 +1,69 @@
 # TEST-RESULTS.md — AB Disk Analyzer
 
-## STEP 70.1 — v1.2.1 production release preparation — 2026-12-28 (CURRENT)
+## STEP 71 — v1.2.2 critical updater UI hotfix — 2026-12-28 (CURRENT)
+
+Real-world v1.2.0→v1.2.1 update testing exposed a production crash in the update notification
+path: `System.InvalidOperationException: A TwoWay or OneWayToSource binding cannot work on the
+read-only property 'ProgressValue' of type 'ABDiskAnalyzer.ViewModels.UpdateViewModel'`,
+terminating at MainViewModel.NotifyUpdateAvailable (UpdateWindow.ShowDialog). Root cause:
+UpdateWindow.xaml bound `ProgressBar.Value="{Binding ProgressValue}"` with no explicit mode;
+WPF binds ProgressBar.Value TwoWay by default and ProgressValue has a private setter. The
+XAML binding audit found this was the ONLY instance of the defect in the application. Fixes:
+explicit `Mode=OneWay` on the binding (private setter and view-model design preserved); a
+SECOND critical defect found by the new regression test and fixed — UpdateViewModel.CanUpdateNow
+was declared but never assigned anywhere in the repository, so UpdateNowCommand.CanExecute was
+permanently false and the "Update now" button was permanently disabled in 1.2.0/1.2.1; a
+Phase-3 layout defect confirmed by measurement and fixed — the actions row measured 592 px
+against 480 px of usable content width in the fixed 560 px window and clipped buttons (row is
+now a WrapPanel with trimmed MinWidths; measured ≤ usable width after the fix). No unrelated
+refactoring; existing verification and security controls unchanged.
+
+Recorded results (all runs on the development workstation, 2026-12-28):
+- `dotnet build ABDiskAnalyzer.slnx -c Release` — **0 warnings, 0 errors**.
+- BEFORE-fix proof: the six new WPF runtime regression tests (T59–T63, T63 executed twice —
+  DarkTheme and LightTheme) all FAIL against the original defective binding with the exact
+  production exception "A TwoWay or OneWayToSource binding cannot work on the read-only
+  property 'ProgressValue'" (evidence: tools/_step71_before_fix.out). The regression tests
+  construct a REAL UpdateWindow on a dedicated STA thread with the production theme resources,
+  exercise actual rendering/layout through dispatcher pumping, and measure the action-button
+  bounds — not static XAML inspection or view-model construction alone. Synthetic data only
+  (abservers.invalid URLs, in-memory manifest); no production downloads, installations or
+  settings changes.
+- Application suite `dotnet run --project tests/ABDiskAnalyzer.Tests -c Release` —
+  **Passed: 68 / Failed: 0 / Skipped: 0** (evidence: tools/_step71_after_fix_pwsh.out), run in
+  the Windows PowerShell tool context. 62 previous tests + 6 new test executions (T59–T63).
+  T08 (Access-denied directory) PASSED in this context; its deny-ACE premise is the documented
+  context-dependent condition recorded throughout this file — in a Bash-tool sandbox run the
+  same build reported 66/1 with T08 as the only failure (evidence: tools/_step71_after_fix.out).
+  T08 was NOT weakened, modified or skipped.
+- T60 additionally proved the second production defect: against committed v1.2.1 source the
+  "Update now" button is permanently disabled (CanUpdateNow never assigned); after the fix it
+  is enabled for an UpdateAvailable outcome and the command state raises on change.
+- T60 measured the actions row: 592 px before the fix (clipped at 480 px usable), fits after
+  the WrapPanel conversion and MinWidth trim. T63 verified both DarkTheme and LightTheme render
+  without binding exceptions. Display scaling beyond 100% is NOT verifiable on this host —
+  recorded honestly; the layout is DIP-based and the WrapPanel removes the clipping mechanism.
+- Version consistency: 1.2.1→1.2.2 applied via tools/Update-Version.ps1 (owner-authorized
+  PATCH; numeric per-segment comparison; authenticated production baseline 1.2.1 with the RSA
+  signature verified BEFORE any field was trusted; stale classification reset on the published-
+  version transition). csproj Version 1.2.2, FileVersion/AssemblyVersion 1.2.2.0; app.manifest
+  assemblyIdentity 1.2.2.0; tools/pending-release.json pendingVersion 1.2.2 / baselineProduction
+  1.2.1. Published v1.2.1 artifacts untouched.
+- Read-only production verification `tools/Test-ProductionRelease.ps1 -ExpectedVersion 1.2.1` —
+  **24 checks, 0 FAIL** (evidence: tools/_step71_prod_baseline.out): production still serves the
+  authenticated 1.2.1 manifest/exe/ZIP; nothing in production was modified.
+- Launch smoke test: published-profile exe reports FileVersion 1.2.2.0; the application window
+  realises with title "AB Disk Analyzer 1.2.2 — ABServers"; process stopped by id (stopped only
+  the process this task started).
+- CHANGELOG.md: 3 Fixed entries added via tools/Update-Changelog.ps1 (owner-specified
+  notification-window line; Update-now-button line; one-time manual upgrade note for users on
+  1.2.0/1.2.1). No drive paths or credential-like strings in any entry.
+- Server-integration gate stays DISABLED; the deferred isolated Debian installer rollback
+  harness was NOT restarted; no production infrastructure, signing keys, signature verification
+  or update trust configuration changed. STOPPED before release-candidate preparation, signing,
+  staging, publication or website modification.
+
+## STEP 70.1 — v1.2.1 production release preparation — 2026-12-28
 
 Application version remains 1.2.1 (no increment); development branch only. NO application source
 modified in this phase (repository reconciliation, release readiness, customer-facing release

@@ -57,7 +57,18 @@
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
-                <TextBlock Grid.Row="0" Text="What's new in this version" Style="{StaticResource LabelSecondary}" Margin="0,0,0,6"/>
+                <Grid Grid.Row="0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0" Text="What's new in this version" Style="{StaticResource LabelSecondary}" Margin="0,0,0,6"/>
+                    <!-- v1.2.2 (STEP 71): moved out of the horizontal actions row — the row
+                         measured 592 px against 480 px of usable width and clipped buttons. -->
+                    <TextBlock Grid.Column="1" VerticalAlignment="Center" Margin="0,0,0,6">
+                        <Hyperlink Click="ReleaseNotes_Click" Foreground="{DynamicResource Brush.AppAccent}">View release notes</Hyperlink>
+                    </TextBlock>
+                </Grid>
                 <ListBox Grid.Row="1" ItemsSource="{Binding Changelog}" BorderThickness="0" Background="Transparent"
                          HorizontalContentAlignment="Stretch" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                     <ListBox.ItemTemplate>
@@ -73,24 +84,26 @@
         <!-- Progress -->
         <StackPanel Grid.Row="3" Margin="0,12,0,0">
             <TextBlock x:Name="StageText" Style="{StaticResource LabelSecondary}" Text="{Binding StageText}" TextWrapping="Wrap"/>
+            <!-- ProgressBar.Value binds TwoWay by default; ProgressValue is engine-owned
+                 (private setter), so the binding must be OneWay (v1.2.2 fix, STEP 71). -->
             <ProgressBar x:Name="ProgressDialog" Height="6" Margin="0,6,0,0" Minimum="0" Maximum="100"
-                         Value="{Binding ProgressValue}" Visibility="Collapsed"/>
+                         Value="{Binding ProgressValue, Mode=OneWay}" Visibility="Collapsed"/>
         </StackPanel>
 
         <!-- Actions -->
-        <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
-            <TextBlock VerticalAlignment="Center" Margin="0,0,12,0">
-                <Hyperlink Click="ReleaseNotes_Click" Foreground="{DynamicResource Brush.AppAccent}">View release notes</Hyperlink>
-            </TextBlock>
-            <Button x:Name="SkipButton" Content="Skip this version" Style="{StaticResource ToolButton}" MinWidth="130" Margin="0,0,8,0"
+        <!-- v1.2.2 (STEP 71): WrapPanel + trimmed MinWidths — the horizontal StackPanel
+             measured 592 px (later 482 px) against 480 px of usable width and clipped the
+             leftmost button. Wrapping guarantees no clipping at any width/DPI/state. -->
+        <WrapPanel Grid.Row="4" HorizontalAlignment="Right" Margin="0,14,0,0">
+            <Button x:Name="SkipButton" Content="Skip this version" Style="{StaticResource ToolButton}" MinWidth="120" Margin="0,0,8,0"
                     Command="{Binding SkipThisVersionCommand}"
                     ToolTip="Only this exact version is suppressed from automatic notifications. Manual checks will still show it."/>
-            <Button x:Name="RemindButton" Content="Remind me later" Style="{StaticResource ToolButton}" MinWidth="130" Margin="0,0,8,0"
+            <Button x:Name="RemindButton" Content="Remind me later" Style="{StaticResource ToolButton}" MinWidth="120" Margin="0,0,8,0"
                     Command="{Binding RemindLaterCommand}"/>
-            <Button x:Name="CancelButton" Content="Cancel" Style="{StaticResource ToolButton}" MinWidth="88" Margin="0,0,8,0"
+            <Button x:Name="CancelButton" Content="Cancel" Style="{StaticResource ToolButton}" MinWidth="84" Margin="0,0,8,0"
                     Command="{Binding CancelCommand}" IsCancel="True"/>
-            <Button x:Name="UpdateButton" Content="Update now" Style="{StaticResource PrimaryButton}" MinWidth="110"
+            <Button x:Name="UpdateButton" Content="Update now" Style="{StaticResource PrimaryButton}" MinWidth="100"
                     Command="{Binding UpdateNowCommand}" IsDefault="True"/>
-        </StackPanel>
+        </WrapPanel>
     </Grid>
 </Window>

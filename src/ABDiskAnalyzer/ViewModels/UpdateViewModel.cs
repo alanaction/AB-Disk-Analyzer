@@ -45,7 +45,7 @@ public sealed class UpdateViewModel : ObservableObject
     public bool IsBusy { get => _isBusy; private set { if (Set(ref _isBusy, value)) RaiseCommandStates(); } }
     public bool HasUpdate { get => _hasUpdate; private set { if (Set(ref _hasUpdate, value)) RaiseCommandStates(); } }
     public string ResultMessage { get => _resultMessage; private set => Set(ref _resultMessage, value); }
-    public bool CanUpdateNow { get => _canUpdateNow; private set => Set(ref _canUpdateNow, value); }
+    public bool CanUpdateNow { get => _canUpdateNow; private set { if (Set(ref _canUpdateNow, value)) RaiseCommandStates(); } }
     public bool CanSkip { get => _canSkip; private set => Set(ref _canSkip, value); }
     public bool CanRemindLater { get => _canRemindLater; private set => Set(ref _canRemindLater, value); }
 
@@ -83,6 +83,11 @@ public sealed class UpdateViewModel : ObservableObject
     {
         Changelog.Clear();
         ResultMessage = result.Message;
+
+        // v1.2.2 fix: CanUpdateNow was never assigned, so UpdateNowCommand.CanExecute was
+        // permanently false and the "Update now" button could never be clicked. Drive it
+        // from the result: only an actual UpdateAvailable outcome offers the action.
+        CanUpdateNow = result.Outcome == UpdateOutcome.UpdateAvailable && result.Manifest is not null;
 
         switch (result.Outcome)
         {
