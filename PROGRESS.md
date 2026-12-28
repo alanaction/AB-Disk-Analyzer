@@ -1120,11 +1120,37 @@ D-008/D-009, PROJECT_SPECIFICATION.md addenda, CHANGELOG.md 1.1.0.
 - (superseded 1.1.0 builds: exe SHA-256 B3A9FB6E… / zip 413D517F… — treemap-geometry build; exe SHA-256 22E04B7C… / zip 6AC0E419… — location-picker drop-down build; exe SHA-256 E5134338… / zip 7F5E208E… — checkbox-legibility build; exe SHA-256 0D156E3F… / zip 82EE29FE… — padding build; exe SHA-256 8DF56325… / zip 06547247… — bar-track-fix build; exe SHA-256 4897E1ED… / zip F0B49FA8… — folder-deletion build, 42/42 UIA; exe SHA-256 E026671F… / zip BAD0C2C2… — menu-legibility build; exe SHA-256 88D68F16… / zip 3C4D4EE8… — treemap-fix build; exe SHA-256 B0FDD15E… — first 1.1.0 build; v1.0.0 artifacts deleted — all hashes remain recorded in TEST-RESULTS.md history)
 
 ## Last successful build
+- 2026-12-28 — `dotnet build ABDiskAnalyzer.slnx -c Release` — 0 warnings, 0 errors (app + tests)
 - 2026-12-20 — `dotnet build ABDiskAnalyzer.slnx -c Release` — 0 warnings, 0 errors (app + tests)
 - Published with `-p:PublishProfile=win-x64` (mandatory — see CLAUDE.md; the uncompressed
   manual single-file build crashes at startup)
 
 ## Next action
+**STEP 70.1 — v1.2.1 production release preparation (2026-12-28, IN PROGRESS).** Scope shift
+per owner instruction: from release-infrastructure development to release preparation (production
+baseline 1.2.0 → target 1.2.1). Phase 1 repository reconciliation is COMPLETE: the three
+uncommitted working-tree files were reviewed and confirmed to be the STEP 69B.2.9.3 corrections
+— tools/Install-IsolatedTestHost.ps1 (+174: installer-identity allow-list for 69B.2.1/2/3+,
+schemaVersion validated by presence, completion-marker object safety, validate-before-mutate
+ordering, state-directory root-ownership enforcement + terminal state verification),
+tools/rollback_harness_stubs.py (+112: chown/chmod changed from pass-through to stat-override-
+aware storage), tools/test_installer_rollback_behavior.py (+519: scenarios S39–S44 — contradictory
+completion evidence, identity/schema refusal, validation precedence, state-dir ownership, exact
+native legacy-recovery reproduction, repeated-recovery archive preservation). Evidence verified
+from the previous session: FULL harness 508/508 checks (tools/_69b29_full_harness.out; the 8
+[FAIL] lines are all intentional failure-injection refusals; 508 = 434 at 69B.2.9.1 + 74 for
+S39–S44), release-automation self-test 184/184, PowerShell parse check OK, py_compile OK,
+production-IP refusal fail-closed EXIT=1, installer plan mode completed with no connection.
+Re-verified in this session (2026-12-28): `dotnet build ABDiskAnalyzer.slnx -c Release` 0
+warnings/0 errors; app suite 61 pass / 1 fail (T08 environmental — an elevated session bypasses
+the deny ACE; the test was NOT weakened). The corrections are committed on development (conventional
+commit; hash reported to the owner). DEFERRED per STEP 70.1 scope, recorded honestly: the full
+69B.2.9.3 harness was NOT re-run under this session's scope — the 508/508 figure is previous-
+session evidence; all remaining 69B isolated-test-infrastructure development is deferred; the full
+installer rollback harness is NOT restarted; all existing tests and safety mechanisms are retained.
+The 135 untracked tools/_*.out evidence files remain untracked per the established convention (no
+such file is tracked in git). No application source modified; version stays 1.2.1; integration gate
+stays DISABLED; no production access in this phase.
 **Native diagnostic findings, legacy manifest compatibility and apply validation — STEP
 69B.2.9.1 (2026-12-22) is COMPLETE (repository corrections, local testing and documentation
 only):** the owner executed the first native READ-ONLY diagnostic against the isolated test host

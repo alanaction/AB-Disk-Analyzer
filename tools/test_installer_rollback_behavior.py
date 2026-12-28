@@ -21,7 +21,10 @@ What is SIMULATED here:
   * system accounts/groups (fakeid/passwd, fakeid/groups files);
   * systemd unit state (enabled/active marker files);
   * POSIX ACLs (fake ACL store — MSYS ACL behaviour is NOT authoritative);
-  * ownership (chown/runuser are no-ops; MSYS cannot enforce them here);
+  * ownership and mode enforcement (chown/chmod update the fakestat override
+    store for SEEDED paths only - STEP 69B.2.9.3 FINDING 3 makes the
+    bootstrap's root-ownership repair OBSERVABLE - and are no-ops for unseeded
+    paths, since MSYS cannot enforce real ownership here);
   * ownership RESTORATION on this platform: Windows Python has no os.chown,
     so the installer's phase-0/0b ownership restoration takes its documented
     CHOWN_AVAILABLE=False path (a note is printed; mode restoration still
@@ -107,7 +110,7 @@ LITERALS = [
 STUB_COMMANDS = [
     "hostname", "systemctl", "useradd", "groupadd", "userdel", "groupdel",
     "gpasswd", "id", "getent", "install", "setfacl", "getfacl", "stat",
-    "chown", "runuser", "setpriv", "openssl", "python3",
+    "chown", "chmod", "runuser", "setpriv", "openssl", "python3",
 ]
 
 STATE_FILES = [
@@ -298,6 +301,20 @@ class Workspace:
         # ENOENT on the missing parent - an artifact of harness infidelity,
         # not of the bootstrap.
         (self.root / "var" / "tmp").mkdir(parents=True)
+        # STEP 69B.2.9.3 FINDING 3: apply validation now REQUIRES an existing
+        # installer state directory to be root-owned BEFORE any mutation, and
+        # ensure_state_dir verifies the end-state ownership/mode. The chown
+        # stub is a no-op, so a state directory created by a harness run would
+        # be reported non-root by the REAL MSYS stat on subsequent runs (a
+        # harness-infidelity artifact, exactly like the /var/tmp one above);
+        # seed the stat override store CENTRALLY so every workspace reports the
+        # real-host shape (root:root 0700) for the state directory - the same
+        # established mechanism used for residual-staging attribution. Scenarios
+        # that intentionally test a different shape (S36 0755, S42 non-root)
+        # overwrite this seed per-scenario.
+        _seed_stat_override(self, (self.root / "var" / "lib" /
+                                   "ab-disk-analyzer-installer").as_posix(),
+                            "0", "0", "700", "root", "root")
         self.bootstrap_path = (self.ws / "bootstrap.sh").as_posix()
         write_text(self.bootstrap_path, relocate(bootstrap_text, self.hr))
         self._write_stubs()
@@ -2725,11 +2742,22 @@ def s37_apply_validation_gate(ws, rep):
         rep.add(sid, "create-once-logged", G,
                 "PRESERVED UNTOUCHED" in out, "")
 
-    # 6. Legacy PARTIAL attribution -> apply succeeds; the partial
-    #    attribution is NOT discarded (the create-once archive stays the
-    #    empty fixture; the classification names the partial state).
+    # 6. Legacy PARTIAL attribution. The successful applies of sections 4/5
+    #    left the apply-complete marker behind, so a LEGACY manifest at this
+    #    point is contradictory completion evidence: the corrected contract
+    #    (STEP 69B.2.9.3 FINDING 1) REFUSES apply before any mutation. With
+    #    the marker deliberately removed, the SAME partial manifest enters
+    #    the controlled recovery path and the partial attribution is NOT
+    #    discarded (the create-once archive stays the empty fixture; the
+    #    classification names the partial state).
     dump(_legacy_manifest_doc(
         filled={"filesInstalled": ["/opt/abservers/scripts/x.py"]}))
+    rc, out = ws.run("apply")
+    rep.add(sid, "partial-legacy-plus-marker-refused", G,
+            rc != 0 and "contradictory completion evidence" in out,
+            "rc=%d (the marker written by the completed apply makes the "
+            "legacy manifest contradictory)" % rc)
+    os.unlink(str(state_dir / "apply-complete"))
     rc, out = ws.run("apply")
     rep.add(sid, "partial-legacy-apply-rc0", G, rc == 0, "rc=%d" % rc)
     if rc == 0:
@@ -2796,6 +2824,481 @@ def s38_legacy_residual_preservation(ws, rep):
     rep.add(sid, "repeated-apply-still-preserves", G, legacy_res.is_dir(), "")
 
 
+# --------------------------------------------- STEP 69B.2.9.3 scenarios
+def s39_contradictory_completion_evidence(ws, rep):
+    """STEP 69B.2.9.3 FINDING 1: contradictory completion evidence is now
+    evaluated CONSISTENTLY by the read-only status diagnostic AND by apply.
+    A recognised LEGACY manifest plus an apply-complete marker is contradictory
+    (the legacy builder never wrote the marker): status reports axis B UNKNOWN
+    and apply REFUSES before any mutation - empty attribution arrays alone NEVER
+    establish a safe recovery. Positive control: removing the marker unlocks the
+    controlled LEGACY-RECOVERY path, proving the refusal is caused by the
+    contradiction and not by the (valid) legacy schema itself."""
+    sid = "S39"
+    ws.build_stage()
+    state_dir = ws.root / "var" / "lib" / "ab-disk-analyzer-installer"
+    state_dir.mkdir(parents=True)
+    mpath = state_dir / "manifest.json"
+    marker = state_dir / "apply-complete"
+    pre = state_dir / "manifest-preapply.json"
+    # An ATTRIBUTABLE residual is seeded so every refusal can be proven to
+    # happen BEFORE residual reconciliation.
+    residual = _seed_residual_stage(ws, "ab-di-stage-20261220114028",
+                                    shape=True, stat_uid="0", marker=True)
+    fp_before = _dir_fingerprint(residual)
+
+    def dump(doc):
+        write_text(mpath, json.dumps(doc, indent=2, sort_keys=True))
+
+    # 1. Legacy EMPTY attribution + completion marker -> apply REFUSES;
+    #    status and apply agree (both fail closed on the contradiction).
+    dump(_empty_attribution_manifest())
+    write_text(marker, "completedUtc=2026-12-20T11:40:28Z\nmode=apply\n")
+    sha_legacy = sha256_file(str(mpath))
+    rc, out = ws.run("apply")
+    rep.add(sid, "legacy-empty-plus-marker-refused", G,
+            rc != 0 and "contradictory completion evidence" in out,
+            "rc=%d" % rc)
+    rep.add(sid, "contradiction-refusal-preserves-residual", G,
+            residual.exists() and _dir_fingerprint(residual) == fp_before,
+            "the refused apply never reconciled the residual staging dir")
+    rep.add(sid, "contradiction-refusal-no-archive", G, not pre.exists(),
+            "no preserved-manifest archive was created")
+    rep.add(sid, "contradiction-refusal-manifest-unchanged", G,
+            sha256_file(str(mpath)) == sha_legacy,
+            "the legacy manifest is byte-identical after the refusal")
+    rc2, out2 = ws.run("status")
+    rep.add(sid, "status-agrees-contradiction-unknown", G,
+            rc2 == 1 and "STATUS: UNKNOWN" in out2, "rc=%d" % rc2)
+
+    # 2. Legacy PARTIAL attribution + completion marker -> the same refusal
+    #    (partial attribution is never silently discarded to force a
+    #    classification through).
+    dump(_legacy_manifest_doc(
+        filled={"filesInstalled": ["/opt/abservers/scripts/x.py"]}))
+    sha_partial = sha256_file(str(mpath))
+    rc, out = ws.run("apply")
+    rep.add(sid, "legacy-partial-plus-marker-refused", G,
+            rc != 0 and "contradictory completion evidence" in out,
+            "rc=%d" % rc)
+    rep.add(sid, "partial-contradiction-manifest-unchanged", G,
+            sha256_file(str(mpath)) == sha_partial, "")
+    rep.add(sid, "partial-contradiction-residual-preserved", G,
+            residual.exists() and _dir_fingerprint(residual) == fp_before, "")
+
+    # 3. Positive control: restore the EMPTY legacy document (sub-scenario 2
+    #    left a partial-attribution one behind), remove the marker -> the SAME
+    #    legacy schema now enters the controlled recovery path (apply succeeds;
+    #    the attributable residual IS reconciled; the original manifest is
+    #    archived create-once).
+    dump(_empty_attribution_manifest())
+    sha_legacy = sha256_file(str(mpath))
+    os.unlink(str(marker))
+    rc, out = ws.run("apply")
+    rep.require(sid, "marker-removed-recovery-succeeds", G, rc == 0,
+                "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    rep.add(sid, "marker-removed-legacy-recovery", G,
+            "installation classification: LEGACY-RECOVERY" in out, "")
+    rep.add(sid, "marker-removed-residual-reconciled", G,
+            not residual.exists(),
+            "with the contradiction resolved the attributable residual is "
+            "reconciled exactly as before")
+    rep.add(sid, "marker-removed-archive-byte-identical", G,
+            pre.is_file() and sha256_file(str(pre)) == sha_legacy, "")
+
+
+def s40_manifest_identity_schema_refusals(ws, rep):
+    """STEP 69B.2.9.3 FINDING 1: the installer identity is now validated
+    against the KNOWN installer identifier set (the exact strings this family
+    has actually written: 69B.2.1 / 69B.2.2 / 69B.2.3+); an explicit JSON null
+    schemaVersion is rejected (validation is on key PRESENCE, never on
+    truthiness); an unsafe completion-marker object (symlink / non-regular
+    file) fails closed. Backward compatibility is proven positively: manifests
+    claiming the historical 69B.2.1 / 69B.2.2 identities with the verified
+    18-key legacy schema are still recognised, and the 69B.2.1 one recovers
+    end-to-end through apply."""
+    sid = "S40"
+    ws.build_stage()
+    state_dir = ws.root / "var" / "lib" / "ab-disk-analyzer-installer"
+    state_dir.mkdir(parents=True)
+    mpath = state_dir / "manifest.json"
+    pre = state_dir / "manifest-preapply.json"
+    residual = _seed_residual_stage(ws, "ab-di-stage-20261220114028",
+                                    shape=True, stat_uid="0", marker=True)
+    fp_before = _dir_fingerprint(residual)
+
+    def dump(doc):
+        write_text(mpath, json.dumps(doc, indent=2, sort_keys=True))
+
+    # 1. Foreign installer identity -> apply REFUSES (shared structural
+    #    validation); the validator detail names the offending identity.
+    doc = _empty_attribution_manifest()
+    doc["installer"] = "Install-IsolatedTestHost.ps1 (STEP 99B.9.9)"
+    dump(doc)
+    sha = sha256_file(str(mpath))
+    rc, out = ws.run("apply")
+    rep.add(sid, "foreign-installer-identity-refused", G,
+            rc != 0
+            and "installer identity is not a known installer identifier" in out,
+            "rc=%d" % rc)
+    rep.add(sid, "foreign-installer-refusal-preserves-residual", G,
+            residual.exists() and _dir_fingerprint(residual) == fp_before, "")
+    rep.add(sid, "foreign-installer-refusal-manifest-unchanged", G,
+            sha256_file(str(mpath)) == sha, "")
+    rc2, out2 = ws.run("status")
+    rep.add(sid, "foreign-installer-status-unknown", G,
+            rc2 == 1 and "STATUS: UNKNOWN" in out2, "rc=%d" % rc2)
+
+    # 2. Explicit JSON null schemaVersion -> REFUSED. Before 69B.2.9.3 the
+    #    truthiness check let null pass silently; validation is fail-closed on
+    #    key PRESENCE, never on truthiness.
+    doc2 = _current_manifest_doc()
+    doc2["schemaVersion"] = None
+    dump(doc2)
+    rc, out = ws.run("apply")
+    rep.add(sid, "null-schema-version-refused", G,
+            rc != 0 and "invalid schemaVersion value" in out, "rc=%d" % rc)
+    rep.add(sid, "null-schema-version-residual-preserved", G,
+            residual.exists() and _dir_fingerprint(residual) == fp_before, "")
+
+    # 3. Unsafe completion-marker object (a DIRECTORY at the marker path -
+    #    lexists detects it; a symlink variant is platform-dependent on MSYS
+    #    and is covered by the shared validator's own logic) -> the shared
+    #    validator flags the unsafe object and apply REFUSES.
+    dump(_empty_attribution_manifest())
+    (state_dir / "apply-complete").mkdir()
+    rc, out = ws.run("apply")
+    rep.add(sid, "unsafe-marker-object-refused", G,
+            rc != 0 and "unsafe object" in out, "rc=%d" % rc)
+    rep.add(sid, "unsafe-marker-residual-preserved", G,
+            residual.exists() and _dir_fingerprint(residual) == fp_before, "")
+    (state_dir / "apply-complete").rmdir()
+
+    # 4. Positive control A: the historical 69B.2.1 / 69B.2.2 identities with
+    #    the verified 18-key legacy schema are RECOGNISED (status) - backward
+    #    compatibility with legitimate known historical manifest formats is
+    #    preserved.
+    doc3 = _empty_attribution_manifest()
+    for ident in ("Install-IsolatedTestHost.ps1 (STEP 69B.2.1)",
+                  "Install-IsolatedTestHost.ps1 (STEP 69B.2.2)"):
+        doc3["installer"] = ident
+        dump(doc3)
+        rc, out = ws.run("status")
+        rep.add(sid, "historical-identity-recognised-%s"
+                % ident.split("(")[1].split(")")[0].replace(".", ""), G,
+                rc == 1
+                and "STATUS-AXIS-B (installation completion): "
+                    "INTERRUPTED-BEFORE-ATTRIBUTION" in out,
+                "rc=%d (legacy schema + known identity: recognised, not "
+                "UNKNOWN)" % rc)
+
+    # 5. Positive control B: the 69B.2.1-identity legacy manifest recovers
+    #    END-TO-END through apply (the identity allow-list never blocks a
+    #    legitimate historical format).
+    doc3["installer"] = "Install-IsolatedTestHost.ps1 (STEP 69B.2.1)"
+    dump(doc3)
+    sha3 = sha256_file(str(mpath))
+    rc, out = ws.run("apply")
+    rep.require(sid, "historical-identity-recovery-rc0", G, rc == 0,
+                "rc=%d" % rc)
+    if rc == 0:
+        rep.add(sid, "historical-identity-legacy-recovery", G,
+                "installation classification: LEGACY-RECOVERY" in out, "")
+        rep.add(sid, "historical-identity-archive-byte-identical", G,
+                pre.is_file() and sha256_file(str(pre)) == sha3, "")
+
+
+def s41_validation_before_reconciliation(ws, rep):
+    """STEP 69B.2.9.3 FINDING 2: EVERY applicable read-only validation now
+    completes BEFORE any installation mutation (apart from the necessary
+    concurrency lock). Each refusal below is seeded with an otherwise
+    ATTRIBUTABLE residual staging directory to prove the ordering: the residual
+    survives byte-identical, no preserved-manifest archive is created and the
+    manifest is untouched. A clean positive control then reconciles the
+    residual, proving the refusals are caused by the unresolved evidence and
+    not by the residual itself."""
+    sid = "S41"
+    ws.build_stage()
+    state_dir = ws.root / "var" / "lib" / "ab-disk-analyzer-installer"
+    state_dir.mkdir(parents=True)
+    mpath = state_dir / "manifest.json"
+    pre = state_dir / "manifest-preapply.json"
+    residual = _seed_residual_stage(ws, "ab-di-stage-20261220114028",
+                                    shape=True, stat_uid="0", marker=True)
+    fp_before = _dir_fingerprint(residual)
+    write_text(mpath, json.dumps(_empty_attribution_manifest(), indent=2,
+                                 sort_keys=True))
+    sha_manifest = sha256_file(str(mpath))
+
+    # 1. Unresolved recovery evidence + an otherwise attributable residual
+    #    -> apply REFUSES; the residual is NOT reconciled.
+    ev = state_dir / "recovery-evidence-20261220T114028Z.txt"
+    write_text(ev, "ROLLBACK FAILURE EVIDENCE\nexitCode: 1\n")
+    rc, out = ws.run("apply")
+    rep.add(sid, "recovery-evidence-refuses-apply", G,
+            rc != 0 and "unresolved recovery evidence present" in out,
+            "rc=%d" % rc)
+    rep.add(sid, "evidence-refusal-preserves-residual", G,
+            residual.exists() and _dir_fingerprint(residual) == fp_before,
+            "validation precedes residual reconciliation")
+    rep.add(sid, "evidence-refusal-no-archive", G, not pre.exists(), "")
+    rep.add(sid, "evidence-refusal-manifest-unchanged", G,
+            sha256_file(str(mpath)) == sha_manifest, "")
+    os.unlink(str(ev))
+
+    # 2. Non-empty rollback-failure log + an otherwise attributable residual
+    #    -> apply REFUSES; the residual survives.
+    rf = state_dir / "rollback-failures"
+    write_text(rf, "2026-12-20T11:40:28Z rollback failed: unit foo\n")
+    rc, out = ws.run("apply")
+    rep.add(sid, "rollback-failures-refuse-apply", G,
+            rc != 0 and "unresolved rollback failures recorded" in out,
+            "rc=%d" % rc)
+    rep.add(sid, "rollback-failure-refusal-preserves-residual", G,
+            residual.exists() and _dir_fingerprint(residual) == fp_before, "")
+    rep.add(sid, "rollback-failure-refusal-no-archive", G, not pre.exists(), "")
+    os.unlink(str(rf))
+
+    # 3. Unsafe preserved-manifest archive object (a DIRECTORY at the
+    #    manifest-preapply.json path) + an otherwise attributable residual
+    #    -> apply REFUSES; the residual survives.
+    pre.mkdir()
+    rc, out = ws.run("apply")
+    rep.add(sid, "unsafe-archive-object-refused", G,
+            rc != 0
+            and "manifest-preapply.json is a symlink or not a regular file"
+                in out,
+            "rc=%d" % rc)
+    rep.add(sid, "unsafe-archive-refusal-preserves-residual", G,
+            residual.exists() and _dir_fingerprint(residual) == fp_before, "")
+    pre.rmdir()
+
+    # 4. Positive control: everything resolved -> apply succeeds; the
+    #    attributable residual IS reconciled; the archive is created.
+    rc, out = ws.run("apply")
+    rep.require(sid, "clean-apply-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    rep.add(sid, "clean-apply-reconciles-residual", G, not residual.exists(), "")
+    rep.add(sid, "clean-apply-archive-byte-identical", G,
+            pre.is_file() and sha256_file(str(pre)) == sha_manifest,
+            "the original legacy manifest is preserved before overwrite")
+
+
+def s42_state_dir_ownership_enforcement(ws, rep):
+    """STEP 69B.2.9.3 FINDING 3: the status diagnostic states that an
+    authorised apply REPAIRS the state directory shape; this scenario proves
+    the implementation honours that statement. (a) A NON-ROOT-OWNED state
+    directory makes apply REFUSE before any mutation (root ownership is
+    VERIFIED, never assumed) while the read-only status reports the shape
+    warning without changing it; (b) the positively validated root-owned shape
+    enters the controlled recovery, and ensure_state_dir establishes and then
+    VERIFIES the end-state root:root 0700 BEFORE the archive / reconciliation
+    / installation phases."""
+    sid = "S42"
+    ws.build_stage()
+    state_dir = ws.root / "var" / "lib" / "ab-disk-analyzer-installer"
+    state_dir.mkdir(parents=True)
+    mpath = state_dir / "manifest.json"
+    pre = state_dir / "manifest-preapply.json"
+    residual = _seed_residual_stage(ws, "ab-di-stage-20261220114028",
+                                    shape=True, stat_uid="0", marker=True)
+    fp_before = _dir_fingerprint(residual)
+    write_text(mpath, json.dumps(_empty_attribution_manifest(), indent=2,
+                                 sort_keys=True))
+    sha_manifest = sha256_file(str(mpath))
+    sd = state_dir.as_posix()
+
+    # (a) Non-root-owned state directory -> apply REFUSES before any
+    #     mutation; status reports the shape warning, changing nothing.
+    _seed_stat_override(ws, sd, "1000", "1000", "755", "abdeploy", "abdeploy")
+    rc, out = ws.run("apply")
+    rep.add(sid, "non-root-state-dir-refused", G,
+            rc != 0 and "is not root-owned" in out, "rc=%d" % rc)
+    rep.add(sid, "non-root-refusal-preserves-residual", G,
+            residual.exists() and _dir_fingerprint(residual) == fp_before, "")
+    rep.add(sid, "non-root-refusal-no-archive", G, not pre.exists(), "")
+    rep.add(sid, "non-root-refusal-manifest-unchanged", G,
+            sha256_file(str(mpath)) == sha_manifest, "")
+    rc2, out2 = ws.run("status")
+    rep.add(sid, "status-reports-non-root-shape-warning", G,
+            "state directory shape is 'abdeploy:abdeploy 755'" in out2, "")
+    ov = _read_stat_override(ws, sd)
+    rep.add(sid, "status-leaves-non-root-shape-unchanged", G,
+            ov is not None and ov[0] == "1000" and ov[2] == "755",
+            "the read-only diagnostic never repairs ownership")
+
+    # (b) Root-owned 0755 shape (the observed native shape) -> apply
+    #     succeeds; ensure_state_dir repairs the mode to 0700 BEFORE the
+    #     archive / reconciliation / installation phases, and the end-state
+    #     ownership/mode is VERIFIED (the store-aware chown/chmod stubs make
+    #     the repair observable).
+    _seed_stat_override(ws, sd, "0", "0", "755", "root", "root")
+    rc, out = ws.run("apply")
+    rep.require(sid, "root-shape-recovery-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    rep.add(sid, "root-shape-legacy-recovery", G,
+            "installation classification: LEGACY-RECOVERY" in out, "")
+    ov = _read_stat_override(ws, sd)
+    rep.add(sid, "state-dir-repaired-to-0700", G,
+            ov is not None and ov[0] == "0" and ov[1] == "0"
+            and ov[2] == "700" and ov[3] == "root" and ov[4] == "root",
+            "end-state ownership/mode verified: %s"
+            % (" ".join(ov) if ov else "none"))
+    rep.add(sid, "root-shape-residual-reconciled", G, not residual.exists(), "")
+    rep.add(sid, "root-shape-archive-byte-identical", G,
+            pre.is_file() and sha256_file(str(pre)) == sha_manifest, "")
+    rep.add(sid, "root-shape-final-manifest-current", G, _final_doc_ok(mpath),
+            "")
+
+
+def s43_native_legacy_recovery_scenario(ws, rep):
+    """STEP 69B.2.9.3: the EXACT state observed on ABServers-Release-Test by
+    the STEP 69B.2.9.2 native read-only diagnostic - root:root 0755 state
+    directory; legacy 18-key manifest with ALL 13 attribution arrays EMPTY; NO
+    apply-complete marker; marker-less legacy residual staging directory
+    ab-di-stage-20261220114028. The full lifecycle is proven end to end:
+    status reproduces the observed verdicts (axis A CLEAN, axis B
+    INTERRUPTED-BEFORE-ATTRIBUTION, exit 1, residual found/not attributable,
+    shape warning reported-only); the authorised apply recovers
+    (LEGACY-RECOVERY, state directory repaired to 0700, the marker-less legacy
+    residual PRESERVED - attribution is never weakened, archive byte-identical,
+    final manifest CURRENT); status then reports CONSISTENT."""
+    sid = "S43"
+    ws.build_stage()
+    state_dir = ws.root / "var" / "lib" / "ab-disk-analyzer-installer"
+    state_dir.mkdir(parents=True)
+    mpath = state_dir / "manifest.json"
+    pre = state_dir / "manifest-preapply.json"
+    sd = state_dir.as_posix()
+    # The observed native shape: root:root 0755.
+    _seed_stat_override(ws, sd, "0", "0", "755", "root", "root")
+    write_text(mpath, json.dumps(_empty_attribution_manifest(), indent=2,
+                                 sort_keys=True))
+    sha_legacy = sha256_file(str(mpath))
+    # The observed marker-less legacy residual (predates 69B.2.8 attribution).
+    legacy_res = _seed_residual_stage(ws, "ab-di-stage-20261220114028",
+                                      shape=True, stat_uid="0", marker=False)
+    fp_before = _dir_fingerprint(legacy_res)
+
+    # 1. Status reproduces the observed native diagnostic verdicts.
+    rc, out = ws.run("status")
+    rep.add(sid, "status-axis-a-clean", G,
+            rc == 1 and "STATUS-AXIS-A (recovery consistency): CLEAN" in out,
+            "rc=%d" % rc)
+    rep.add(sid, "status-axis-b-interrupted", G,
+            "STATUS-AXIS-B (installation completion): "
+            "INTERRUPTED-BEFORE-ATTRIBUTION" in out, "")
+    rep.add(sid, "status-residual-census", G,
+            "residual transfer-staging directories: 1 found, "
+            "0 attributable" in out, "")
+    rep.add(sid, "status-shape-warning-reported", G,
+            "state directory shape is 'root:root 755'" in out,
+            "reported only - never changed by the read-only diagnostic")
+    ov = _read_stat_override(ws, sd)
+    rep.add(sid, "status-leaves-shape-unchanged", G,
+            ov is not None and ov[2] == "755", "")
+
+    # 2. The authorised apply recovers the observed state.
+    rc, out = ws.run("apply")
+    rep.require(sid, "native-apply-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    rep.add(sid, "native-legacy-recovery-classification", G,
+            "installation classification: LEGACY-RECOVERY" in out, "")
+    ov = _read_stat_override(ws, sd)
+    rep.add(sid, "native-state-dir-repaired-to-0700", G,
+            ov is not None and ov[0] == "0" and ov[1] == "0"
+            and ov[2] == "700" and ov[3] == "root" and ov[4] == "root",
+            "end-state ownership/mode verified: %s"
+            % (" ".join(ov) if ov else "none"))
+    rep.add(sid, "native-legacy-residual-preserved", G, legacy_res.is_dir(),
+            "the marker-less legacy residual predates attribution; it is "
+            "never deleted on suspicion")
+    rep.add(sid, "native-legacy-residual-contents-untouched", G,
+            _dir_fingerprint(legacy_res) == fp_before,
+            "the residual directory contents are byte-identical")
+    rep.add(sid, "native-archive-byte-identical", G,
+            pre.is_file() and sha256_file(str(pre)) == sha_legacy,
+            "the original legacy manifest is preserved before overwrite")
+    rep.add(sid, "native-final-manifest-current", G, _final_doc_ok(mpath),
+            "installationComplete=true + schemaVersion=2 + host identity")
+
+    # 3. Status now reports CONSISTENT.
+    rc2, out2 = ws.run("status")
+    rep.add(sid, "status-consistent-after-recovery", G, rc2 == 0
+            and "STATUS: CONSISTENT" in out2, "rc=%d" % rc2)
+
+
+def s44_repeated_recovery_archive_preservation(ws, rep):
+    """STEP 69B.2.9.3: refused apply attempts preserve ALL existing
+    installation state (a refused apply adds NOTHING to the state directory -
+    not even the transient lock, which lives under the staging tmp root) and
+    repeated successful recoveries preserve the original archive create-once:
+    apply #1 archives the legacy fixture byte-identically; apply #2 classifies
+    REINSTALL and logs PRESERVED UNTOUCHED without overwriting the archive."""
+    sid = "S44"
+    ws.build_stage()
+    state_dir = ws.root / "var" / "lib" / "ab-disk-analyzer-installer"
+    state_dir.mkdir(parents=True)
+    mpath = state_dir / "manifest.json"
+    marker = state_dir / "apply-complete"
+    pre = state_dir / "manifest-preapply.json"
+    write_text(mpath, json.dumps(_empty_attribution_manifest(), indent=2,
+                                 sort_keys=True))
+    sha_legacy = sha256_file(str(mpath))
+
+    # 1. A REFUSED apply (contradictory completion evidence) adds NOTHING to
+    #    the state directory - the listing is identical before and after.
+    write_text(marker, "completedUtc=2026-12-20T11:40:28Z\nmode=apply\n")
+    listing_before = sorted(os.listdir(str(state_dir)))
+    rc, out = ws.run("apply")
+    rep.add(sid, "refused-apply-contradiction", G,
+            rc != 0 and "contradictory completion evidence" in out,
+            "rc=%d" % rc)
+    listing_after = sorted(os.listdir(str(state_dir)))
+    rep.add(sid, "refused-apply-adds-no-state-files", G,
+            listing_after == listing_before,
+            "before=%s after=%s" % (listing_before, listing_after))
+    rep.add(sid, "refused-apply-no-archive", G, not pre.exists(), "")
+    rep.add(sid, "refused-apply-manifest-unchanged", G,
+            sha256_file(str(mpath)) == sha_legacy, "")
+    os.unlink(str(marker))
+
+    # 2. Apply #1 (marker removed): the controlled recovery archives the
+    #    legacy fixture byte-identically.
+    rc, out = ws.run("apply")
+    rep.require(sid, "first-apply-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc != 0:
+        print(out[-3000:])
+        return
+    rep.add(sid, "first-apply-legacy-recovery", G,
+            "installation classification: LEGACY-RECOVERY" in out, "")
+    rep.add(sid, "first-apply-archive-byte-identical", G,
+            pre.is_file() and sha256_file(str(pre)) == sha_legacy, "")
+    sha_archive = sha256_file(str(pre))
+
+    # 3. Apply #2: REINSTALL; the preserved original is PRESERVED UNTOUCHED -
+    #    the create-once archive is never overwritten by a later attempt.
+    rc, out = ws.run("apply")
+    rep.add(sid, "second-apply-rc0", G, rc == 0, "rc=%d" % rc)
+    if rc == 0:
+        rep.add(sid, "second-apply-reinstall-classification", G,
+                "installation classification: REINSTALL" in out, "")
+        rep.add(sid, "second-apply-archive-preserved", G,
+                pre.is_file() and sha256_file(str(pre)) == sha_archive,
+                "the only preserved original manifest survives untouched")
+        rep.add(sid, "second-apply-create-once-logged", G,
+                "PRESERVED UNTOUCHED" in out, "")
+
+
 SCENARIOS = [
     ("S1", "clean install -> rollback -> repeated rollback -> cleanup", s1_clean_lifecycle),
     ("S2", "install over pre-existing files/identities/units", s2_install_over_preexisting),
@@ -2835,6 +3338,12 @@ SCENARIOS = [
     ("S36", "legacy 18-key (e06541f) manifest status semantics: recognition, INTERRUPTED-BEFORE-ATTRIBUTION, partial attribution, foreign host / malformed array / contradictory marker / unknown schemaVersion all UNKNOWN, 0755 shape reported-only, read-only fidelity (STEP 69B.2.9.1)", s36_legacy_manifest_status),
     ("S37", "shared validation gate: apply refuses malformed / foreign-host / unknown-schema manifests BEFORE any mutation (residual survives); valid legacy enters controlled recovery; partial attribution preserved; create-once archive across repeated recovery (STEP 69B.2.9.1)", s37_apply_validation_gate),
     ("S38", "legacy marker-less residual staging directory preserved through status AND apply; attribution never weakened; validated recovery succeeds around it (STEP 69B.2.9.1)", s38_legacy_residual_preservation),
+    ("S39", "contradictory completion evidence (legacy manifest + apply-complete marker): apply and status agree - refuse; marker removal unlocks recovery (STEP 69B.2.9.3)", s39_contradictory_completion_evidence),
+    ("S40", "manifest identity/schema refusals: foreign installer identity, explicit null schemaVersion, unsafe marker object; historical 69B.2.1/69B.2.2 identities still recognised and recover end-to-end (STEP 69B.2.9.3)", s40_manifest_identity_schema_refusals),
+    ("S41", "validation-before-mutation ordering: unresolved recovery evidence / rollback-failure log / unsafe archive object each refuse apply with the attributable residual preserved untouched (STEP 69B.2.9.3)", s41_validation_before_reconciliation),
+    ("S42", "state directory ownership enforcement: non-root-owned state dir refused before any mutation (status reports shape, changes nothing); root-owned 0755 shape repaired to verified 0700 before archive/reconciliation (STEP 69B.2.9.3)", s42_state_dir_ownership_enforcement),
+    ("S43", "exact observed native legacy recovery scenario (69B.2.9.2 diagnostic state) reproduced end-to-end: status verdicts, apply recovery, residual preserved, archive byte-identical, CONSISTENT after (STEP 69B.2.9.3)", s43_native_legacy_recovery_scenario),
+    ("S44", "repeated recovery: refused apply adds nothing to the state directory; second successful apply logs PRESERVED UNTOUCHED and the create-once archive survives (STEP 69B.2.9.3)", s44_repeated_recovery_archive_preservation),
 ]
 
 OUTSTANDING = [

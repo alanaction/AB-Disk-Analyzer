@@ -779,7 +779,114 @@ def cmd_getfacl(args):
 
 
 def cmd_passthrough(args):
-    """runuser/setpriv/chown: accept and succeed without real privilege change."""
+    """runuser/setpriv: accept and succeed without real privilege change.
+    (chown/chmod used to pass through here as well; STEP 69B.2.9.3 makes them
+    store-aware below so the bootstrap's ownership/mode repair becomes
+    observable to subsequent `stat` calls.)"""
+    return 0
+
+
+def _name_to_uid(name):
+    """Harness ownership convention: the literal name "root" maps to uid/gid 0;
+    every other named owner/group is the non-root placeholder uid/gid 1000
+    used throughout the scenario seeding (the real MSYS stat cannot express
+    these, which is exactly why the override store exists)."""
+    return "0" if name == "root" else "1000"
+
+
+def _rewrite_stat_override(path, uid=None, gid=None, mode=None,
+                           owner=None, group=None):
+    """Update the fakestat override for `path` IN PLACE when that path HAS a
+    seeded override (STEP 69B.2.9.3). Returns True when the store was updated.
+    Paths without an override are untouched - the historical no-op behaviour
+    for them is preserved exactly (MSYS cannot enforce real ownership here,
+    and seeding remains the scenario author's explicit choice)."""
+    ov = _stat_override_store(path)
+    if not os.path.exists(ov):
+        return False
+    try:
+        with open(ov, "r", encoding="utf-8") as f:
+            toks = f.read().split()
+    except OSError:
+        return False
+    if len(toks) != 5:
+        return False
+    u, g, m, o, gr = toks
+    if uid is not None:
+        u = uid
+    if gid is not None:
+        g = gid
+    if mode is not None:
+        m = mode
+    if owner is not None:
+        o = owner
+    if group is not None:
+        gr = group
+    try:
+        with open(ov, "w", encoding="utf-8", newline="\n") as f:
+            f.write(" ".join([u, g, m, o, gr]) + "\n")
+    except OSError:
+        return False
+    return True
+
+
+def cmd_chown(args):
+    """chown substitute (STEP 69B.2.9.3 FINDING 3): apply the ownership change
+    to the fakestat override store when the target path HAS a seeded override,
+    so the bootstrap's root-ownership repair (ensure_state_dir /
+    REQUESTS_DIR / key material) is OBSERVABLE to subsequent `stat -c` calls -
+    the harness can then prove that apply actually repairs the state directory
+    shape rather than merely claiming to. Paths without a seeded override keep
+    the historical no-op success behaviour. Argument shapes exercised by the
+    bootstrap: chown <owner>[:<group>] <path...>."""
+    spec = None
+    paths = []
+    for a in args:
+        if a.startswith("-"):
+            continue
+        if spec is None:
+            spec = a
+        else:
+            paths.append(a)
+    if spec is not None:
+        if ":" in spec:
+            own, grp = spec.split(":", 1)
+        else:
+            own, grp = spec, None
+        for p in paths:
+            _rewrite_stat_override(
+                p,
+                uid=_name_to_uid(own) if own else None,
+                owner=own or None,
+                gid=_name_to_uid(grp) if grp else None,
+                group=grp or None)
+    return 0
+
+
+def cmd_chmod(args):
+    """chmod substitute (STEP 69B.2.9.3 FINDING 3): same store-update
+    discipline as cmd_chown - a numeric mode updates the seeded override for
+    that path; symbolic or unparseable modes and unseeded paths are accepted
+    as no-ops (the bootstrap only uses numeric modes such as 0700/0600/0644).
+    Argument shapes exercised: chmod <mode> <path...>."""
+    mode = None
+    paths = []
+    for a in args:
+        if a.startswith("-"):
+            continue
+        if mode is None:
+            mode = a
+        else:
+            paths.append(a)
+    norm = None
+    if mode is not None:
+        try:
+            norm = "%o" % int(mode, 8)
+        except ValueError:
+            norm = None
+    if norm is not None:
+        for p in paths:
+            _rewrite_stat_override(p, mode=norm)
     return 0
 
 
@@ -813,7 +920,8 @@ COMMANDS = {
     "setfacl": cmd_setfacl,
     "getfacl": cmd_getfacl,
     "stat": cmd_stat,
-    "chown": cmd_passthrough,
+    "chown": cmd_chown,
+    "chmod": cmd_chmod,
     "runuser": cmd_passthrough,
     "setpriv": cmd_passthrough,
     "openssl": cmd_openssl,

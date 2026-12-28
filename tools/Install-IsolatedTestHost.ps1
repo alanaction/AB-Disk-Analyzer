@@ -537,16 +537,37 @@ ensure_state_dir() {
             || die "cannot establish 0700 mode on installer state directory $STATE_DIR"
         log "installer state directory created: $STATE_DIR (root:root 0700)"
     else
+        # STEP 69B.2.9.3 FINDING 3: verify the filesystem identity BEFORE
+        # modification - the repair must never replace or re-create the object.
+        sd_id_before="$(stat -c '%d:%i' "$STATE_DIR" 2>/dev/null || true)"
         # Repair ownership/mode to the required shape. As root these always
         # succeed; any failure is a REQUIRED failure, never silent.
         chown root:root "$STATE_DIR" 2>/dev/null \
             || die "cannot establish root ownership of installer state directory $STATE_DIR"
         chmod 0700 "$STATE_DIR" 2>/dev/null \
             || die "cannot establish 0700 mode on installer state directory $STATE_DIR"
+        sd_id_after="$(stat -c '%d:%i' "$STATE_DIR" 2>/dev/null || true)"
+        if [ -n "$sd_id_before" ] && [ "$sd_id_before" != "$sd_id_after" ]; then
+            die "installer state directory filesystem identity CHANGED during repair ($sd_id_before -> $sd_id_after) - refusing (unexpected object replacement)"
+        fi
     fi
-    # End-state verification: a real directory that is not a symlink.
+    # STEP 69B.2.9.3 FINDING 3: end-state verification covers object shape AND
+    # ownership AND mode - verified, never assumed. The status diagnostic
+    # promises that "an authorized apply repairs the shape (root:root 0700,
+    # ownership + filesystem identity verified first, end state re-checked)
+    # before any other mutation"; this is where that end state is re-checked.
     if [ ! -d "$STATE_DIR" ] || [ -L "$STATE_DIR" ]; then
         die "installer state directory verification FAILED: $STATE_DIR"
+    fi
+    end_uid="$(stat -c '%u' "$STATE_DIR" 2>/dev/null || echo '?')"
+    if [ "$end_uid" != "0" ]; then
+        die "installer state directory end-state verification FAILED: $STATE_DIR is not root-owned (uid '$end_uid')"
+    fi
+    end_mode="$(stat -c '%a' "$STATE_DIR" 2>/dev/null || echo '?')"
+    end_mode_norm="${end_mode#0}"
+    [ -n "$end_mode_norm" ] || end_mode_norm="0"
+    if [ "$end_mode_norm" != "700" ]; then
+        die "installer state directory end-state verification FAILED: $STATE_DIR mode is '$end_mode' (expected 0700)"
     fi
 }
 
@@ -1610,12 +1631,35 @@ if bad_arrays:
 if elem_bad:
     problems.append("attribution array(s) containing non-string element(s): %d"
                     % elem_bad)
-# schemaVersion discipline: the integer 2 is the ONLY known value (a JSON true
-# is never accepted as an integer); its presence REQUIRES a boolean
-# installationComplete, so a half-written current manifest fails closed.
-sv = doc.get("schemaVersion", None)
-if sv is not None and (type(sv) is not int or sv != 2):
-    problems.append("unknown schemaVersion value: %r" % (sv,))
+# STEP 69B.2.9.3 FINDING 1: installer identity is validated against the
+# KNOWN installer identifier set - the exact strings this installer family
+# has actually written (the 69B.2.1, 69B.2.2 and 69B.2.3+ generations;
+# verified against the real commits c307210 / 1ab009e / 50ea92a..HEAD).
+# A foreign or unknown installer identity fails closed, exactly like a
+# host identity mismatch. (The 69B.2.1/69B.2.2 generations wrote a
+# 12-key schema that the required-key check rejects anyway; listing
+# their identifiers keeps the identity check honest about the installer
+# family's full history without weakening any schema rule.)
+KNOWN_INSTALLERS = (
+    "Install-IsolatedTestHost.ps1 (STEP 69B.2.1)",
+    "Install-IsolatedTestHost.ps1 (STEP 69B.2.2)",
+    "Install-IsolatedTestHost.ps1 (STEP 69B.2.3)",
+)
+_inst = doc.get("installer")
+if isinstance(_inst, str) and _inst not in KNOWN_INSTALLERS:
+    problems.append("installer identity is not a known installer identifier: "
+                    "%r" % (_inst,))
+# schemaVersion discipline (STEP 69B.2.9.3 FINDING 1): the integer 2 is
+# the ONLY known value (a JSON true is never accepted as an integer); its
+# presence REQUIRES a boolean installationComplete, so a half-written
+# current manifest fails closed. An EXPLICIT JSON null is now rejected too:
+# the pre-69B.2.9.3 check ("sv is not None and ...") let null pass
+# silently; validation is fail-closed on key PRESENCE, not on truthiness.
+if "schemaVersion" in doc:
+    sv = doc["schemaVersion"]
+    if sv is None or type(sv) is not int or sv != 2:
+        problems.append("invalid schemaVersion value (explicit null, "
+                        "non-integer or unknown): %r" % (sv,))
 if "schemaVersion" in doc and not isinstance(doc.get("installationComplete"),
                                              bool):
     problems.append("schemaVersion present but installationComplete is missing "
@@ -1624,7 +1668,17 @@ if "installationComplete" in doc and \
         not isinstance(doc["installationComplete"], bool):
     problems.append("installationComplete present but not a boolean")
 host_ok = isinstance(doc.get("host"), str) and doc["host"] == approved_host
-marker = os.path.exists(os.path.join(state, "apply-complete"))
+# STEP 69B.2.9.3 FINDING 1: the completion marker is an OBJECT-SAFETY
+# checked evidence object. A symlink or any non-regular file at the marker
+# path is unexpected/unsafe completion evidence and fails closed; lexists
+# (not exists) detects a broken symlink as an unexpected object.
+marker_path = os.path.join(state, "apply-complete")
+marker = os.path.lexists(marker_path)
+if marker and (os.path.islink(marker_path)
+               or not os.path.isfile(marker_path)):
+    problems.append("completion-evidence inconsistency: apply-complete "
+                    "marker is an unsafe object (symlink or non-regular "
+                    "file): %s" % marker_path)
 has_complete = isinstance(doc.get("installationComplete"), bool)
 has_sv = "schemaVersion" in doc
 if problems:
@@ -1775,19 +1829,55 @@ classify_installation() {
     # host identity mismatch blocks apply here, fail-closed; status reports
     # the identical structural verdict (axis B UNKNOWN). Classification of a
     # recognized legacy manifest NEVER assumes its installation completed.
+    #
+    # STEP 69B.2.9.3 FINDINGS 1+3: this is the apply VALIDATION phase - every
+    # check here is read-only and runs BEFORE any mutation:
+    #   * contradictory completion evidence (recognized LEGACY schema manifest
+    #     + an existing apply-complete marker) REFUSES apply, evaluated
+    #     consistently with the read-only status diagnostic (which reports axis
+    #     B UNKNOWN for the identical shape). Empty attribution arrays alone
+    #     NEVER establish safe recovery;
+    #   * the installer state directory object is verified (real directory,
+    #     never a symlink) AND root-owned BEFORE any modification - the repair
+    #     (ensure_state_dir) only ever runs after this verification succeeds.
     if [ -L "$STATE_DIR" ]; then
         die "installer state path $STATE_DIR is a SYMLINK - refusing (unexpected filesystem object; investigate before retrying)"
     fi
     if [ -e "$STATE_DIR" ] && [ ! -d "$STATE_DIR" ]; then
         die "installer state path $STATE_DIR exists but is NOT a directory - refusing (unexpected filesystem object; investigate before retrying)"
     fi
+    # STEP 69B.2.9.3 FINDING 3: an EXISTING installer state directory must be
+    # root-owned BEFORE any modification. Ownership is verified here (read-only
+    # validation phase); the repair and end-state re-verification happen in
+    # ensure_state_dir, which only runs after this gate passes.
+    if [ -d "$STATE_DIR" ]; then
+        sd_uid="$(stat -c '%u' "$STATE_DIR" 2>/dev/null || echo '?')"
+        if [ "$sd_uid" != "0" ]; then
+            die "installer state directory $STATE_DIR is not root-owned (uid '$sd_uid') - apply REFUSES before any mutation (root ownership is VERIFIED before repair; investigate the object first)"
+        fi
+    fi
+    # STEP 69B.2.9.3 FINDING 2: the manifest OBJECT is validated in the
+    # validation phase too (a symlink at the manifest path is an unexpected
+    # filesystem object, refused here - never at mutation time).
+    if [ -L "$MANIFEST" ]; then
+        die "installer manifest path $MANIFEST is a SYMLINK - apply REFUSES before any mutation (unexpected filesystem object; investigate first)"
+    fi
     if [ -f "$MANIFEST" ] && [ ! -L "$MANIFEST" ]; then
         mval="$(manifest_validation_line "$MANIFEST" "$APPROVED_HOST" "$STATE_DIR")" \
             || die "installer manifest failed SHARED structural validation - apply REFUSES before any mutation (the read-only status diagnostic reports the identical verdict): $MANIFEST"
         schema_val="$(mv_field "$mval" schema)"
         ae_val="$(mv_field "$mval" arrays_empty)"
+        marker_val="$(mv_field "$mval" marker)"
         case "$schema_val" in
             legacy)
+                # STEP 69B.2.9.3 FINDING 1: contradictory completion evidence
+                # REFUSES apply, consistently with do_status (axis B UNKNOWN).
+                # The legacy builder NEVER wrote the apply-complete marker, so
+                # its presence alongside a legacy schema is contradictory
+                # evidence, never safe recovery.
+                if [ "$marker_val" = "yes" ]; then
+                    die "contradictory completion evidence: apply-complete marker present while the installer manifest is a recognized LEGACY schema - apply REFUSES before any mutation (the read-only status diagnostic reports the identical verdict: axis B UNKNOWN)"
+                fi
                 if [ "$ae_val" = "13" ]; then
                     log "installation classification: LEGACY-RECOVERY (recognized legacy 18-key schema manifest - ALL attribution arrays EMPTY and no completion marker; controlled recovery path; the original manifest is preserved as manifest-preapply.json BEFORE it is overwritten, create-once)"
                 else
@@ -1805,6 +1895,20 @@ classify_installation() {
         log "installation classification: RECOVERY (installer state directory exists but no manifest - interrupted before attribution; safe to recover from the empty initial manifest)"
     else
         log "installation classification: FRESH (no installer state directory)"
+    fi
+}
+
+validate_archive_object() {
+    # STEP 69B.2.9.3 FINDINGS 2+3: the preserved-manifest archive object is
+    # validated during the READ-ONLY validation phase, BEFORE any mutation: a
+    # symlink or any non-regular object at $MANIFEST_PREAPPLY refuses apply
+    # here - never at mutation time, and never after residual reconciliation
+    # has run. preserve_existing_manifest re-checks at mutation time (defence
+    # in depth); an existing LEGITIMATE archive is preserved untouched
+    # (create-once), never overwritten.
+    if [ -L "$MANIFEST_PREAPPLY" ] || \
+       { [ -e "$MANIFEST_PREAPPLY" ] && [ ! -f "$MANIFEST_PREAPPLY" ]; }; then
+        die "preserved-manifest archive $MANIFEST_PREAPPLY is a symlink or not a regular file - apply REFUSES before any mutation (unexpected filesystem object; investigate first)"
     fi
 }
 
@@ -1845,33 +1949,59 @@ preserve_existing_manifest() {
 }
 
 do_apply() {
-    # STEP 69B.2.9.1 OBJECTIVE 3: VALIDATION BEFORE MUTATION. classify_installation
-    # now runs the SHARED manifest validation first: an invalid / malformed /
-    # foreign manifest or a host identity mismatch aborts apply here, BEFORE
-    # residual reconciliation, manifest replacement, permission changes or any
-    # other mutation (the concurrency lock is the sole exception - it is
-    # acquired by the dispatcher before this function runs).
+    # STEP 69B.2.9.3 FINDING 2: VALIDATION BEFORE MUTATION - COMPLETE.
+    # Phase 1 (READ-ONLY validation) runs IN FULL before ANY mutation, apart
+    # from the concurrency lock (acquired by the dispatcher before this
+    # function runs):
+    #   1. approved host identity (identify_host);
+    #   2. installer state directory object shape + root ownership
+    #      (classify_installation);
+    #   3. manifest object, schema, installer identity, host identity and
+    #      completion-evidence consistency (classify_installation via the
+    #      SHARED manifest_validation_line);
+    #   4. preserved-manifest archive object safety (validate_archive_object);
+    #   5. unresolved recovery evidence + rollback-failure log
+    #      (refuse_unresolved_recovery_state).
+    # ANY refusal in phase 1 happens BEFORE any mutation - residual staging is
+    # NEVER deleted when apply will refuse, and existing installation state is
+    # preserved apart from the necessary transient locking.
+    # Phase 2 (MUTATION) runs in the STEP 69B.2.9.3 FINDING 3 order: state
+    # directory permission repair (root:root 0700, filesystem identity +
+    # ownership verified before modification, end state re-checked), then the
+    # create-once 0600 manifest archive (byte-identity verified), then
+    # residual reconciliation, then installation.
     # STEP 69B.2.8 FINDING 5: classify FRESH / RECOVERY / REINSTALL /
     # LEGACY-RECOVERY and refuse to overwrite unresolved recovery attribution
     # BEFORE anything mutates.
+    identify_host
     classify_installation
+    validate_archive_object
+    refuse_unresolved_recovery_state
+    # ---- phase 1 (validation) complete; mutations begin ----
+    # STEP 69B.2.7 SECTION 3 + STEP 69B.2.9.3 FINDING 3: the state directory's
+    # protected shape (root:root 0700, real directory, never a symlink) is
+    # established, identity-checked and END-STATE VERIFIED (ownership + mode)
+    # BEFORE the first manifest write - the status diagnostic's statement that
+    # "an authorized apply repairs the shape ... before any other mutation" is
+    # honoured here.
+    ensure_state_dir
+    # STEP 69B.2.8 FINDING 5: never overwrite an existing installation manifest
+    # before its previous attribution is preserved (create-once 0600 archive,
+    # byte-identity verified).
+    preserve_existing_manifest
     # STEP 69B.2.7 SECTION 4: an interrupted previous run may have left a
     # residual transfer-staging directory behind. Reconcile attributable
     # residuals (attribution-verified only); unattributable ones are preserved
     # and logged, never deleted. STEP 69B.2.8: reconciliation is protected by
-    # the active-staging identity skip and the concurrency lock.
+    # the active-staging identity skip and the concurrency lock. STEP
+    # 69B.2.9.3: reconciliation now runs AFTER all validation, so a refused
+    # apply never deletes staging directories.
     reconcile_residual_staging
-    refuse_unresolved_recovery_state
-    preserve_existing_manifest
     # STEP 69B.2.5 SECTION 4: attribution must exist at the moment of ANY
     # failure - including a preflight abort (preflight now mutates: it creates
     # the state directory and the fresh chroot root). The initial empty
-    # manifest is written BEFORE anything else mutates, so do_rollback can
+    # manifest is written BEFORE any further mutation, so do_rollback can
     # always attribute state even when apply dies in preflight.
-    # STEP 69B.2.7 SECTION 3: the state directory's protected shape
-    # (root:root 0700, real directory, never a symlink) is established and
-    # verified BEFORE the first manifest write.
-    ensure_state_dir
     write_manifest || die "cannot write the initial installer manifest"
     preflight
     # Phase-boundary manifest writes (STEP 69B.2.2): a mid-apply failure used
